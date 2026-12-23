@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react";
+import { expect, userEvent, within } from "@storybook/test";
 import { Activity, FolderGit2, LayoutDashboard, Settings } from "lucide-react";
 import { Badge } from "../../primitives/Badge/Badge";
 import { DataTable, type DataTableColumn } from "../../primitives/DataTable/DataTable";
@@ -96,11 +97,23 @@ export const Full: Story = {
 };
 
 export const Narrow: Story = {
+  tags: ["focus-check"],
   render: () => (
     <div style={{ height: 560, width: 900, border: "1px solid var(--edge)" }}>
       <AppShellDemo />
     </div>
   ),
+  // Native keyboard navigation of the rail in the narrow shell: the roving
+  // tabindex moves focus between items with the arrow keys.
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const nav = canvas.getByRole("navigation", { name: "Primary" });
+    const items = within(nav).getAllByRole("button");
+    items[0].focus();
+    await expect(items[0]).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}");
+    await expect(items[1]).toHaveFocus();
+  },
 };
 
 export const Focus: Story = {

@@ -23,7 +23,9 @@ function readText(path) {
 
 function customProps(block) {
   const map = new Map();
-  const re = /--([a-z0-9-]+)\s*:\s*([^;]+);/gi;
+  // A declaration ends at a semicolon or at the closing brace of the block, so
+  // the last token (which has no trailing semicolon before "}") is captured too.
+  const re = /--([a-z0-9-]+)\s*:\s*([^;}]+)[;}]/gi;
   let match;
   while ((match = re.exec(block)) !== null) {
     map.set(match[1].trim(), match[2].trim().replace(/\s+/g, " "));

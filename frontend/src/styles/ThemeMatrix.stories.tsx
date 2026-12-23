@@ -16,11 +16,15 @@ function Swatches() {
   };
   return (
     <div style={{ display: "grid", gap: 16, maxWidth: 520 }}>
-      <div style={{ ...surface, background: "var(--panel)", color: "var(--text)" }}>
+      <div data-expect-token="panel" style={{ ...surface, background: "var(--panel)", color: "var(--text)" }}>
         Panel surface with primary text
       </div>
-      <div style={{ ...surface, background: "var(--base)", color: "var(--secondary)" }}>
+      <div data-expect-token="base" style={{ ...surface, background: "var(--base)", color: "var(--secondary)" }}>
         Base surface with secondary text
+      </div>
+      <div style={{ display: "flex", gap: 8 }} aria-hidden="true">
+        <span data-expect-token="sidebar" style={{ width: 44, height: 24, background: "var(--sidebar)" }} />
+        <span data-expect-token="accent" style={{ width: 44, height: 24, background: "var(--accent)" }} />
       </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <Badge tone="accent">Active</Badge>
@@ -46,6 +50,8 @@ export default meta;
 
 type Story = StoryObj;
 
-export const Light: Story = { globals: { theme: "light" } };
-export const Dark: Story = { globals: { theme: "dark" } };
-export const System: Story = { globals: { theme: "system" } };
+// globals drive the rendered theme; themeRequest is the independent source the
+// browser recipe uses to compute the expected tokens (see test-runner.ts).
+export const Light: Story = { globals: { theme: "light" }, parameters: { themeRequest: "light" } };
+export const Dark: Story = { globals: { theme: "dark" }, parameters: { themeRequest: "dark" } };
+export const System: Story = { globals: { theme: "system" }, parameters: { themeRequest: "system" } };

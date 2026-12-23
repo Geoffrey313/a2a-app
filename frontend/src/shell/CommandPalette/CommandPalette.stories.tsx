@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react";
+import { expect, userEvent, within } from "@storybook/test";
 import { Button } from "../../primitives/Button/Button";
 import { CommandPalette, type Command } from "./CommandPalette";
 
@@ -28,3 +29,22 @@ function Demo() {
 }
 
 export const Default: Story = { render: () => <Demo /> };
+
+function OpenDemo() {
+  const [open, setOpen] = useState(true);
+  return <CommandPalette open={open} onOpenChange={setOpen} commands={commands} />;
+}
+
+// Open with a query that matches nothing, left open so the recipe scans the
+// empty state: it must expose a status message, not an invalid listbox child.
+export const EmptyResults: Story = {
+  render: () => <OpenDemo />,
+  play: async () => {
+    const body = within(document.body);
+    const input = body.getByRole("combobox", { name: "Command" });
+    await userEvent.clear(input);
+    await userEvent.type(input, "zzz");
+    await expect(body.queryByRole("listbox")).toBeNull();
+    await expect(body.getByRole("status")).toHaveTextContent("No matching command");
+  },
+};

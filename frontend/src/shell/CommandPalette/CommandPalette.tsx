@@ -86,6 +86,7 @@ export function CommandPalette({
     }
   };
 
+  const hasResults = filtered.length > 0;
   const activeOptionId = filtered[activeIndex] ? `${listId}-${filtered[activeIndex].id}` : undefined;
 
   return (
@@ -96,8 +97,8 @@ export function CommandPalette({
           className={styles.input}
           type="text"
           role="combobox"
-          aria-expanded="true"
-          aria-controls={listId}
+          aria-expanded={hasResults}
+          aria-controls={hasResults ? listId : undefined}
           aria-activedescendant={activeOptionId}
           aria-label="Command"
           placeholder={placeholder}
@@ -108,26 +109,31 @@ export function CommandPalette({
           }}
           onKeyDown={onInputKeyDown}
         />
-        <ul className={styles.list} id={listId} role="listbox" aria-label="Commands">
-          {filtered.length === 0 && <li className={styles.empty}>No matching command</li>}
-          {filtered.map((command, index) => (
-            <li
-              key={command.id}
-              id={`${listId}-${command.id}`}
-              role="option"
-              aria-selected={index === activeIndex}
-              className={index === activeIndex ? styles.optionActive : styles.option}
-              onMouseEnter={() => setActiveIndex(index)}
-              onMouseDown={(event) => {
-                event.preventDefault();
-                runAt(index);
-              }}
-            >
-              <span>{command.label}</span>
-              {command.hint && <span className={styles.hint}>{command.hint}</span>}
-            </li>
-          ))}
-        </ul>
+        {hasResults ? (
+          <ul className={styles.list} id={listId} role="listbox" aria-label="Commands">
+            {filtered.map((command, index) => (
+              <li
+                key={command.id}
+                id={`${listId}-${command.id}`}
+                role="option"
+                aria-selected={index === activeIndex}
+                className={index === activeIndex ? styles.optionActive : styles.option}
+                onMouseEnter={() => setActiveIndex(index)}
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  runAt(index);
+                }}
+              >
+                <span>{command.label}</span>
+                {command.hint && <span className={styles.hint}>{command.hint}</span>}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className={styles.empty} role="status">
+            No matching command
+          </p>
+        )}
       </div>
     </Dialog>
   );

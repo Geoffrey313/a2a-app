@@ -11,6 +11,23 @@ const EXPECTED: Record<Scheme, { base: string; text: string }> = {
   dark: { base: "rgb(32, 33, 38)", text: "rgb(237, 237, 240)" },
 };
 
+// Representative component surfaces (not the body), so a panel that fails to
+// switch with the theme is caught. Keyed by the data-expect-token attribute.
+const TOKEN_RGB: Record<Scheme, Record<string, string>> = {
+  light: {
+    panel: "rgb(255, 255, 255)",
+    base: "rgb(251, 251, 252)",
+    sidebar: "rgb(242, 243, 245)",
+    accent: "rgb(52, 107, 193)",
+  },
+  dark: {
+    panel: "rgb(37, 38, 44)",
+    base: "rgb(32, 33, 38)",
+    sidebar: "rgb(28, 29, 34)",
+    accent: "rgb(147, 181, 241)",
+  },
+};
+
 function emulatedScheme(): Scheme {
   return process.env.SB_COLOR_SCHEME === "dark" ? "dark" : "light";
 }
@@ -22,30 +39,58 @@ const config: TestRunnerConfig = {
   async postVisit(page, context) {
     const story = await getStoryContext(page, context);
 
-    // CA-02: read the theme actually applied to the DOM, then assert the
-    // rendered surfaces and text match that theme's tokens. This catches a
-    // surface that fails to switch with the theme. System-mode stories resolve
-    // to the emulated OS preference (this suite runs for light and dark).
+    // The expected theme comes from the story's requested mode plus the OS
+    // emulation, independent of the DOM. A story that requests Dark but renders
+    // Light therefore fails, instead of the recipe reading the applied value
+    // back from the element it is meant to check.
+    const requested = (story.parameters?.themeRequest as string | undefined) ?? "system";
+    const resolved: Scheme = requested === "system" ? emulatedScheme() : (requested as Scheme);
+
     const rendered = await page.evaluate(() => {
-      const body = getComputedStyle(document.body);
+      const bodyStyle = getComputedStyle(document.body);
+      const swatches: Array<{ token: string; background: string }> = [];
+      document.querySelectorAll<HTMLElement>("[data-expect-token]").forEach((el) => {
+        swatches.push({
+          token: el.getAttribute("data-expect-token") ?? "",
+          background: getComputedStyle(el).backgroundColor,
+        });
+      });
       return {
         applied: document.documentElement.dataset.theme,
-        background: body.backgroundColor,
-        color: body.color,
+        background: bodyStyle.backgroundColor,
+        color: bodyStyle.color,
+        swatches,
       };
     });
-    const applied = rendered.applied;
-    if (applied !== "light" && applied !== "dark") {
-      throw new Error(`No theme applied for story ${context.id}: data-theme=${String(applied)}`);
+
+    // CA-02: the applied theme and the body surfaces must match the resolved theme.
+    if (rendered.applied !== resolved) {
+      throw new Error(
+        `Theme not applied for story ${context.id}: requested ${requested} resolves to ${resolved}, DOM has data-theme=${String(rendered.applied)}`,
+      );
     }
-    const expected = EXPECTED[applied];
+    const expected = EXPECTED[resolved];
     if (rendered.background !== expected.base || rendered.color !== expected.text) {
       throw new Error(
-        `Rendered ${applied} theme mismatch for ${context.id}: background ${rendered.background} (expected ${expected.base}), color ${rendered.color} (expected ${expected.text})`,
+        `Body ${resolved} mismatch for ${context.id}: background ${rendered.background} (expected ${expected.base}), color ${rendered.color} (expected ${expected.text})`,
       );
     }
 
-    // CA-04: on focus stories the keyboard focus indicator must be visibly rendered.
+    // CA-02: representative component surfaces must switch with the theme too.
+    for (const swatch of rendered.swatches) {
+      const want = TOKEN_RGB[resolved][swatch.token];
+      if (want === undefined) {
+        throw new Error(`Unknown data-expect-token "${swatch.token}" in story ${context.id}`);
+      }
+      if (swatch.background !== want) {
+        throw new Error(
+          `Surface token "${swatch.token}" ${resolved} mismatch for ${context.id}: ${swatch.background} (expected ${want})`,
+        );
+      }
+    }
+
+    // CA-04: on focus stories the keyboard focus must land on an interactive
+    // element and show a visibly rendered indicator.
     if (story.tags.includes("focus-check")) {
       await page.keyboard.press("Tab");
       const focus = await page.evaluate(() => {
@@ -54,23 +99,33 @@ const config: TestRunnerConfig = {
           return null;
         }
         const s = getComputedStyle(element);
-        return { outlineWidth: s.outlineWidth, outlineStyle: s.outlineStyle, boxShadow: s.boxShadow };
+        return {
+          tag: element.tagName,
+          outlineWidth: s.outlineWidth,
+          outlineStyle: s.outlineStyle,
+          boxShadow: s.boxShadow,
+        };
       });
       const hasIndicator =
         focus !== null &&
         ((parseFloat(focus.outlineWidth) > 0 && focus.outlineStyle !== "none") ||
           (focus.boxShadow !== "none" && focus.boxShadow !== ""));
       if (!hasIndicator) {
-        throw new Error(`No visible focus indicator for story ${context.id} (${applied})`);
+        throw new Error(`No visible focus indicator for story ${context.id} (${resolved})`);
       }
     }
 
     // Inject a fresh axe for this check so no run-state can carry over between
-    // stories on the reused page (axe throws "already running" otherwise).
+    // stories on the reused page. Scan the whole body so modal portals rendered
+    // outside #storybook-root are covered.
     await injectAxe(page);
-    await checkA11y(page, "#storybook-root", {
+    await checkA11y(page, "body", {
       detailedReport: false,
-      axeOptions: {},
+      // Isolated component stories are not wrapped in a page landmark, so the
+      // page-level "region" best-practice rule is not meaningful here. Every
+      // other rule (contrast, required children, listitem, button-name,
+      // label-in-name) stays enabled.
+      axeOptions: { rules: { region: { enabled: false } } },
     });
   },
 };

@@ -12,6 +12,8 @@ export default meta;
 
 type Story = StoryObj<typeof Dialog>;
 
+const body = "The run keeps its history. This only stops further agent work.";
+
 function DialogDemo({ loading = false }: { loading?: boolean }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -25,25 +27,47 @@ function DialogDemo({ loading = false }: { loading?: boolean }) {
         onClose={() => setOpen(false)}
         title="Cancel this run?"
         loading={loading}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setOpen(false)}>
-              Keep running
-            </Button>
-            <Button variant="danger" onClick={() => setOpen(false)}>
-              Cancel run
-            </Button>
-          </>
-        }
+        cancelLabel="Keep running"
+        confirm={{ label: "Cancel run", variant: "danger", onConfirm: () => setOpen(false) }}
       >
-        The run keeps its history. This only stops further agent work.
+        {body}
       </Dialog>
     </>
   );
 }
 
 export const Default: Story = { render: () => <DialogDemo /> };
-export const Loading: Story = { render: () => <DialogDemo loading /> };
+
+// Rendered open so the recipe scans the live modal (rendered in a body portal).
+export const Open: Story = {
+  render: () => (
+    <Dialog
+      open
+      onClose={() => undefined}
+      title="Cancel this run?"
+      cancelLabel="Keep running"
+      confirm={{ label: "Cancel run", variant: "danger", onConfirm: () => undefined }}
+    >
+      {body}
+    </Dialog>
+  ),
+};
+
+// Open and loading: the confirm action is disabled, the modal is scanned open.
+export const Loading: Story = {
+  render: () => (
+    <Dialog
+      open
+      loading
+      onClose={() => undefined}
+      title="Cancelling run"
+      cancelLabel="Keep running"
+      confirm={{ label: "Cancel run", variant: "danger", onConfirm: () => undefined }}
+    >
+      Stopping further agent work.
+    </Dialog>
+  ),
+};
 
 export const KeyboardFlow: Story = {
   render: () => <DialogDemo />,
