@@ -33,5 +33,9 @@
   "strictly_sequential": {
     "ok": false,
     "error": "Strictly sequential plan: use US mode instead."
+  },
+  "duplicate_ticket": {
+    "ok": false,
+    "error": "Duplicate ticket T01."
   }
 }

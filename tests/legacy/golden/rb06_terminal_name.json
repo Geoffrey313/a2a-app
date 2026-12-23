@@ -15,6 +15,10 @@
     "ok": true,
     "value": "a2a-us-003-claude-audit"
   },
+  "a2a-us-003.x|claude|none": {
+    "ok": true,
+    "value": "a2a-us-003.x-claude"
+  },
   "BAD NAME|claude|none": {
     "ok": false,
     "error": "Invalid Herdr terminal name: bad name-claude"

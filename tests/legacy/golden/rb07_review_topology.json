@@ -25,6 +25,32 @@
       }
     }
   },
+  "single_identical_engines": {
+    "ok": true,
+    "value": {
+      "mode": "single",
+      "audit_ids": [
+        "a1"
+      ],
+      "roles": {
+        "impl": {
+          "id": "impl",
+          "engine": "codex",
+          "model": null,
+          "reasoning_effort": null,
+          "name": "a2a-us-003-codex-impl"
+        },
+        "a1": {
+          "id": "a1",
+          "engine": "codex",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "high",
+          "focus": "general",
+          "name": "a2a-us-003-codex-audit"
+        }
+      }
+    }
+  },
   "multi": {
     "ok": true,
     "value": {
@@ -66,5 +92,13 @@
         }
       }
     }
+  },
+  "multi_with_single_auditor_flag": {
+    "ok": false,
+    "error": "--auditor is for single mode; use --auditors and --arbitrator for multi mode."
+  },
+  "multi_dotted_name_rejected": {
+    "ok": false,
+    "error": "Invalid Herdr terminal name: a2a-us-003.impl-claude"
   }
 }

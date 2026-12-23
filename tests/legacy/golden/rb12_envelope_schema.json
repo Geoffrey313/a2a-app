@@ -19,7 +19,15 @@
     "user_story"
   ],
   "present": true,
-  "missing": [],
   "types_ok": true,
-  "type_errors": []
+  "events": {
+    "request": {
+      "missing": [],
+      "type_errors": []
+    },
+    "response": {
+      "missing": [],
+      "type_errors": []
+    }
+  }
 }

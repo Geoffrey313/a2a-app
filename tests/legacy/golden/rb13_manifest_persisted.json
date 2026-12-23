@@ -47,5 +47,9 @@
       "a2a-us-003-codex"
     ]
   },
-  "manifest_perms": "0o600"
+  "manifest_perms": "0o600",
+  "volatile_fields": {
+    "run_id_ok": true,
+    "created_at_ok": true
+  }
 }

@@ -35,10 +35,18 @@ the parity reference.
 
 ### 3. Sessions and launch topology
 
-- Herdr terminal names match `[a-z0-9][a-z0-9_.-]{0,31}` (RB-06).
+- Herdr terminal names are validated per mode; the two rules differ and the Rust
+  core must keep both:
+  - Single / historical names (`a2a.terminal_name`) match
+    `[a-z0-9][a-z0-9_.-]{0,31}`; the dot is accepted (RB-06, case `a2a-us-003.x`).
+  - Multi-mode names built by `review_topology` match the stricter
+    `[a-z0-9][a-z0-9_-]{0,31}`; a dot is refused (RB-07, case
+    `multi_dotted_name_rejected`).
 - Single mode keeps the historical names `<us>-<engine>`, with `-impl`/`-audit`
-  suffixes only when both engines are identical. Multi mode uses
-  `{us_id_lower}-{role}-{agent}` for every role (RB-07).
+  suffixes only when both engines are identical (RB-07, case
+  `single_identical_engines`). Multi mode uses `{us_id_lower}-{role}-{agent}` for
+  every role. A single-mode `--auditor` flag combined with multi mode is refused
+  (RB-07, case `multi_with_single_auditor_flag`).
 - A model or reasoning-effort override never inherits another engine's value;
   codex effort is carried as `-c model_reasoning_effort=...`, claude as
   `--effort`; existing options are replaced, not duplicated (RB-08).
@@ -58,18 +66,24 @@ the parity reference.
   `config_file`, `decomposition`; no `run_id` or `created_at` yet (RB-10).
 - The persisted manifest additionally carries `run_id`, `created_at`,
   `launcher_status` and `ready_agents`, is written atomically (temp file then
-  replace) and is private (`0o600`) (RB-13).
+  replace) and is private (`0o600`) (RB-13). `run_id` and `created_at` must be
+  present and keep their historical form; parity checks their presence and shape
+  before normalizing them, so a dropped or malformed id stays a divergence.
 
 ### 6. Workflow state and messages
 
-- `state.json` required keys and state machine
+- `state.json` required keys and their JSON types, plus the state machine
   (INITIALIZING, PLANNING, PLAN_REVIEW, IMPLEMENTING, REVIEWING, FIXING,
-  OUTLINE_UPDATING, COMPLETED, BLOCKED) (RB-14).
-- A2A envelope keys and types (`protocol`, `event_id`, `type`, `run_id`,
-  `user_story`, `from`, `to`, `timestamp`, `in_reply_to`, `requirements_sha256`,
-  `plan_revision`, `plan_sha256`, `iteration`, `base_sha`, `commit_sha`,
-  `artifact`, `summary`); a response correlates via `in_reply_to` equal to the
-  request `event_id` (RB-12, RB-14).
+  OUTLINE_UPDATING, COMPLETED, BLOCKED) (RB-14). A boolean is distinct from a
+  number, so `state_version` must be a number and `outline_auto_writeback` a
+  boolean, never interchangeable.
+- A2A envelope keys and types on every message (`protocol`, `event_id`, `type`,
+  `run_id`, `user_story`, `from`, `to`, `timestamp`, `in_reply_to`,
+  `requirements_sha256`, `plan_revision`, `plan_sha256`, `iteration`, `base_sha`,
+  `commit_sha`, `artifact`, `summary`) (RB-12). A response correlates with its
+  request: `in_reply_to` equals the request `event_id`, and `run_id`,
+  `requirements_sha256`, `plan_sha256`, `base_sha` and `commit_sha` are echoed
+  unchanged (RB-14).
 
 ### 7. Ticket graph
 

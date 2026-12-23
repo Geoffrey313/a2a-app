@@ -2,29 +2,13 @@
 the frozen golden. A green suite proves current-harness parity with the captured
 `.a2a` contracts; any divergence fails the owning test and names the field.
 """
-import signal
 import unittest
 
 import parity
-
-PER_TEST_TIMEOUT_S = 20  # Protocol default unit-test bound.
-
-
-class _Bounded(unittest.TestCase):
-    """Fail a test that exceeds the protocol unit-test timeout instead of hanging."""
-
-    def setUp(self):
-        def _timeout(_signum, _frame):
-            raise AssertionError(f"Test exceeded {PER_TEST_TIMEOUT_S}s bound")
-        self._previous = signal.signal(signal.SIGALRM, _timeout)
-        signal.alarm(PER_TEST_TIMEOUT_S)
-
-    def tearDown(self):
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, self._previous)
+from support import BoundedTestCase
 
 
-class ParityGoldenTest(_Bounded):
+class ParityGoldenTest(BoundedTestCase):
     """One test per reference behavior, filled in from the scenario registry."""
 
 
@@ -38,25 +22,29 @@ for _name in parity.SCENARIOS:
     setattr(ParityGoldenTest, f"test_{_name}", _case(_name))
 
 
-class ContractInvariantsTest(_Bounded):
+class ContractInvariantsTest(BoundedTestCase):
     """Guard the meaning of CA-01 beyond byte equality with the golden."""
 
     def test_config_yaml_json_equivalent(self):
         self.assertTrue(parity.SCENARIOS["rb01_config_load"]()["yaml_json_equal"])
 
-    def test_envelope_conforms_to_contract(self):
+    def test_both_envelopes_conform_to_contract(self):
         observed = parity.SCENARIOS["rb12_envelope_schema"]()
-        self.assertTrue(observed["present"], observed["missing"])
-        self.assertTrue(observed["types_ok"], observed["type_errors"])
+        self.assertTrue(observed["present"], observed["events"])
+        self.assertTrue(observed["types_ok"], observed["events"])
 
-    def test_run_outputs_schema_and_correlation(self):
+    def test_state_schema_types_and_correlation(self):
         observed = parity.SCENARIOS["rb14_run_outputs"]()
         self.assertTrue(observed["state_keys_present"], observed["state_missing"])
+        self.assertTrue(observed["state_types_ok"], observed["state_type_errors"])
         self.assertTrue(observed["status_in_machine"])
-        self.assertTrue(observed["correlation_ok"])
+        self.assertTrue(observed["correlation_ok"], observed["correlation"])
 
-    def test_persisted_manifest_is_private(self):
-        self.assertEqual(parity.SCENARIOS["rb13_manifest_persisted"]()["manifest_perms"], "0o600")
+    def test_persisted_manifest_is_private_with_volatile_ids(self):
+        observed = parity.SCENARIOS["rb13_manifest_persisted"]()
+        self.assertEqual(observed["manifest_perms"], "0o600")
+        self.assertTrue(observed["volatile_fields"]["run_id_ok"])
+        self.assertTrue(observed["volatile_fields"]["created_at_ok"])
 
 
 if __name__ == "__main__":

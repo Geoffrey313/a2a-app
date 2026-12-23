@@ -1,17 +1,23 @@
-# Legacy-compatibility golden tests (A2A-US-003).
+# Legacy-compatibility golden tests.
 # The suite needs the reference A2A Python harness (the oracle) and PyYAML, which
 # GitHub-hosted runners do not provide; it runs on a self-hosted runner that has
 # them. run.sh returns non-zero on a format divergence or a missing prerequisite,
-# turning this job red. Final wiring into the A2A-US-001 CI pipeline is pending
-# that story; keep this job in step with it on merge.
+# turning this job red.
+#
+# Trust boundary: a self-hosted runner executes checked-out code, so it must only
+# ever receive refs from accounts with write access. This job therefore runs on
+# push to the repository's own branches and on manual dispatch, never on
+# pull_request, so a fork's untrusted revision can never run here. External
+# contributions must be validated first, or routed to an isolated ephemeral
+# runner, before any self-hosted execution. Final wiring into the A2A-US-001 CI
+# pipeline is pending that story; keep this job in step with it on merge.
 name: legacy-compat
 
 on:
   push:
-    paths:
-      - "tests/legacy/**"
-      - ".github/workflows/legacy-compat.yml"
-  pull_request:
+    branches:
+      - main
+      - "feature/**"
     paths:
       - "tests/legacy/**"
       - ".github/workflows/legacy-compat.yml"
@@ -23,6 +29,8 @@ permissions:
 jobs:
   legacy-compat:
     # Self-hosted runner that carries the reference harness at A2A_HARNESS_DIR.
+    # The guard keeps the job on this repository's own refs, never a fork.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'Geoffrey313/a2a-app'
     runs-on: [self-hosted, linux, a2a-harness]
     timeout-minutes: 25
     steps:

@@ -15,7 +15,6 @@ import os
 import re
 import sys
 import tempfile
-import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -28,23 +27,32 @@ WORKFLOW_STATES = {
     "FIXING", "OUTLINE_UPDATING", "COMPLETED", "BLOCKED",
 }
 
-# A2A message envelope contract (protocol section 5): key -> accepted types.
+# A2A message envelope contract (protocol section 5): key -> accepted JSON types.
 ENVELOPE_CONTRACT = {
-    "protocol": (str,), "event_id": (str,), "type": (str,), "run_id": (str,),
-    "user_story": (str,), "from": (str,), "to": (str, type(None)),
-    "timestamp": (str,), "in_reply_to": (str, type(None)),
-    "requirements_sha256": (str,), "plan_revision": (int,), "plan_sha256": (str,),
-    "iteration": (int,), "base_sha": (str,), "commit_sha": (str, type(None)),
-    "artifact": (str,), "summary": (str,),
+    "protocol": {"string"}, "event_id": {"string"}, "type": {"string"},
+    "run_id": {"string"}, "user_story": {"string"}, "from": {"string"},
+    "to": {"string"}, "timestamp": {"string"}, "in_reply_to": {"string", "null"},
+    "requirements_sha256": {"string"}, "plan_revision": {"number"},
+    "plan_sha256": {"string"}, "iteration": {"number"}, "base_sha": {"string"},
+    "commit_sha": {"string", "null"}, "artifact": {"string"}, "summary": {"string"},
 }
 
-# state.json required keys (protocol section 4).
-STATE_KEYS = (
-    "schema_version", "workflow", "run_id", "user_story", "project", "status",
-    "previous_status", "state_version", "requirements", "git", "agents", "plan",
-    "code", "outline_auto_writeback", "pending_event_id", "processed_event_ids",
-    "updated_at",
-)
+# state.json contract (protocol section 4): key -> accepted JSON types.
+STATE_CONTRACT = {
+    "schema_version": {"number"}, "workflow": {"string"}, "run_id": {"string"},
+    "user_story": {"string"}, "project": {"string"}, "status": {"string"},
+    "previous_status": {"string", "null"}, "state_version": {"number"},
+    "requirements": {"object"}, "git": {"object"}, "agents": {"object"},
+    "plan": {"object"}, "code": {"object"}, "outline_auto_writeback": {"bool"},
+    "pending_event_id": {"string", "null"}, "processed_event_ids": {"array"},
+    "updated_at": {"string"},
+}
+
+# Correlation fields a response must echo from its request (protocol section 5).
+CORRELATION_FIELDS = ("run_id", "requirements_sha256", "plan_sha256", "base_sha", "commit_sha")
+
+RUN_ID_FORM = re.compile(r"a2a-us-003-[0-9a-f]{12}")
+TIMESTAMP_FORM = re.compile(r"\d{4}-\d{2}-\d{2}T[0-9:.+\-]+")
 
 
 def harness_dir() -> Path:
@@ -70,6 +78,7 @@ def reference_config():
 
 def make_args(**overrides):
     """A launcher args namespace with every field the harness reads, defaulting off."""
+    import types
     defaults = dict(
         tickets=False, tracker=None, tracker_project=None, assignee=None,
         max_parallel_tickets=None, implementer=None, auditor=None, auditors=None,
@@ -86,6 +95,50 @@ def attempt(fn):
         return {"ok": True, "value": fn()}
     except Exception as exc:  # harness raises A2AError and friends by contract
         return {"ok": False, "error": str(exc)}
+
+
+def json_type(value):
+    """The JSON type tag of a value; bool is distinct from number."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "other"
+
+
+def validate_types(contract, obj):
+    """Return (missing_keys, type_errors) of obj against a key -> JSON-types contract."""
+    missing = [k for k in contract if k not in obj]
+    type_errors = [{"key": k, "expected": sorted(contract[k]), "actual": json_type(obj[k])}
+                   for k in contract if k in obj and json_type(obj[k]) not in contract[k]]
+    return missing, type_errors
+
+
+def correlation_report(request, response):
+    """Check a response echoes its request identity (protocol section 5)."""
+    report = {"in_reply_to": response.get("in_reply_to") == request.get("event_id")}
+    for field in CORRELATION_FIELDS:
+        report[field] = response.get(field) == request.get(field)
+    report["ok"] = all(report.values())
+    return report
+
+
+def manifest_volatile_ok(manifest):
+    """Check the manifest's volatile identifiers exist and keep their historical form."""
+    run_id = manifest.get("run_id")
+    created = manifest.get("created_at")
+    return {
+        "run_id_ok": isinstance(run_id, str) and bool(RUN_ID_FORM.fullmatch(run_id)),
+        "created_at_ok": isinstance(created, str) and bool(TIMESTAMP_FORM.fullmatch(created)),
+    }
 
 
 # --- Reference-behavior scenarios (RB-01 .. RB-14) ---------------------------
@@ -137,22 +190,37 @@ def rb05_us_from_title():
 
 def rb06_terminal_name():
     a2a = load_harness()[0]
+    # A dotted single-mode name is accepted; see rb07 for the stricter multi mode.
     samples = [("a2a-us-003", "claude", ""), ("a2a-us-003", "codex", ""),
                ("a2a-us-003", "claude", "-impl"), ("a2a-us-003", "claude", "-audit"),
-               ("BAD NAME", "claude", "")]
+               ("a2a-us-003.x", "claude", ""), ("BAD NAME", "claude", "")]
     return {f"{u}|{ra}|{sfx or 'none'}": attempt(lambda u=u, ra=ra, sfx=sfx: a2a.terminal_name(u, ra, sfx))
             for (u, ra, sfx) in samples}
 
 
-def _topology(mode_args, us="A2A-US-003"):
+def _topology(mode_args, cfg_mutate=None, us="A2A-US-003"):
     a2a, cfg = load_harness()[0], reference_config()
+    if cfg_mutate:
+        cfg_mutate(cfg)
     mode, roles, audit_ids = a2a.review_topology(cfg, make_args(**mode_args), us)
     return {"mode": mode, "audit_ids": audit_ids, "roles": roles}
 
 
+def _set_multi_template(cfg):
+    cfg["herdr"]["multi_session_name_template"] = "{us_id_lower}.{role}-{agent}"
+
+
 def rb07_review_topology():
-    return {"single": attempt(lambda: _topology({})),
-            "multi": attempt(lambda: _topology({"review_mode": "multi"}))}
+    return {
+        "single": attempt(lambda: _topology({})),
+        # Identical engines trigger automatic -impl/-audit suffixes.
+        "single_identical_engines": attempt(lambda: _topology({"implementer": "codex", "auditor": "codex"})),
+        "multi": attempt(lambda: _topology({"review_mode": "multi"})),
+        # Contradictory flags are refused.
+        "multi_with_single_auditor_flag": attempt(lambda: _topology({"review_mode": "multi", "auditor": "codex"})),
+        # Multi-mode names reject a dot even though single mode accepts one.
+        "multi_dotted_name_rejected": attempt(lambda: _topology({"review_mode": "multi"}, _set_multi_template)),
+    }
 
 
 def rb08_agent_command():
@@ -236,13 +304,24 @@ def rb13_manifest_persisted():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         perms = oct(manifest_path.stat().st_mode & 0o777)
 
-    # Normalize volatile values; keep every field, type and identity link.
+    volatile = manifest_volatile_ok(manifest)
+    # Normalize machine-specific paths; keep every field, type and identity link.
     s = json.dumps(manifest, ensure_ascii=False)
     s = s.replace(str(a2a_root.resolve()), "<A2A_ROOT>").replace(str(wf_root.resolve()), "<WF_ROOT>")
     manifest = json.loads(s)
-    manifest["run_id"] = "<RUN_ID>"
-    manifest["created_at"] = "<TS>"
-    return {"manifest": manifest, "manifest_perms": perms}
+    # Normalize a volatile id only when present and well-formed, so a dropped or
+    # malformed id stays visible as a divergence instead of being recreated.
+    if volatile["run_id_ok"]:
+        manifest["run_id"] = "<RUN_ID>"
+    if volatile["created_at_ok"]:
+        manifest["created_at"] = "<TS>"
+    return {"manifest": manifest, "manifest_perms": perms, "volatile_fields": volatile}
+
+
+def _ticket(tid, depends=(), conditions=()):
+    return {"id": tid, "title": "t", "result": "r", "references": ["L1"],
+            "criteria": ["c"], "verification": "v",
+            "depends_on": list(depends), "conditions": list(conditions)}
 
 
 def rb11_ticket_graph():
@@ -254,54 +333,51 @@ def rb11_ticket_graph():
         by_id, waves = ts.validate_graph(ref)
         return {"ticket_ids": sorted(by_id), "waves": waves}
 
-    cycle = {"tickets": [
-        {"id": "T01", "title": "a", "result": "r", "references": ["L1"], "criteria": ["c"],
-         "verification": "v", "depends_on": ["T02"], "conditions": []},
-        {"id": "T02", "title": "b", "result": "r", "references": ["L1"], "criteria": ["c"],
-         "verification": "v", "depends_on": ["T01"], "conditions": []}]}
-    missing = {"tickets": [
-        {"id": "T01", "title": "a", "result": "r", "references": ["L1"], "criteria": ["c"],
-         "verification": "v", "depends_on": ["T09"], "conditions": []},
-        {"id": "T02", "title": "b", "result": "r", "references": ["L1"], "criteria": ["c"],
-         "verification": "v", "depends_on": [], "conditions": []}]}
-    sequential = {"tickets": [
-        {"id": "T01", "title": "a", "result": "r", "references": ["L1"], "criteria": ["c"],
-         "verification": "v", "depends_on": [], "conditions": []},
-        {"id": "T02", "title": "b", "result": "r", "references": ["L1"], "criteria": ["c"],
-         "verification": "v", "depends_on": ["T01"], "conditions": []}]}
+    cycle = {"tickets": [_ticket("T01", depends=["T02"]), _ticket("T02", depends=["T01"])]}
+    missing = {"tickets": [_ticket("T01", depends=["T09"]), _ticket("T02")]}
+    sequential = {"tickets": [_ticket("T01"), _ticket("T02", depends=["T01"])]}
+    duplicate = {"tickets": [_ticket("T01"), _ticket("T01")]}
     return {
         "valid": attempt(valid),
         "bad_id_format": attempt(lambda: ts.validate_graph(divergent)),
         "cycle": attempt(lambda: ts.validate_graph(cycle)),
         "missing_dependency": attempt(lambda: ts.validate_graph(missing)),
         "strictly_sequential": attempt(lambda: ts.validate_graph(sequential)),
+        "duplicate_ticket": attempt(lambda: ts.validate_graph(duplicate)),
     }
 
 
+def _events():
+    lines = (FIXTURES / "run_sample" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines]
+
+
 def rb12_envelope_schema():
-    events = (FIXTURES / "run_sample" / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    envelope = json.loads(events[0])
-    missing = [k for k in ENVELOPE_CONTRACT if k not in envelope]
-    type_errors = [k for k, types_ in ENVELOPE_CONTRACT.items()
-                   if k in envelope and not isinstance(envelope[k], types_)]
-    return {"required_keys": sorted(ENVELOPE_CONTRACT),
-            "present": not missing, "missing": missing,
-            "types_ok": not type_errors, "type_errors": sorted(type_errors)}
+    events = _events()
+    per_event = {}
+    present = True
+    types_ok = True
+    for role, env in (("request", events[0]), ("response", events[1])):
+        missing, type_errors = validate_types(ENVELOPE_CONTRACT, env)
+        per_event[role] = {"missing": missing, "type_errors": type_errors}
+        present = present and not missing
+        types_ok = types_ok and not type_errors
+    return {"required_keys": sorted(ENVELOPE_CONTRACT), "present": present,
+            "types_ok": types_ok, "events": per_event}
 
 
 def rb14_run_outputs():
-    sample = FIXTURES / "run_sample"
-    state = json.loads((sample / "state.json").read_text(encoding="utf-8"))
-    events = [json.loads(line) for line in (sample / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-    state_missing = [k for k in STATE_KEYS if k not in state]
-    request, response = events[0], events[1]
-    correlation_ok = (response.get("in_reply_to") == request.get("event_id")
-                      and response.get("run_id") == request.get("run_id")
-                      and response.get("commit_sha") == request.get("commit_sha"))
-    return {"state_keys_present": not state_missing, "state_missing": state_missing,
-            "status_in_machine": state.get("status") in WORKFLOW_STATES,
-            "request_type": request.get("type"), "response_type": response.get("type"),
-            "correlation_ok": correlation_ok}
+    state = json.loads((FIXTURES / "run_sample" / "state.json").read_text(encoding="utf-8"))
+    events = _events()
+    missing, type_errors = validate_types(STATE_CONTRACT, state)
+    correlation = correlation_report(events[0], events[1])
+    return {
+        "state_keys_present": not missing, "state_missing": missing,
+        "state_types_ok": not type_errors, "state_type_errors": type_errors,
+        "status_in_machine": state.get("status") in WORKFLOW_STATES,
+        "request_type": events[0].get("type"), "response_type": events[1].get("type"),
+        "correlation": correlation, "correlation_ok": correlation["ok"],
+    }
 
 
 SCENARIOS = {
@@ -325,9 +401,16 @@ SCENARIOS = {
 # --- Comparison, assertion and divergence injection --------------------------
 
 def compare_contract(expected, actual, path=""):
-    """Return a list of divergences between a golden value and an observed value."""
-    diffs = []
-    if isinstance(expected, dict) and isinstance(actual, dict):
+    """Return divergences between a golden value and an observed value.
+
+    JSON types are compared before values, so a boolean never equals a number.
+    """
+    here = path or "<root>"
+    type_expected, type_actual = json_type(expected), json_type(actual)
+    if type_expected != type_actual:
+        return [{"path": here, "expected": f"<{type_expected}>", "actual": f"<{type_actual}>"}]
+    if type_expected == "object":
+        diffs = []
         for key in sorted(set(expected) | set(actual)):
             child = f"{path}.{key}" if path else str(key)
             if key not in expected:
@@ -336,14 +419,17 @@ def compare_contract(expected, actual, path=""):
                 diffs.append({"path": child, "expected": expected[key], "actual": "<absent>"})
             else:
                 diffs.extend(compare_contract(expected[key], actual[key], child))
-    elif isinstance(expected, list) and isinstance(actual, list):
+        return diffs
+    if type_expected == "array":
+        diffs = []
         if len(expected) != len(actual):
-            diffs.append({"path": path or "<root>", "expected": f"len={len(expected)}", "actual": f"len={len(actual)}"})
+            diffs.append({"path": here, "expected": f"len={len(expected)}", "actual": f"len={len(actual)}"})
         for index in range(min(len(expected), len(actual))):
             diffs.extend(compare_contract(expected[index], actual[index], f"{path}[{index}]"))
-    elif expected != actual:
-        diffs.append({"path": path or "<root>", "expected": expected, "actual": actual})
-    return diffs
+        return diffs
+    if expected != actual:
+        return [{"path": here, "expected": expected, "actual": actual}]
+    return []
 
 
 def load_golden(name):
@@ -357,8 +443,8 @@ def assert_matches_golden(name, observed=None):
         observed = SCENARIOS[name]()
     diffs = compare_contract(expected, observed)
     if diffs:
-        lines = [f"  {d['path']}: attendu={d['expected']!r} obtenu={d['actual']!r}" for d in diffs]
-        raise AssertionError(f"Divergence de parite .a2a dans '{name}':\n" + "\n".join(lines))
+        lines = [f"  {d['path']}: expected={d['expected']!r} actual={d['actual']!r}" for d in diffs]
+        raise AssertionError(f"Parity divergence in '{name}':\n" + "\n".join(lines))
     return True
 
 
@@ -366,7 +452,7 @@ def inject_divergence(observed):
     """Apply one representative .a2a format divergence to a captured manifest."""
     mutated = copy.deepcopy(observed)
     manifest = mutated["manifest"]
-    manifest["review_mode"] = "multi"          # changed field value
+    manifest["review_mode"] = "multi"             # changed field value
     manifest.pop("outline_auto_writeback", None)  # removed field
     return mutated
 
@@ -386,10 +472,10 @@ def _demo_divergence():
     try:
         assert_matches_golden(name, mutated)
     except AssertionError as exc:
-        print("CA-02: divergence de format .a2a detectee, test de parite ROUGE.")
+        print("CA-02: .a2a format divergence detected; parity check is RED.")
         print(exc)
         return 1
-    print("CA-02 ECHEC: divergence introduite non detectee par le test de parite.")
+    print("CA-02 FAILURE: the injected divergence was not detected by the parity check.")
     return 2
 
 
