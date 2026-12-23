@@ -1,0 +1,8 @@
+{
+  "state_keys_present": true,
+  "state_missing": [],
+  "status_in_machine": true,
+  "request_type": "CODE_REVIEW_REQUEST",
+  "response_type": "CODE_APPROVED",
+  "correlation_ok": true
+}

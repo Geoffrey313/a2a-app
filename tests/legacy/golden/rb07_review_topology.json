@@ -1,0 +1,70 @@
+{
+  "single": {
+    "ok": true,
+    "value": {
+      "mode": "single",
+      "audit_ids": [
+        "a1"
+      ],
+      "roles": {
+        "impl": {
+          "id": "impl",
+          "engine": "claude",
+          "model": null,
+          "reasoning_effort": null,
+          "name": "a2a-us-003-claude"
+        },
+        "a1": {
+          "id": "a1",
+          "engine": "codex",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "high",
+          "focus": "general",
+          "name": "a2a-us-003-codex"
+        }
+      }
+    }
+  },
+  "multi": {
+    "ok": true,
+    "value": {
+      "mode": "multi",
+      "audit_ids": [
+        "a1",
+        "a2"
+      ],
+      "roles": {
+        "impl": {
+          "id": "impl",
+          "engine": "claude",
+          "model": null,
+          "reasoning_effort": null,
+          "name": "a2a-us-003-impl-claude"
+        },
+        "a1": {
+          "id": "a1",
+          "engine": "codex",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "high",
+          "focus": "functional_correctness_and_testing",
+          "name": "a2a-us-003-a1-codex"
+        },
+        "a2": {
+          "id": "a2",
+          "engine": "claude",
+          "model": "claude-opus-4-8",
+          "reasoning_effort": "high",
+          "focus": "architecture_robustness_and_simplicity",
+          "name": "a2a-us-003-a2-claude"
+        },
+        "arb": {
+          "id": "arb",
+          "engine": "codex",
+          "model": "gpt-6.2-sol",
+          "reasoning_effort": "high",
+          "name": "a2a-us-003-arb-codex"
+        }
+      }
+    }
+  }
+}

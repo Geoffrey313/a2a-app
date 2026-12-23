@@ -1,0 +1,11 @@
+{
+  "conditions": [],
+  "tickets": [
+    {"id": "T1", "title": "Bad id format", "result": "r",
+     "references": ["L1"], "criteria": ["c"], "verification": "v",
+     "depends_on": [], "conditions": []},
+    {"id": "T02", "title": "Second", "result": "r",
+     "references": ["L1"], "criteria": ["c"], "verification": "v",
+     "depends_on": [], "conditions": []}
+  ]
+}

@@ -1,0 +1,31 @@
+# Legacy-compatibility golden tests (A2A-US-003).
+# The suite needs the reference A2A Python harness (the oracle) and PyYAML, which
+# GitHub-hosted runners do not provide; it runs on a self-hosted runner that has
+# them. run.sh returns non-zero on a format divergence or a missing prerequisite,
+# turning this job red. Final wiring into the A2A-US-001 CI pipeline is pending
+# that story; keep this job in step with it on merge.
+name: legacy-compat
+
+on:
+  push:
+    paths:
+      - "tests/legacy/**"
+      - ".github/workflows/legacy-compat.yml"
+  pull_request:
+    paths:
+      - "tests/legacy/**"
+      - ".github/workflows/legacy-compat.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  legacy-compat:
+    # Self-hosted runner that carries the reference harness at A2A_HARNESS_DIR.
+    runs-on: [self-hosted, linux, a2a-harness]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run legacy compatibility suite
+        run: timeout --signal=TERM --kill-after=15s 20m bash tests/legacy/run.sh

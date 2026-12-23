@@ -1,0 +1,51 @@
+{
+  "manifest": {
+    "schema_version": 1,
+    "user_story": "A2A-US-003",
+    "project": "a2a-app",
+    "outline": {
+      "document_id": "00000000-0000-0000-0000-000000000003",
+      "title": "[A2A-US-003] Reference Document",
+      "url": "https://outline.example.test/doc/reference-us-003",
+      "collection_id": "00000000-0000-0000-0000-0000000000cc",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "revision": 1
+    },
+    "repository": "/ref/repo/a2a-app",
+    "base_branch": "main",
+    "run_directory": "<A2A_ROOT>/a2a-app/A2A-US-003",
+    "agents": {
+      "implementer": "a2a-us-003-claude",
+      "auditor": "a2a-us-003-codex"
+    },
+    "review_mode": "single",
+    "agent_roles": {
+      "impl": {
+        "id": "impl",
+        "engine": "claude",
+        "model": null,
+        "reasoning_effort": null,
+        "name": "a2a-us-003-claude"
+      },
+      "a1": {
+        "id": "a1",
+        "engine": "codex",
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "high",
+        "focus": "general",
+        "name": "a2a-us-003-codex"
+      }
+    },
+    "outline_auto_writeback": true,
+    "workflow_directory": "<WF_ROOT>/implementation-review",
+    "config_file": "/ref/a2a/config.yaml",
+    "decomposition": "us",
+    "run_id": "<RUN_ID>",
+    "created_at": "<TS>",
+    "launcher_status": "LAUNCHED",
+    "ready_agents": [
+      "a2a-us-003-codex"
+    ]
+  },
+  "manifest_perms": "0o600"
+}

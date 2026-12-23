@@ -1,0 +1,16 @@
+{
+  "conditions": [
+    {"id": "D01", "description": "Product decision recorded by the operator"}
+  ],
+  "tickets": [
+    {"id": "T01", "title": "First vertical slice", "result": "One observable behavior",
+     "references": ["L1"], "criteria": ["Given X, doing Y produces Z"],
+     "verification": "Targeted offline test", "depends_on": [], "conditions": []},
+    {"id": "T02", "title": "Second vertical slice", "result": "Another observable behavior",
+     "references": ["L1"], "criteria": ["Expected behavior"],
+     "verification": "Targeted isolated test", "depends_on": [], "conditions": []},
+    {"id": "T03", "title": "Dependent vertical slice", "result": "Integrated behavior",
+     "references": ["L2"], "criteria": ["Observable result"],
+     "verification": "Targeted regression", "depends_on": ["T01"], "conditions": ["D01"]}
+  ]
+}

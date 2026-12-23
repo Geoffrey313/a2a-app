@@ -1,0 +1,25 @@
+{
+  "required_keys": [
+    "artifact",
+    "base_sha",
+    "commit_sha",
+    "event_id",
+    "from",
+    "in_reply_to",
+    "iteration",
+    "plan_revision",
+    "plan_sha256",
+    "protocol",
+    "requirements_sha256",
+    "run_id",
+    "summary",
+    "timestamp",
+    "to",
+    "type",
+    "user_story"
+  ],
+  "present": true,
+  "missing": [],
+  "types_ok": true,
+  "type_errors": []
+}

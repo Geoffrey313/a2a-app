@@ -1,0 +1,26 @@
+{
+  "https://outline.example.test/doc/a2a-us-003-legacy-B8fQXcNLBC": {
+    "ok": true,
+    "value": "a2a-us-003-legacy-B8fQXcNLBC"
+  },
+  "https://outline.example.test/doc/slug/": {
+    "ok": true,
+    "value": "slug"
+  },
+  "http://outline.example.test/doc/slug": {
+    "ok": false,
+    "error": "Use an HTTPS document link from the configured Outline host."
+  },
+  "https://evil.test/doc/slug": {
+    "ok": false,
+    "error": "Use an HTTPS document link from the configured Outline host."
+  },
+  "https://outline.example.test/doc/slug#section": {
+    "ok": false,
+    "error": "Use the whole US document link, not an anchored section link."
+  },
+  "https://outline.example.test/collections/x": {
+    "ok": false,
+    "error": "Expected an Outline document link: https://<host>/doc/<slug>."
+  }
+}

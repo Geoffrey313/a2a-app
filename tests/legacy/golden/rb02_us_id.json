@@ -1,0 +1,34 @@
+{
+  "A2A-US-003": {
+    "ok": true,
+    "value": "A2A-US-003"
+  },
+  "qsc-us-126": {
+    "ok": true,
+    "value": "QSC-US-126"
+  },
+  "GL-US-160": {
+    "ok": true,
+    "value": "GL-US-160"
+  },
+  "APP-CORE-US-7": {
+    "ok": true,
+    "value": "APP-CORE-US-7"
+  },
+  "A2A-US-003-B": {
+    "ok": true,
+    "value": "A2A-US-003-B"
+  },
+  "NOTANID": {
+    "ok": false,
+    "error": "Expected an ID like QSC-US-126 or GL-US-160."
+  },
+  "US-1": {
+    "ok": false,
+    "error": "Expected an ID like QSC-US-126 or GL-US-160."
+  },
+  "A2A-US-": {
+    "ok": false,
+    "error": "Expected an ID like QSC-US-126 or GL-US-160."
+  }
+}

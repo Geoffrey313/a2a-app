@@ -1,0 +1,18 @@
+{
+  "[A2A-US-003] Legacy Compatibility": {
+    "ok": true,
+    "value": "A2A-US-003"
+  },
+  "A2A-US-003 bootstrap": {
+    "ok": true,
+    "value": "A2A-US-003"
+  },
+  "GL-US-160 and A2A-US-003": {
+    "ok": false,
+    "error": "The linked document title has 2 recognized US IDs. Provide --us-id with the configured project prefix explicitly."
+  },
+  "No identifier here": {
+    "ok": false,
+    "error": "The linked document title has 0 recognized US IDs. Provide --us-id with the configured project prefix explicitly."
+  }
+}
