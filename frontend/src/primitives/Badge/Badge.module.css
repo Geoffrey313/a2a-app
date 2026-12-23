@@ -1,0 +1,42 @@
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gap-icon);
+  min-height: 18px;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--tone-bg);
+  color: var(--tone-fg);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.4;
+}
+
+.text {
+  white-space: nowrap;
+}
+
+/* Disabled is shown as a neutral chip, not dimmed text: lowering opacity would
+   drop the label below the AA contrast threshold. */
+.disabled {
+  background: var(--sidebar);
+  color: var(--secondary);
+}
+
+.loading {
+  width: 52px;
+  height: 18px;
+  opacity: 0.6;
+}
+
+.remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}

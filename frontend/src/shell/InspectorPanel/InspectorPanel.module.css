@@ -1,0 +1,51 @@
+.panel {
+  position: relative;
+  display: flex;
+  height: 100%;
+  background: var(--panel);
+  border-left: 1px solid var(--edge);
+  flex: none;
+}
+
+.resizer {
+  position: absolute;
+  left: -3px;
+  top: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  background: transparent;
+}
+
+.resizer:hover,
+.resizer:focus-visible {
+  background: var(--accent-bg);
+}
+
+.inner {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  overflow: hidden;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--edge);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--font-size);
+  font-weight: var(--font-weight-semibold);
+}
+
+.body {
+  flex: 1;
+  overflow: auto;
+  padding: var(--space-3);
+  color: var(--secondary);
+}
