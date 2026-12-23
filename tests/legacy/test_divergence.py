@@ -94,6 +94,25 @@ class SchemaGuardTest(BoundedTestCase):
         self.assertFalse(report["run_id"])
         self.assertFalse(report["base_sha"])
 
+    def test_boolean_revision_or_iteration_in_state_is_rejected(self):
+        # Python treats True == 1; the nested revision and iteration must not.
+        state = json.loads((parity.FIXTURES / "run_sample" / "state.json").read_text(encoding="utf-8"))
+        request = self._sample_events()[0]
+        state["plan"]["revision"] = True
+        state["code"]["iteration"] = True
+        report = parity.state_binding_report(state, request)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["plan_revision"])
+        self.assertFalse(report["iteration"])
+
+    def test_completed_state_with_pending_review_is_rejected(self):
+        state = json.loads((parity.FIXTURES / "run_sample" / "state.json").read_text(encoding="utf-8"))
+        request = self._sample_events()[0]
+        state["status"] = "COMPLETED"  # a review is still pending
+        report = parity.state_binding_report(state, request)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["status_reviewing"])
+
     def test_malformed_timestamp_fails_volatile_check(self):
         self.assertFalse(parity.is_iso_utc_timestamp("2026-99-99T+"))
         self.assertFalse(parity.is_iso_utc_timestamp("2026-01-01"))  # no time component

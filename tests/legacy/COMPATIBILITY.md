@@ -66,8 +66,9 @@ the parity reference.
   `config_file`, `decomposition`; no `run_id` or `created_at` yet (RB-10).
 - The persisted manifest additionally carries `run_id`, `created_at`,
   `launcher_status` and `ready_agents`, is written atomically (temp file then
-  replace) and is private (`0o600`) (RB-13). `run_id` must match
-  `a2a-us-003-<12 hex>` and `created_at` must parse as an ISO 8601 UTC instant
+  replace) and is private (`0o600`) (RB-13). `run_id` has the form
+  `<us-id-lowercased>-<12 hex>` (here `a2a-us-003-<12 hex>`, derived from the US
+  id) and `created_at` must parse as an ISO 8601 UTC instant
   (the harness emits `datetime.now(timezone.utc).isoformat()`); parity checks both
   before normalizing them, so a dropped or malformed value (for example
   `2026-99-99T+`) stays a divergence rather than being recreated.

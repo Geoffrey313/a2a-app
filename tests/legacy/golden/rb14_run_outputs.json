@@ -19,6 +19,7 @@
   },
   "correlation_ok": true,
   "state_binding": {
+    "status_reviewing": true,
     "pending_matches_request": true,
     "run_id": true,
     "user_story": true,

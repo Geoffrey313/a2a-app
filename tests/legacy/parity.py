@@ -131,6 +131,11 @@ def json_type(value):
     return "other"
 
 
+def same_value(left, right):
+    """Equal only when the JSON types match too, so a boolean never equals 1."""
+    return json_type(left) == json_type(right) and left == right
+
+
 def validate_types(contract, obj):
     """Return (missing_keys, type_errors) of obj against a key -> JSON-types contract."""
     missing = [k for k in contract if k not in obj]
@@ -143,32 +148,35 @@ def correlation_report(request, response):
     """Check a response echoes its request identity (protocol section 5)."""
     report = {"in_reply_to": response.get("in_reply_to") == request.get("event_id")}
     for field in CORRELATION_FIELDS:
-        report[field] = response.get(field) == request.get(field)
+        report[field] = same_value(response.get(field), request.get(field))
     report["ok"] = all(report.values())
     return report
 
 
 def state_binding_report(state, request):
-    """Check a REVIEWING state is bound to its own pending request (protocol 4-5).
+    """Check a REVIEWING state is bound to its own pending request (protocol 3-5).
 
-    The state must await exactly this request and agree with it on run, user
-    story, plan revision, iteration and the applicable digests and SHAs, read
-    from the nested objects so an emptied or swapped section cannot pass.
+    The state must be in REVIEWING, await exactly this request, and agree with it
+    on run, user story, plan revision, iteration and the applicable digests and
+    SHAs, read from the nested objects and compared with their JSON type so an
+    emptied, swapped or type-changed section (for example a boolean revision)
+    cannot pass.
     """
     git = state.get("git") or {}
     requirements = state.get("requirements") or {}
     plan = state.get("plan") or {}
     code = state.get("code") or {}
     report = {
+        "status_reviewing": state.get("status") == "REVIEWING",
         "pending_matches_request": state.get("pending_event_id") == request.get("event_id"),
         "run_id": state.get("run_id") == request.get("run_id"),
         "user_story": state.get("user_story") == request.get("user_story"),
-        "requirements_sha256": requirements.get("sha256") == request.get("requirements_sha256"),
-        "plan_sha256": plan.get("approved_sha256") == request.get("plan_sha256"),
-        "plan_revision": plan.get("revision") == request.get("plan_revision"),
-        "iteration": code.get("iteration") == request.get("iteration"),
-        "base_sha": git.get("base_sha") == request.get("base_sha"),
-        "submitted_sha": git.get("submitted_sha") == request.get("commit_sha"),
+        "requirements_sha256": same_value(requirements.get("sha256"), request.get("requirements_sha256")),
+        "plan_sha256": same_value(plan.get("approved_sha256"), request.get("plan_sha256")),
+        "plan_revision": same_value(plan.get("revision"), request.get("plan_revision")),
+        "iteration": same_value(code.get("iteration"), request.get("iteration")),
+        "base_sha": same_value(git.get("base_sha"), request.get("base_sha")),
+        "submitted_sha": same_value(git.get("submitted_sha"), request.get("commit_sha")),
     }
     report["ok"] = all(report.values())
     return report
