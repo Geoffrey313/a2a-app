@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime
 import io
 import json
 import os
@@ -49,10 +50,26 @@ STATE_CONTRACT = {
 }
 
 # Correlation fields a response must echo from its request (protocol section 5).
-CORRELATION_FIELDS = ("run_id", "requirements_sha256", "plan_sha256", "base_sha", "commit_sha")
+CORRELATION_FIELDS = ("run_id", "requirements_sha256", "plan_sha256", "base_sha",
+                      "commit_sha", "plan_revision", "iteration")
 
 RUN_ID_FORM = re.compile(r"a2a-us-003-[0-9a-f]{12}")
-TIMESTAMP_FORM = re.compile(r"\d{4}-\d{2}-\d{2}T[0-9:.+\-]+")
+
+
+def is_iso_utc_timestamp(value):
+    """True when value is an ISO 8601 UTC timestamp in the harness's form.
+
+    The harness emits datetime.now(timezone.utc).isoformat(), so a valid value
+    parses and carries a zero UTC offset. A merely well-shaped string such as
+    '2026-99-99T+' is rejected because it names no real instant.
+    """
+    if not isinstance(value, str) or "T" not in value:
+        return False
+    try:
+        parsed = datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() == datetime.timedelta(0)
 
 
 def harness_dir() -> Path:
@@ -131,13 +148,38 @@ def correlation_report(request, response):
     return report
 
 
+def state_binding_report(state, request):
+    """Check a REVIEWING state is bound to its own pending request (protocol 4-5).
+
+    The state must await exactly this request and agree with it on run, user
+    story, plan revision, iteration and the applicable digests and SHAs, read
+    from the nested objects so an emptied or swapped section cannot pass.
+    """
+    git = state.get("git") or {}
+    requirements = state.get("requirements") or {}
+    plan = state.get("plan") or {}
+    code = state.get("code") or {}
+    report = {
+        "pending_matches_request": state.get("pending_event_id") == request.get("event_id"),
+        "run_id": state.get("run_id") == request.get("run_id"),
+        "user_story": state.get("user_story") == request.get("user_story"),
+        "requirements_sha256": requirements.get("sha256") == request.get("requirements_sha256"),
+        "plan_sha256": plan.get("approved_sha256") == request.get("plan_sha256"),
+        "plan_revision": plan.get("revision") == request.get("plan_revision"),
+        "iteration": code.get("iteration") == request.get("iteration"),
+        "base_sha": git.get("base_sha") == request.get("base_sha"),
+        "submitted_sha": git.get("submitted_sha") == request.get("commit_sha"),
+    }
+    report["ok"] = all(report.values())
+    return report
+
+
 def manifest_volatile_ok(manifest):
     """Check the manifest's volatile identifiers exist and keep their historical form."""
     run_id = manifest.get("run_id")
-    created = manifest.get("created_at")
     return {
         "run_id_ok": isinstance(run_id, str) and bool(RUN_ID_FORM.fullmatch(run_id)),
-        "created_at_ok": isinstance(created, str) and bool(TIMESTAMP_FORM.fullmatch(created)),
+        "created_at_ok": is_iso_utc_timestamp(manifest.get("created_at")),
     }
 
 
@@ -369,14 +411,17 @@ def rb12_envelope_schema():
 def rb14_run_outputs():
     state = json.loads((FIXTURES / "run_sample" / "state.json").read_text(encoding="utf-8"))
     events = _events()
+    request, response = events[0], events[1]
     missing, type_errors = validate_types(STATE_CONTRACT, state)
-    correlation = correlation_report(events[0], events[1])
+    correlation = correlation_report(request, response)
+    binding = state_binding_report(state, request)
     return {
         "state_keys_present": not missing, "state_missing": missing,
         "state_types_ok": not type_errors, "state_type_errors": type_errors,
         "status_in_machine": state.get("status") in WORKFLOW_STATES,
-        "request_type": events[0].get("type"), "response_type": events[1].get("type"),
+        "request_type": request.get("type"), "response_type": response.get("type"),
         "correlation": correlation, "correlation_ok": correlation["ok"],
+        "state_binding": binding, "state_binding_ok": binding["ok"],
     }
 
 

@@ -13,7 +13,22 @@
     "plan_sha256": true,
     "base_sha": true,
     "commit_sha": true,
+    "plan_revision": true,
+    "iteration": true,
     "ok": true
   },
-  "correlation_ok": true
+  "correlation_ok": true,
+  "state_binding": {
+    "pending_matches_request": true,
+    "run_id": true,
+    "user_story": true,
+    "requirements_sha256": true,
+    "plan_sha256": true,
+    "plan_revision": true,
+    "iteration": true,
+    "base_sha": true,
+    "submitted_sha": true,
+    "ok": true
+  },
+  "state_binding_ok": true
 }

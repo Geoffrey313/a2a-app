@@ -66,9 +66,11 @@ the parity reference.
   `config_file`, `decomposition`; no `run_id` or `created_at` yet (RB-10).
 - The persisted manifest additionally carries `run_id`, `created_at`,
   `launcher_status` and `ready_agents`, is written atomically (temp file then
-  replace) and is private (`0o600`) (RB-13). `run_id` and `created_at` must be
-  present and keep their historical form; parity checks their presence and shape
-  before normalizing them, so a dropped or malformed id stays a divergence.
+  replace) and is private (`0o600`) (RB-13). `run_id` must match
+  `a2a-us-003-<12 hex>` and `created_at` must parse as an ISO 8601 UTC instant
+  (the harness emits `datetime.now(timezone.utc).isoformat()`); parity checks both
+  before normalizing them, so a dropped or malformed value (for example
+  `2026-99-99T+`) stays a divergence rather than being recreated.
 
 ### 6. Workflow state and messages
 
@@ -82,8 +84,13 @@ the parity reference.
   `requirements_sha256`, `plan_revision`, `plan_sha256`, `iteration`, `base_sha`,
   `commit_sha`, `artifact`, `summary`) (RB-12). A response correlates with its
   request: `in_reply_to` equals the request `event_id`, and `run_id`,
-  `requirements_sha256`, `plan_sha256`, `base_sha` and `commit_sha` are echoed
-  unchanged (RB-14).
+  `requirements_sha256`, `plan_sha256`, `base_sha`, `commit_sha`, `plan_revision`
+  and `iteration` are echoed unchanged (RB-14).
+- A `REVIEWING` state is bound to its own pending request: `pending_event_id`
+  names that request, and `run_id`, `user_story`, the plan revision and digest,
+  the iteration, the base SHA and the submitted SHA read from the state's nested
+  objects all agree with it, so a state carrying another review's values is a
+  divergence (RB-14).
 
 ### 7. Ticket graph
 

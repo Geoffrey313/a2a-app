@@ -39,6 +39,7 @@ class ContractInvariantsTest(BoundedTestCase):
         self.assertTrue(observed["state_types_ok"], observed["state_type_errors"])
         self.assertTrue(observed["status_in_machine"])
         self.assertTrue(observed["correlation_ok"], observed["correlation"])
+        self.assertTrue(observed["state_binding_ok"], observed["state_binding"])
 
     def test_persisted_manifest_is_private_with_volatile_ids(self):
         observed = parity.SCENARIOS["rb13_manifest_persisted"]()

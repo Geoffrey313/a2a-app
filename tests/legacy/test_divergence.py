@@ -66,6 +66,43 @@ class SchemaGuardTest(BoundedTestCase):
         self.assertFalse(report["requirements_sha256"])
         self.assertFalse(report["in_reply_to"])
 
+    def test_response_revision_or_iteration_mismatch_breaks_correlation(self):
+        request, response = (copy.deepcopy(e) for e in self._sample_events())
+        response["plan_revision"] = 2  # request is revision 1
+        response["iteration"] = 99     # request is iteration 1
+        report = parity.correlation_report(request, response)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["plan_revision"])
+        self.assertFalse(report["iteration"])
+
+    def test_state_bound_to_a_foreign_request_is_rejected(self):
+        state = json.loads((parity.FIXTURES / "run_sample" / "state.json").read_text(encoding="utf-8"))
+        request = self._sample_events()[0]
+        self.assertTrue(parity.state_binding_report(state, request)["ok"])
+
+        foreign_pending = copy.deepcopy(state)
+        foreign_pending["pending_event_id"] = "different-event"
+        self.assertFalse(parity.state_binding_report(foreign_pending, request)["ok"])
+
+        emptied = copy.deepcopy(state)
+        emptied["run_id"] = "other-run"
+        emptied["git"] = {}
+        emptied["requirements"] = {}
+        emptied["plan"] = {}
+        report = parity.state_binding_report(emptied, request)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["run_id"])
+        self.assertFalse(report["base_sha"])
+
+    def test_malformed_timestamp_fails_volatile_check(self):
+        self.assertFalse(parity.is_iso_utc_timestamp("2026-99-99T+"))
+        self.assertFalse(parity.is_iso_utc_timestamp("2026-01-01"))  # no time component
+        self.assertTrue(parity.is_iso_utc_timestamp("2026-12-23T13:17:45.376123+00:00"))
+        dropped = parity.manifest_volatile_ok({"run_id": "a2a-us-003-0123456789ab",
+                                               "created_at": "2026-99-99T+"})
+        self.assertTrue(dropped["run_id_ok"])
+        self.assertFalse(dropped["created_at_ok"])
+
     def test_missing_manifest_run_id_is_flagged(self):
         manifest = {"created_at": "2026-01-01T00:00:00+00:00"}  # run_id dropped
         volatile = parity.manifest_volatile_ok(manifest)
