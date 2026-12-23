@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: build-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Tauri Linux build prerequisites, installed on the ephemeral runner only.
+      - name: Install Linux Tauri prerequisites
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libayatana-appindicator3-dev \
+            patchelf
+
+      # Installs the toolchain pinned by rust-toolchain.toml.
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.2'
+
+      - name: Enable corepack
+        run: corepack enable
+
+      # Frontend first: build produces apps/desktop/dist, required to compile the Tauri crate.
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend lint
+        working-directory: apps/desktop
+        run: pnpm run lint
+
+      - name: Frontend typecheck
+        working-directory: apps/desktop
+        run: pnpm run typecheck
+
+      - name: Frontend tests
+        working-directory: apps/desktop
+        run: pnpm run test
+
+      - name: Frontend build
+        working-directory: apps/desktop
+        run: pnpm run build
+
+      - name: Rust format
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --locked --workspace
+
+      # Unsigned desktop binary, locked resolution, no packaging.
+      - name: Tauri build (unsigned, no bundle)
+        working-directory: apps/desktop
+        run: pnpm tauri build --no-bundle -- --locked
+
+      - name: Verify desktop binary exists
+        shell: bash
+        run: test -f target/release/a2a-desktop
+
+      - name: Upload desktop binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2a-desktop-${{ matrix.os }}
+          path: target/release/a2a-desktop
+          if-no-files-found: error

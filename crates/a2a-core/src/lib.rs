@@ -1,0 +1,24 @@
+//! Shared application metadata for A2A Studio.
+
+/// Display name of the application, used by the CLI and the daemon.
+pub const APP_NAME: &str = "A2A Studio";
+
+/// Return the package version resolved at build time.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_name_is_the_product_name() {
+        assert_eq!(APP_NAME, "A2A Studio");
+    }
+
+    #[test]
+    fn version_is_not_empty() {
+        assert!(!version().is_empty());
+    }
+}
