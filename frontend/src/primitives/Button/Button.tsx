@@ -22,6 +22,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   ref,
 ) {
   const isDisabled = disabled === true || loading;
+  // The primary variant is a CA-02 representative surface: its background is the
+  // --primary token and its text the --on token. The recipe asserts both.
+  const isPrimary = variant === "primary";
   return (
     <button
       ref={ref}
@@ -30,6 +33,8 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       disabled={isDisabled}
       aria-busy={loading || undefined}
       data-loading={loading || undefined}
+      data-expect-token={isPrimary ? "primary" : undefined}
+      data-expect-text-token={isPrimary ? "on" : undefined}
       {...rest}
     >
       {loading ? <Spinner /> : startIcon}

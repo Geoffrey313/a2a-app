@@ -13,33 +13,52 @@ const EXPECTED: Record<Scheme, { base: string; text: string }> = {
 
 // Representative component surfaces (not the body), so a panel that fails to
 // switch with the theme is caught. Keyed by the data-expect-token attribute.
+// Surface (background) tokens, verbatim from light.css / dark.css. Covers
+// structural panels plus the primary button surface and the semantic status
+// tones rendered by the StatusIndicator dot.
 const TOKEN_RGB: Record<Scheme, Record<string, string>> = {
   light: {
     panel: "rgb(255, 255, 255)",
     base: "rgb(251, 251, 252)",
     sidebar: "rgb(242, 243, 245)",
     accent: "rgb(52, 107, 193)",
+    primary: "rgb(37, 38, 43)",
+    green: "rgb(40, 121, 79)",
+    amber: "rgb(147, 102, 24)",
+    red: "rgb(182, 75, 72)",
+    violet: "rgb(117, 98, 167)",
+    secondary: "rgb(72, 75, 83)",
   },
   dark: {
     panel: "rgb(37, 38, 44)",
     base: "rgb(32, 33, 38)",
     sidebar: "rgb(28, 29, 34)",
     accent: "rgb(147, 181, 241)",
+    primary: "rgb(232, 233, 238)",
+    green: "rgb(139, 207, 168)",
+    amber: "rgb(227, 186, 115)",
+    red: "rgb(240, 163, 160)",
+    violet: "rgb(184, 168, 235)",
+    secondary: "rgb(193, 194, 202)",
   },
 };
 
 // Text color tokens, for elements that set their own colour (data-expect-text-token).
 const TEXT_RGB: Record<Scheme, Record<string, string>> = {
-  light: { text: "rgb(32, 33, 38)", secondary: "rgb(72, 75, 83)" },
-  dark: { text: "rgb(237, 237, 240)", secondary: "rgb(193, 194, 202)" },
+  light: { text: "rgb(32, 33, 38)", secondary: "rgb(72, 75, 83)", on: "rgb(255, 255, 255)" },
+  dark: { text: "rgb(237, 237, 240)", secondary: "rgb(193, 194, 202)", on: "rgb(35, 36, 42)" },
 };
 
 // Representative stories that must carry the given surface tokens. If a story
 // loses its instrumented surface (so the recipe would silently stop checking a
-// real component), the missing target is turned into a failure.
+// real component), the missing target is turned into a failure. The set mirrors
+// the mandatory recipe list in the plan (AppShell, Sidebar, Card, Button,
+// StatusIndicator, Dialog).
 const REQUIRED_SURFACES: Record<string, string[]> = {
   "primitives-card--static": ["panel"],
   "primitives-dialog--open": ["panel"],
+  "primitives-button--primary": ["primary"],
+  "primitives-statusindicator--statuses": ["accent", "violet", "green", "amber", "red"],
   "shell-appshell--full": ["base", "sidebar", "panel"],
   "shell-sidebar--default": ["sidebar"],
   "shell-topbar--default": ["panel"],
