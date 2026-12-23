@@ -127,6 +127,13 @@ const config: TestRunnerConfig = {
       // label-in-name) stays enabled.
       axeOptions: { rules: { region: { enabled: false } } },
     });
+
+    // CA-05: when VISUAL_OUT is set, capture a real screenshot of each story in
+    // the resolved theme. The light and dark runs produce the visual evidence
+    // compared against the prototype (see frontend/VISUAL_REFERENCE.md).
+    if (process.env.VISUAL_OUT) {
+      await page.screenshot({ path: `${process.env.VISUAL_OUT}/${context.id}__${resolved}.png`, fullPage: true });
+    }
   },
 };
 
