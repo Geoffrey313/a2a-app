@@ -46,6 +46,11 @@ ambre = attente/blocage, rouge = erreur. Le texte d'état est toujours affiché.
 - Gabarits : sidebar 222 px, topbar 55 px, inspecteur 322 à 360 px, contenu max
   1600 px. Rythme d'espacement 8/12/16/24 px, rayons 7 à 12 px.
 - Typographie : police système, taille de base 13 px, letter-spacing -.08px.
+- Modales (Dialog, palette ⌘K) : le voile reprend le traitement du prototype dans
+  les deux thèmes, un voile sombre fixe `--overlay-scrim` (`#15161e55`, constante
+  de la règle `.dialog` du prototype) avec un flou de 3 px, et un panneau de
+  largeur maximale 560 px. Le traitement du plan arrière est donc identique en
+  Light et en Dark, sans polarité claire propre au mode clair.
 
 Le HTML de démonstration n'est pas intégré tel quel et aucun système visuel
 concurrent n'est créé.

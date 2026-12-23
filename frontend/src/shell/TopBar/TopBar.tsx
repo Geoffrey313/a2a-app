@@ -30,7 +30,7 @@ export function TopBar({ title, actions, onOpenCommand }: TopBarProps) {
   const ModeIcon = mode === "light" ? Sun : mode === "dark" ? Moon : Monitor;
 
   return (
-    <header className={styles.topbar}>
+    <header className={styles.topbar} data-expect-token="panel">
       <div className={styles.title}>{title}</div>
       <div className={styles.actions}>
         {actions}

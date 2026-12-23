@@ -28,6 +28,24 @@ const TOKEN_RGB: Record<Scheme, Record<string, string>> = {
   },
 };
 
+// Text color tokens, for elements that set their own colour (data-expect-text-token).
+const TEXT_RGB: Record<Scheme, Record<string, string>> = {
+  light: { text: "rgb(32, 33, 38)", secondary: "rgb(72, 75, 83)" },
+  dark: { text: "rgb(237, 237, 240)", secondary: "rgb(193, 194, 202)" },
+};
+
+// Representative stories that must carry the given surface tokens. If a story
+// loses its instrumented surface (so the recipe would silently stop checking a
+// real component), the missing target is turned into a failure.
+const REQUIRED_SURFACES: Record<string, string[]> = {
+  "primitives-card--static": ["panel"],
+  "primitives-dialog--open": ["panel"],
+  "shell-appshell--full": ["base", "sidebar", "panel"],
+  "shell-sidebar--default": ["sidebar"],
+  "shell-topbar--default": ["panel"],
+  "shell-inspectorpanel--default": ["panel"],
+};
+
 function emulatedScheme(): Scheme {
   return process.env.SB_COLOR_SCHEME === "dark" ? "dark" : "light";
 }
@@ -55,11 +73,19 @@ const config: TestRunnerConfig = {
           background: getComputedStyle(el).backgroundColor,
         });
       });
+      const texts: Array<{ token: string; color: string }> = [];
+      document.querySelectorAll<HTMLElement>("[data-expect-text-token]").forEach((el) => {
+        texts.push({
+          token: el.getAttribute("data-expect-text-token") ?? "",
+          color: getComputedStyle(el).color,
+        });
+      });
       return {
         applied: document.documentElement.dataset.theme,
         background: bodyStyle.backgroundColor,
         color: bodyStyle.color,
         swatches,
+        texts,
       };
     });
 
@@ -76,7 +102,10 @@ const config: TestRunnerConfig = {
       );
     }
 
-    // CA-02: representative component surfaces must switch with the theme too.
+    // CA-02: real component surfaces (Card, shell parts, Dialog panel, ...) must
+    // switch with the theme too. The data-expect-token attribute is baked onto the
+    // components themselves, so every story that renders one is checked, not only
+    // the theme-matrix swatches.
     for (const swatch of rendered.swatches) {
       const want = TOKEN_RGB[resolved][swatch.token];
       if (want === undefined) {
@@ -85,6 +114,33 @@ const config: TestRunnerConfig = {
       if (swatch.background !== want) {
         throw new Error(
           `Surface token "${swatch.token}" ${resolved} mismatch for ${context.id}: ${swatch.background} (expected ${want})`,
+        );
+      }
+    }
+
+    // CA-02: component text colours that are set explicitly (not inherited) must
+    // also resolve to the theme token.
+    for (const text of rendered.texts) {
+      const want = TEXT_RGB[resolved][text.token];
+      if (want === undefined) {
+        throw new Error(`Unknown data-expect-text-token "${text.token}" in story ${context.id}`);
+      }
+      if (text.color !== want) {
+        throw new Error(
+          `Text token "${text.token}" ${resolved} mismatch for ${context.id}: ${text.color} (expected ${want})`,
+        );
+      }
+    }
+
+    // CA-02: a representative story that lost its instrumented surface would stop
+    // being checked silently. Turn a missing expected target into a failure.
+    const required = REQUIRED_SURFACES[context.id];
+    if (required) {
+      const present = new Set(rendered.swatches.map((s) => s.token));
+      const missing = required.filter((token) => !present.has(token));
+      if (missing.length > 0) {
+        throw new Error(
+          `Story ${context.id} is missing expected surface target(s): ${missing.join(", ")}`,
         );
       }
     }

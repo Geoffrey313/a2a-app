@@ -48,6 +48,7 @@ export function Card({
         aria-busy={loading || undefined}
         onClick={disabled || loading ? undefined : onActivate}
         onKeyDown={onKeyDown}
+        data-expect-token="panel"
         {...rest}
       >
         {header && <div className={styles.header}>{header}</div>}
@@ -61,6 +62,7 @@ export function Card({
       className={cx(styles.card, disabled && styles.disabled)}
       data-disabled={disabled || undefined}
       aria-busy={loading || undefined}
+      data-expect-token="panel"
       {...rest}
     >
       {header && <div className={styles.header}>{header}</div>}

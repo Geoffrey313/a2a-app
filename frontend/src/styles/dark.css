@@ -27,4 +27,6 @@
   --primary: #e8e9ee;
   --on: #23242a;
   --shadow: 0 16px 55px #0005;
+  /* Same fixed modal overlay scrim as light.css (prototype .dialog rule). */
+  --overlay-scrim: #15161e55;
 }

@@ -75,7 +75,7 @@ export function Sidebar({
 
   let index = -1;
   return (
-    <nav className={styles.sidebar} aria-label={ariaLabel}>
+    <nav className={styles.sidebar} aria-label={ariaLabel} data-expect-token="sidebar">
       {header && <div className={styles.header}>{header}</div>}
       <div className={styles.scroll}>
         {groups.map((group) => (

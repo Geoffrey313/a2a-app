@@ -66,7 +66,7 @@ export function InspectorPanel({
   };
 
   return (
-    <aside className={styles.panel} style={{ width }} aria-label="Inspector">
+    <aside className={styles.panel} style={{ width }} aria-label="Inspector" data-expect-token="panel">
       {/* eslint-disable jsx-a11y/no-noninteractive-element-interactions, jsx-a11y/no-noninteractive-tabindex */}
       <div
         className={styles.resizer}

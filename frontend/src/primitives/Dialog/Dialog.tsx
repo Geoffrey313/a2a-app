@@ -134,11 +134,14 @@ export function Dialog({
         tabIndex={-1}
         onKeyDown={onKeyDown}
         onMouseDown={(event) => event.stopPropagation()}
+        data-expect-token="panel"
       >
         <h2 id={titleId} className={styles.title}>
           {title}
         </h2>
-        <div className={styles.body}>{children}</div>
+        <div className={styles.body} data-expect-text-token="secondary">
+          {children}
+        </div>
         {actions && <div className={styles.footer}>{actions}</div>}
       </div>
     </div>,

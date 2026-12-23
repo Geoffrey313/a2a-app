@@ -14,7 +14,7 @@ export interface AppShellProps {
  */
 export function AppShell({ sidebar, topBar, children, inspector }: AppShellProps) {
   return (
-    <div className={styles.shell}>
+    <div className={styles.shell} data-expect-token="base">
       {sidebar}
       <div className={styles.main}>
         {topBar}

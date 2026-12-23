@@ -27,4 +27,7 @@
   --primary: #25262b;
   --on: #fff;
   --shadow: 0 16px 55px #22233319;
+  /* Modal overlay scrim, taken verbatim from the prototype .dialog rule. It is a
+     fixed dark scrim in both themes, so the same value is set in dark.css. */
+  --overlay-scrim: #15161e55;
 }
