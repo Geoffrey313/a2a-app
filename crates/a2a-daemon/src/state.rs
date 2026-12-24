@@ -121,15 +121,10 @@ impl AppState {
         Ok(event)
     }
 
-    /// Confirmed events with seq greater than `cursor`, in order.
-    pub fn events_since(&self, cursor: u64) -> io::Result<Vec<Event>> {
-        let events = self.inner.store.load()?;
-        Ok(events.into_iter().filter(|e| e.seq > cursor).collect())
-    }
-
-    /// The full confirmed history.
-    pub fn load_events(&self) -> io::Result<Vec<Event>> {
-        self.inner.store.load()
+    /// A bounded, ordered page of confirmed events with seq greater than
+    /// `cursor`: at most `limit`, read without loading the whole journal.
+    pub fn events_since(&self, cursor: u64, limit: usize) -> io::Result<Vec<Event>> {
+        self.inner.store.load_from(cursor, limit)
     }
 
     /// Subscribe to live events. Subscribe before reading the log to avoid a

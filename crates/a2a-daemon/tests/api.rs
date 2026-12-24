@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use a2a_core::event_log::{EventStore, FileEventLog};
 use a2a_core::workflow::{Command, Engine, Event, FlowState};
+use a2a_daemon::api::EVENTS_PAGE_LIMIT;
 use a2a_daemon::config::DaemonConfig;
 use a2a_daemon::{client, startup, AppState};
 use reqwest::Client;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 fn tempdir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("a2a-daemon-it-{}", uuid::Uuid::new_v4()));
@@ -104,6 +106,9 @@ async fn ca04_unknown_command_is_422() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 422);
+    // The rejection keeps the typed error contract, not a plain-text body.
+    let body: a2a_daemon::dto::ApiError = resp.json().await.unwrap();
+    assert_eq!(body.code, "unknown_command");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -119,7 +124,9 @@ async fn ca02_state_is_restored_after_restart() {
     client::send_command(&client, &base, &handshake.session_id, Command::Pause)
         .await
         .unwrap();
+    // Stop the first daemon and wait for it to drop, releasing the journal lock.
     server.abort();
+    let _ = server.await;
 
     // A fresh process over the same data directory restores the history.
     let (base2, _server2) = serve(state_in(&dir)).await;
@@ -145,6 +152,118 @@ impl EventStore for FailFirstStore {
     fn load(&self) -> io::Result<Vec<Event>> {
         self.inner.load()
     }
+    fn load_from(&self, after_seq: u64, limit: usize) -> io::Result<Vec<Event>> {
+        self.inner.load_from(after_seq, limit)
+    }
+}
+
+/// A store whose reads can be made to fail, to exercise read-failure handling.
+struct FlakyReadStore {
+    inner: FileEventLog,
+    fail_reads: AtomicBool,
+}
+
+impl EventStore for FlakyReadStore {
+    fn append(&self, event: &Event) -> io::Result<()> {
+        self.inner.append(event)
+    }
+    fn load(&self) -> io::Result<Vec<Event>> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        self.inner.load()
+    }
+    fn load_from(&self, after_seq: u64, limit: usize) -> io::Result<Vec<Event>> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        self.inner.load_from(after_seq, limit)
+    }
+}
+
+#[tokio::test]
+async fn c005_01_a_second_daemon_on_the_same_directory_is_refused() {
+    let dir = tempdir();
+    let _first = state_in(&dir); // holds the exclusive journal lock
+    let config = DaemonConfig {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+    };
+    assert!(
+        startup(&config).is_err(),
+        "a second daemon on the same journal must be refused"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn c005_03_sse_read_failure_does_not_skip_a_confirmed_event() {
+    let dir = tempdir();
+    let store = Arc::new(FlakyReadStore {
+        inner: FileEventLog::open(&dir).unwrap().log,
+        fail_reads: AtomicBool::new(false),
+    });
+    let state = AppState::new(Engine::new(), store.clone());
+    let (base, _server) = serve(state).await;
+    let client = Client::new();
+    let handshake = client::open_session(&client, &base).await.unwrap();
+    client::send_command(&client, &base, &handshake.session_id, Command::Start)
+        .await
+        .unwrap(); // seq 1 confirmed
+
+    // While the journal is unreadable, the stream must not return a 200 that
+    // skips the confirmed event.
+    store.fail_reads.store(true, Ordering::SeqCst);
+    let resp = client
+        .get(format!("{base}/api/v1/events?cursor=0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 500);
+
+    // Once readable again, the first event delivered from cursor 0 is seq 1.
+    store.fail_reads.store(false, Ordering::SeqCst);
+    let received = client::read_events(&client, &base, 0, 1, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(received[0].seq, 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn c005_05_events_since_is_bounded_and_pages_contiguously() {
+    let dir = tempdir();
+    let state = state_in(&dir);
+    let handshake = state.open_session();
+    let session = Uuid::parse_str(&handshake.session_id).unwrap();
+    state.submit(session, Command::Start).unwrap();
+    // Cycle pause/resume to produce more events than one page holds.
+    for _ in 0..EVENTS_PAGE_LIMIT {
+        state.submit(session, Command::Pause).unwrap();
+        state.submit(session, Command::Resume).unwrap();
+    }
+
+    let first = state.events_since(0, EVENTS_PAGE_LIMIT).unwrap();
+    assert_eq!(first.len(), EVENTS_PAGE_LIMIT, "page must be bounded");
+    assert_eq!(first.first().unwrap().seq, 1);
+
+    // Paging to the end stays contiguous with no gap or overlap.
+    let mut cursor = first.last().unwrap().seq;
+    let mut total = first.len() as u64;
+    loop {
+        let page = state.events_since(cursor, EVENTS_PAGE_LIMIT).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        assert_eq!(page.first().unwrap().seq, cursor + 1);
+        cursor = page.last().unwrap().seq;
+        total += page.len() as u64;
+    }
+    assert_eq!(
+        total, cursor,
+        "every event seen exactly once up to the last seq"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]

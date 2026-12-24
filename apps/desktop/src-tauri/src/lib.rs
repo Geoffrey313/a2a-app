@@ -1,6 +1,12 @@
 //! A2A Studio desktop shell: a thin, typed IPC bridge between the WebView and
 //! the loopback daemon. Commands forward to the daemon client; a background
 //! relay pushes live daemon events to the WebView as `flow-event`.
+//!
+//! The daemon base URL is read from `A2AD_BASE` (default `http://127.0.0.1:8787`)
+//! and must target a loopback host; a non-loopback destination is refused so the
+//! shell never exchanges a session with a remote host. To point the shell at a
+//! daemon started on a custom loopback port (its `A2AD_ADDR`), set `A2AD_BASE`
+//! to the matching `http://127.0.0.1:<port>`.
 
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::client::{self, ClientError};
@@ -18,14 +24,36 @@ pub struct DesktopState {
 }
 
 impl DesktopState {
-    /// Build state from the environment, defaulting to the loopback daemon.
-    pub fn from_env() -> Self {
-        let base = std::env::var("A2AD_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
-        Self {
+    /// Build state from the environment, requiring a loopback daemon base.
+    pub fn from_env() -> Result<Self, String> {
+        let base = resolve_base(std::env::var("A2AD_BASE").ok())?;
+        Ok(Self {
             client: Client::new(),
             base,
-        }
+        })
     }
+}
+
+/// Resolve and validate the daemon base URL, enforcing a loopback host.
+fn resolve_base(raw: Option<String>) -> Result<String, String> {
+    let base = raw.unwrap_or_else(|| DEFAULT_BASE.to_string());
+    let url = reqwest::Url::parse(&base).map_err(|e| format!("invalid A2AD_BASE '{base}': {e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("A2AD_BASE has no host: {base}"))?;
+    let is_loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if !is_loopback {
+        return Err(format!(
+            "A2AD_BASE must target a loopback host, got '{base}'"
+        ));
+    }
+    Ok(base)
 }
 
 fn to_message(err: ClientError) -> String {
@@ -77,7 +105,8 @@ async fn relay<R: tauri::Runtime>(app: AppHandle<R>, client: Client, base: Strin
 pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
         .setup(|app| {
-            let state = DesktopState::from_env();
+            let state =
+                DesktopState::from_env().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             let handle = app.handle().clone();
             let client = state.client.clone();
             let base = state.base.clone();
@@ -213,11 +242,33 @@ mod tests {
         .unwrap();
         assert_eq!(event.seq, 1);
 
+        // get_state and events_since are reachable through the same IPC layer.
+        let view: StateView =
+            serde_json::from_value(body_json(invoke(&webview, "get_state", json!({})).unwrap()))
+                .unwrap();
+        assert_eq!(view.cursor, 1);
+        let caught_up: Vec<Event> = serde_json::from_value(body_json(
+            invoke(&webview, "events_since", json!({ "cursor": 0 })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(caught_up.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1]);
+
         // The relay emits that event to the WebView as a flow-event.
         let emitted = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("flow-event not emitted in time")
             .expect("relay channel closed");
         assert_eq!(emitted.seq, 1);
+    }
+
+    #[test]
+    fn resolve_base_requires_a_loopback_host() {
+        assert!(resolve_base(None).is_ok());
+        assert!(resolve_base(Some("http://127.0.0.1:9001".into())).is_ok());
+        assert!(resolve_base(Some("http://localhost:9001".into())).is_ok());
+        assert!(resolve_base(Some("http://[::1]:9001".into())).is_ok());
+        assert!(resolve_base(Some("http://10.0.0.5:8787".into())).is_err());
+        assert!(resolve_base(Some("http://example.com".into())).is_err());
+        assert!(resolve_base(Some("not a url".into())).is_err());
     }
 }

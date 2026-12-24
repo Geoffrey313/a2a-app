@@ -52,8 +52,16 @@ export function useFlow() {
       setView({ state: handshake.state, cursor: handshake.cursor });
       // getState confirms the snapshot the handshake already carried.
       await getState();
-      for (const event of await eventsSince(cursorRef.current)) {
-        apply(event);
+      // Catch up in bounded pages until the journal has nothing newer; apply
+      // advances the cursor, so pages stay contiguous and never overlap.
+      for (;;) {
+        const page = await eventsSince(cursorRef.current);
+        if (page.length === 0) {
+          break;
+        }
+        for (const event of page) {
+          apply(event);
+        }
       }
       for (const event of buffer) {
         apply(event);

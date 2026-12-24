@@ -5,6 +5,7 @@
 //! file is present, then a local default. The registry is read and validated
 //! only, never migrated, so starting the daemon has no write side effect.
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,7 @@ pub struct EnvInputs {
 pub enum DaemonConfigError {
     Addr(String),
     ConfigPathMissing(PathBuf),
+    ConfigPathInaccessible(PathBuf, io::Error),
     Config(ConfigError),
 }
 
@@ -44,6 +46,9 @@ impl std::fmt::Display for DaemonConfigError {
             Self::Addr(msg) => write!(f, "{msg}"),
             Self::ConfigPathMissing(path) => {
                 write!(f, "configured A2A_CONFIG not found: {}", path.display())
+            }
+            Self::ConfigPathInaccessible(path, err) => {
+                write!(f, "config path {} is not accessible: {err}", path.display())
             }
             Self::Config(err) => write!(f, "workspace configuration is invalid: {err}"),
         }
@@ -98,15 +103,20 @@ impl DaemonConfig {
             Some(p) => (PathBuf::from(p), true),
             None => (default_config_path.to_path_buf(), false),
         };
-        if config_path.exists() {
-            let cfg = a2a_core::config::load(&config_path).map_err(DaemonConfigError::Config)?;
-            a2a_core::config::validate(&cfg).map_err(DaemonConfigError::Config)?;
-            let workspace = cfg.workspace().map_err(DaemonConfigError::Config)?;
-            Ok(PathBuf::from(workspace.a2a).join(DAEMON_STATE_DIR))
-        } else if explicit {
-            Err(DaemonConfigError::ConfigPathMissing(config_path))
-        } else {
-            Ok(default_data_dir.to_path_buf())
+        // An access error is not an absence: only a confirmed non-existent
+        // config may fall back, so a present but unreadable path never
+        // silently switches the daemon to a different journal.
+        match config_path.try_exists() {
+            Ok(true) => {
+                let cfg =
+                    a2a_core::config::load(&config_path).map_err(DaemonConfigError::Config)?;
+                a2a_core::config::validate(&cfg).map_err(DaemonConfigError::Config)?;
+                let workspace = cfg.workspace().map_err(DaemonConfigError::Config)?;
+                Ok(PathBuf::from(workspace.a2a).join(DAEMON_STATE_DIR))
+            }
+            Ok(false) if explicit => Err(DaemonConfigError::ConfigPathMissing(config_path)),
+            Ok(false) => Ok(default_data_dir.to_path_buf()),
+            Err(e) => Err(DaemonConfigError::ConfigPathInaccessible(config_path, e)),
         }
     }
 
@@ -201,6 +211,27 @@ mod tests {
         let err =
             DaemonConfig::resolve(env, Path::new("/unused"), Path::new("/default")).unwrap_err();
         assert!(matches!(err, DaemonConfigError::Config(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn inaccessible_config_path_is_an_error_not_a_fallback() {
+        let dir = tempdir();
+        // A regular file used as a parent directory makes traversal fail with
+        // ENOTDIR, which try_exists reports as an error rather than absence.
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let config_path = file.join("config.yaml");
+        let env = EnvInputs {
+            config_path: Some(config_path.to_string_lossy().into()),
+            ..Default::default()
+        };
+        let err =
+            DaemonConfig::resolve(env, Path::new("/unused"), Path::new("/default")).unwrap_err();
+        assert!(matches!(
+            err,
+            DaemonConfigError::ConfigPathInaccessible(_, _)
+        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
