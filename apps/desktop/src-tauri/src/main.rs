@@ -1,9 +1,7 @@
-//! A2A Studio desktop shell. Bootstrap skeleton: opens the main window.
+//! A2A Studio desktop shell binary entry point.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    tauri::Builder::default()
-        .run(tauri::generate_context!())
-        .expect("error while running the A2A Studio desktop shell");
+    a2a_desktop::run();
 }

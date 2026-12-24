@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "a2a_desktop"
+path = "src/lib.rs"
+
 [[bin]]
 name = "a2a-desktop"
 path = "src/main.rs"
@@ -14,6 +18,15 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 a2a-core = { workspace = true }
+a2a-daemon = { workspace = true }
 tauri = { version = "2", features = [] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Loopback client to the daemon; no TLS needed for 127.0.0.1.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+axum = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }

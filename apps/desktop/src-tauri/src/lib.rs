@@ -1,0 +1,223 @@
+//! A2A Studio desktop shell: a thin, typed IPC bridge between the WebView and
+//! the loopback daemon. Commands forward to the daemon client; a background
+//! relay pushes live daemon events to the WebView as `flow-event`.
+
+use a2a_core::workflow::{Command, Event};
+use a2a_daemon::client::{self, ClientError};
+use a2a_daemon::dto::{SessionHandshake, StateView};
+use reqwest::Client;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const DEFAULT_BASE: &str = "http://127.0.0.1:8787";
+const FLOW_EVENT: &str = "flow-event";
+
+/// Shell-side state: the HTTP client and the daemon base URL.
+pub struct DesktopState {
+    client: Client,
+    base: String,
+}
+
+impl DesktopState {
+    /// Build state from the environment, defaulting to the loopback daemon.
+    pub fn from_env() -> Self {
+        let base = std::env::var("A2AD_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
+        Self {
+            client: Client::new(),
+            base,
+        }
+    }
+}
+
+fn to_message(err: ClientError) -> String {
+    err.to_string()
+}
+
+#[tauri::command]
+async fn open_session(state: State<'_, DesktopState>) -> Result<SessionHandshake, String> {
+    client::open_session(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_state(state: State<'_, DesktopState>) -> Result<StateView, String> {
+    client::get_state(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn send_command(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    command: Command,
+) -> Result<Event, String> {
+    client::send_command(&state.client, &state.base, &session_id, command)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn events_since(state: State<'_, DesktopState>, cursor: u64) -> Result<Vec<Event>, String> {
+    client::events_since(&state.client, &state.base, cursor)
+        .await
+        .map_err(to_message)
+}
+
+/// Relay live daemon events to the WebView, reconnecting from the last
+/// delivered seq. Runs for the lifetime of the shell.
+async fn relay<R: tauri::Runtime>(app: AppHandle<R>, client: Client, base: String) {
+    client::follow_events(&client, &base, 0, move |event| {
+        let _ = app.emit(FLOW_EVENT, event);
+    })
+    .await;
+}
+
+/// Register commands and the event relay on a Tauri builder.
+pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder
+        .setup(|app| {
+            let state = DesktopState::from_env();
+            let handle = app.handle().clone();
+            let client = state.client.clone();
+            let base = state.base.clone();
+            app.manage(state);
+            tauri::async_runtime::spawn(relay(handle, client, base));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            open_session,
+            get_state,
+            send_command,
+            events_since
+        ])
+}
+
+/// Launch the desktop shell.
+pub fn run() {
+    configure(tauri::Builder::default())
+        .run(tauri::generate_context!())
+        .expect("error while running the A2A Studio desktop shell");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use a2a_daemon::config::DaemonConfig;
+    use serde_json::json;
+    use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    use tauri::webview::InvokeRequest;
+    use tauri::{Listener, WebviewWindowBuilder};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    async fn spawn_daemon() -> String {
+        let dir = std::env::temp_dir().join(format!("a2a-shell-it-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = DaemonConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir,
+        };
+        let state = a2a_daemon::startup(&config).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, a2a_daemon::api::router(state))
+                .await
+                .unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn invoke(
+        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+        body: serde_json::Value,
+    ) -> Result<InvokeResponseBody, serde_json::Value> {
+        get_ipc_response(
+            webview,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                // The local origin differs by platform; a non-local URL would
+                // make the ACL treat these app commands as remote.
+                url: if cfg!(any(windows, target_os = "android")) {
+                    "http://tauri.localhost".parse().unwrap()
+                } else {
+                    "tauri://localhost".parse().unwrap()
+                },
+                body: InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+    }
+
+    fn body_json(response: InvokeResponseBody) -> serde_json::Value {
+        match response {
+            InvokeResponseBody::Json(s) => serde_json::from_str(&s).unwrap(),
+            InvokeResponseBody::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        }
+    }
+
+    // Multi-thread: get_ipc_response blocks the calling thread while the async
+    // command performs a loopback request, so the daemon server must run on
+    // another worker thread to accept it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipc_commands_drive_the_daemon_and_relay_emits_flow_event() {
+        let base = spawn_daemon().await;
+
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: Client::new(),
+                base: base.clone(),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+
+        // Start the relay against the live daemon with this app's handle.
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(relay(handle, Client::new(), base.clone()));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+        app.listen(FLOW_EVENT, move |event| {
+            if let Ok(parsed) = serde_json::from_str::<Event>(event.payload()) {
+                let _ = tx.send(parsed);
+            }
+        });
+
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        // open_session reaches the daemon through the real IPC command.
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(handshake.cursor, 0);
+
+        // send_command drives a real transition across the boundary.
+        let event: Event = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "send_command",
+                json!({ "sessionId": handshake.session_id, "command": "start" }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(event.seq, 1);
+
+        // The relay emits that event to the WebView as a flow-event.
+        let emitted = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("flow-event not emitted in time")
+            .expect("relay channel closed");
+        assert_eq!(emitted.seq, 1);
+    }
+}

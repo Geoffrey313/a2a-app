@@ -15,6 +15,7 @@ name = "a2a-core"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "serde",
  "serde_json",
  "serde_yaml",
  "thiserror 2.0.24",
@@ -28,8 +29,12 @@ version = "0.1.0"
 dependencies = [
  "a2a-core",
  "axum",
+ "futures-util",
+ "reqwest",
  "serde",
+ "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -37,10 +42,15 @@ name = "a2a-desktop"
 version = "0.1.0"
 dependencies = [
  "a2a-core",
+ "a2a-daemon",
+ "axum",
+ "reqwest",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
