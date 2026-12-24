@@ -1,0 +1,55 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+const h = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: h.listen }));
+
+import App from './App';
+
+beforeEach(() => {
+  (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+  h.listen.mockReset();
+  h.listen.mockResolvedValue(() => undefined);
+  h.invoke.mockReset();
+  h.invoke.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case 'open_session':
+        return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+      case 'get_state':
+        return Promise.resolve({ state: 'idle', cursor: 0 });
+      case 'events_since':
+        return Promise.resolve([]);
+      case 'send_command':
+        return Promise.resolve({ state: 'running', cursor: 1 });
+      case 'list_engine_types':
+        return Promise.resolve([]);
+      case 'list_engines':
+        return Promise.resolve([]);
+      case 'get_role_assignments':
+        return Promise.resolve({});
+      default:
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+    }
+  });
+});
+
+afterEach(() => {
+  delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+});
+
+it('shows Flow by default and switches to the Agents screen', async () => {
+  const user = userEvent.setup();
+  render(<App />);
+
+  // Flow is the default view.
+  await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('idle'));
+
+  await user.click(screen.getByRole('button', { name: /Agents/ }));
+  await waitFor(() => expect(screen.getByText('Engine catalog')).toBeInTheDocument());
+  expect(screen.queryByTestId('flow-state')).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: /Flow/ }));
+  await waitFor(() => expect(screen.getByTestId('flow-state')).toBeInTheDocument());
+});

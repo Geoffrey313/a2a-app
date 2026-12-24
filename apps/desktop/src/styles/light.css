@@ -1,0 +1,33 @@
+/* Light theme semantic color and shadow tokens.
+   Values are taken verbatim from the prototype :root block (decision D1).
+   This file and dark.css are the only places hexadecimal colors may appear. */
+
+:root {
+  color-scheme: light;
+  --text: #202126;
+  --secondary: #484b53;
+  --muted: #777a84;
+  --edge: #e5e6e9;
+  --panel: #fff;
+  --base: #fbfbfc;
+  --sidebar: #f2f3f5;
+  --hover: #f1f3f6;
+  --sel: #e5e8ec;
+  --selected: #eff4fc;
+  --accent: #346bc1;
+  --accent-bg: #edf3ff;
+  --green: #28794f;
+  --green-bg: #edf6f1;
+  --amber: #936618;
+  --amber-bg: #fff5e3;
+  --red: #b64b48;
+  --red-bg: #fceeed;
+  --violet: #7562a7;
+  --violet-bg: #f1eefb;
+  --primary: #25262b;
+  --on: #fff;
+  --shadow: 0 16px 55px #22233319;
+  /* Modal overlay scrim, taken verbatim from the prototype .dialog rule. It is a
+     fixed dark scrim in both themes, so the same value is set in dark.css. */
+  --overlay-scrim: #15161e55;
+}

@@ -1,38 +1,42 @@
+import { useState } from 'react';
+import { Activity, Cpu } from 'lucide-react';
 import { APP_NAME } from './appInfo';
-import { useFlow } from './useFlow';
-import type { Command, FlowState } from './api/types';
+import { AppShell, Sidebar, TopBar } from './shell';
+import type { SidebarGroup } from './shell';
+import { ThemeProvider } from './theme';
+import { FlowView } from './flow/FlowView';
+import { AgentsScreen } from './agents/AgentsScreen';
 
-const COMMANDS: Record<FlowState, Command[]> = {
-  idle: ['start'],
-  running: ['pause', 'stop'],
-  paused: ['resume', 'stop'],
-  stopped: [],
-};
+type View = 'flow' | 'agents';
 
-const LABELS: Record<Command, string> = {
-  start: 'Start',
-  pause: 'Pause',
-  resume: 'Resume',
-  stop: 'Stop',
-};
+const NAV: SidebarGroup[] = [
+  {
+    id: 'nav',
+    items: [
+      { id: 'flow', label: 'Flow', icon: <Activity size={15} /> },
+      { id: 'agents', label: 'Agents', icon: <Cpu size={15} /> },
+    ],
+  },
+];
 
 export default function App() {
-  const { state, cursor, error, submit } = useFlow();
+  const [view, setView] = useState<View>('flow');
 
   return (
-    <main>
-      <h1>{APP_NAME}</h1>
-      <p>
-        Flow state: <strong data-testid="flow-state">{state}</strong> (seq {cursor})
-      </p>
-      <div>
-        {COMMANDS[state].map((command) => (
-          <button key={command} type="button" onClick={() => void submit(command)}>
-            {LABELS[command]}
-          </button>
-        ))}
-      </div>
-      {error && <p role="alert">{error}</p>}
-    </main>
+    <ThemeProvider>
+      <AppShell
+        sidebar={
+          <Sidebar
+            groups={NAV}
+            activeId={view}
+            onSelect={(id) => setView(id as View)}
+            ariaLabel="Primary"
+          />
+        }
+        topBar={<TopBar title={<h1>{APP_NAME}</h1>} />}
+      >
+        {view === 'flow' ? <FlowView /> : <AgentsScreen />}
+      </AppShell>
+    </ThemeProvider>
   );
 }

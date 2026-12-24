@@ -12,9 +12,11 @@
 //! the validated loopback base is the only destination reached: a redirect to
 //! another origin is surfaced as a non-success status, never followed.
 
+use a2a_core::agents::{EngineType, ProfileTest, RoleAssignments};
 use a2a_core::workflow::{Command, Event};
+use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
-use a2a_daemon::dto::{SessionHandshake, StateView};
+use a2a_daemon::dto::{EngineProfileDto, SessionHandshake, StateView};
 use reqwest::Client;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -107,6 +109,69 @@ async fn events_since(state: State<'_, DesktopState>, cursor: u64) -> Result<Vec
         .map_err(to_message)
 }
 
+#[tauri::command]
+async fn list_engine_types(state: State<'_, DesktopState>) -> Result<Vec<EngineType>, String> {
+    client::list_engine_types(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn list_engines(state: State<'_, DesktopState>) -> Result<Vec<EngineProfileDto>, String> {
+    client::list_engines(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn create_engine(
+    state: State<'_, DesktopState>,
+    input: ProfileInput,
+) -> Result<EngineProfileDto, String> {
+    client::create_engine(&state.client, &state.base, &input)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn update_engine(
+    state: State<'_, DesktopState>,
+    id: String,
+    input: ProfileInput,
+) -> Result<EngineProfileDto, String> {
+    client::update_engine(&state.client, &state.base, &id, &input)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn test_engine(
+    state: State<'_, DesktopState>,
+    id: String,
+    simulate_license_invalid: bool,
+) -> Result<ProfileTest, String> {
+    client::test_engine(&state.client, &state.base, &id, simulate_license_invalid)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_role_assignments(state: State<'_, DesktopState>) -> Result<RoleAssignments, String> {
+    client::get_role_assignments(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn set_role_assignments(
+    state: State<'_, DesktopState>,
+    assignments: RoleAssignments,
+) -> Result<RoleAssignments, String> {
+    client::set_role_assignments(&state.client, &state.base, &assignments)
+        .await
+        .map_err(to_message)
+}
+
 /// Relay live daemon events to the WebView, reconnecting from the last
 /// delivered seq. Runs for the lifetime of the shell.
 async fn relay<R: tauri::Runtime>(app: AppHandle<R>, client: Client, base: String) {
@@ -133,7 +198,14 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             open_session,
             get_state,
             send_command,
-            events_since
+            events_since,
+            list_engine_types,
+            list_engines,
+            create_engine,
+            update_engine,
+            test_engine,
+            get_role_assignments,
+            set_role_assignments
         ])
 }
 
@@ -320,5 +392,64 @@ mod tests {
         assert!(resolve_base(Some("http://10.0.0.5:8787".into())).is_err());
         assert!(resolve_base(Some("http://example.com".into())).is_err());
         assert!(resolve_base(Some("not a url".into())).is_err());
+    }
+
+    // The agents IPC commands reach the daemon across the real boundary:
+    // create a profile, list it back, evaluate it, and assign it to a role.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agents_ipc_commands_drive_the_daemon() {
+        let base = spawn_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let created: EngineProfileDto = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "create_engine",
+                json!({ "input": { "name": "My Claude", "engine": "claude", "model": "example-model" } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(created.profile.name, "My Claude");
+        let id = created.profile.id.clone();
+
+        let listed: Vec<EngineProfileDto> = serde_json::from_value(body_json(
+            invoke(&webview, "list_engines", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert!(listed.iter().any(|p| p.profile.id == id));
+
+        // The evaluation crosses the boundary and returns a typed status.
+        let test: ProfileTest = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "test_engine",
+                json!({ "id": id, "simulateLicenseInvalid": false }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(!test.message.is_empty());
+
+        // Assigning the profile to a role persists and reads back.
+        let stored: RoleAssignments = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "set_role_assignments",
+                json!({ "assignments": { "implementer": id } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(stored.by_role.len(), 1);
     }
 }

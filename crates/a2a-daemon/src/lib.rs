@@ -1,6 +1,7 @@
 //! A2A core daemon: typed configuration, service-owned state, the HTTP API and
 //! the loopback client used by the desktop shell.
 
+pub mod agents_store;
 pub mod api;
 pub mod client;
 pub mod config;

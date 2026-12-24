@@ -5,20 +5,22 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
+use a2a_core::agents::{EngineProfile, RoleAssignments};
 use a2a_core::workflow::{CommandError, Event};
 
-use crate::dto::{ApiError, CommandRequest, EventsPage};
+use crate::agents_store::{ProfileInput, StoreError};
+use crate::dto::{ApiError, CommandRequest, EngineProfileDto, EventsPage, TestProfileRequest};
 use crate::state::{AppState, SubmitError};
 
 const SESSION_HEADER: &str = "x-a2a-session";
@@ -49,6 +51,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/events/since", get(get_events_since))
         .route("/api/v1/events", get(get_events))
         .route("/api/v1/commands", post(post_commands))
+        .route("/api/v1/engine-types", get(get_engine_types))
+        .route("/api/v1/engines", get(get_engines).post(post_engine))
+        .route("/api/v1/engines/{id}", patch(patch_engine))
+        .route("/api/v1/engines/{id}/test", post(post_engine_test))
+        .route("/api/v1/role-assignments", get(get_roles).put(put_roles))
         .with_state(state)
 }
 
@@ -233,6 +240,135 @@ fn last_event_id(headers: &HeaderMap) -> Option<u64> {
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
+}
+
+async fn get_engine_types(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.agents().engine_types())).into_response()
+}
+
+async fn get_engines(State(app): State<AppState>) -> Response {
+    let dtos: Vec<EngineProfileDto> = app.agents().profiles().into_iter().map(to_dto).collect();
+    (StatusCode::OK, Json(dtos)).into_response()
+}
+
+async fn post_engine(
+    State(app): State<AppState>,
+    body: Result<Json<ProfileInput>, JsonRejection>,
+) -> Response {
+    let input = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.agents().create_profile(input) {
+        Ok(profile) => (StatusCode::OK, Json(to_dto(profile))).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+async fn patch_engine(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<ProfileInput>, JsonRejection>,
+) -> Response {
+    let input = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.agents().update_profile(&id, input) {
+        Ok(profile) => (StatusCode::OK, Json(to_dto(profile))).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+async fn post_engine_test(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<TestProfileRequest>, JsonRejection>,
+) -> Response {
+    // The body is optional; a missing or empty body means a valid simulated
+    // license, so a bare test request still runs.
+    let req = json_or_error(body).unwrap_or_default();
+    match app.agents().test_profile(&id, req.simulate_license_invalid) {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+async fn get_roles(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.agents().assignments())).into_response()
+}
+
+async fn put_roles(
+    State(app): State<AppState>,
+    body: Result<Json<RoleAssignments>, JsonRejection>,
+) -> Response {
+    let assignments = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.agents().set_assignments(assignments) {
+        Ok(stored) => (StatusCode::OK, Json(stored)).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+/// Present only whether the credential variable is set, never its value.
+fn to_dto(profile: EngineProfile) -> EngineProfileDto {
+    let secret_present = profile
+        .secret_env
+        .as_ref()
+        .map(|name| std::env::var_os(name).is_some())
+        .unwrap_or(false);
+    EngineProfileDto {
+        profile,
+        secret_present,
+    }
+}
+
+/// Decode a JSON body, returning the typed ApiError response on rejection.
+fn json_or_error<T: DeserializeOwned>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        Err(rejection) => {
+            let (status, code) = match &rejection {
+                JsonRejection::JsonDataError(_) => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "invalid_body")
+                }
+                JsonRejection::JsonSyntaxError(_) => (StatusCode::BAD_REQUEST, "invalid_body"),
+                JsonRejection::MissingJsonContentType(_) => {
+                    (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+                }
+                _ => (StatusCode::BAD_REQUEST, "invalid_body"),
+            };
+            Err(error(status, code, &rejection.to_string()))
+        }
+    }
+}
+
+/// Map an agents-store failure to the typed HTTP error contract.
+fn store_error(e: StoreError) -> Response {
+    match e {
+        StoreError::UnknownProfile => error(
+            StatusCode::NOT_FOUND,
+            "unknown_engine",
+            "no engine profile has that id",
+        ),
+        StoreError::Invalid(err) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_engine",
+            &err.to_string(),
+        ),
+        StoreError::UnknownEngineRef(id) => error(
+            StatusCode::CONFLICT,
+            "unknown_engine",
+            &format!("assignment references unknown engine profile '{id}'"),
+        ),
+        StoreError::Io(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
+    }
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {

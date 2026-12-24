@@ -1,5 +1,6 @@
 //! Shared application metadata for A2A Studio.
 
+pub mod agents;
 pub mod config;
 pub mod event_log;
 pub mod workflow;

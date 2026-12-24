@@ -1,0 +1,32 @@
+/* Dark theme semantic color and shadow tokens.
+   Values are taken verbatim from the prototype [data-theme=dark] block (D1).
+   This file and light.css are the only places hexadecimal colors may appear. */
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --text: #ededf0;
+  --secondary: #c1c2ca;
+  --muted: #9698a3;
+  --edge: #36383f;
+  --panel: #25262c;
+  --base: #202126;
+  --sidebar: #1c1d22;
+  --hover: #32343c;
+  --sel: #383a44;
+  --selected: #303a50;
+  --accent: #93b5f1;
+  --accent-bg: #2e3c56;
+  --green: #8bcfa8;
+  --green-bg: #2b3d34;
+  --amber: #e3ba73;
+  --amber-bg: #42392b;
+  --red: #f0a3a0;
+  --red-bg: #472e31;
+  --violet: #b8a8eb;
+  --violet-bg: #3a334d;
+  --primary: #e8e9ee;
+  --on: #23242a;
+  --shadow: 0 16px 55px #0005;
+  /* Same fixed modal overlay scrim as light.css (prototype .dialog rule). */
+  --overlay-scrim: #15161e55;
+}

@@ -1,0 +1,70 @@
+.screen {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.heading {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0 0 var(--space-2);
+  color: var(--text);
+}
+
+.sectionHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+
+.sectionHead .heading {
+  margin: 0;
+  margin-right: auto;
+}
+
+.catalog {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-3);
+}
+
+.models {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-3);
+  color: var(--secondary);
+}
+
+.muted {
+  color: var(--muted);
+  margin: 0;
+}
+
+.rowActions {
+  display: flex;
+  gap: var(--gap-icon);
+}
+
+.roles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: var(--space-3);
+}
+
+.simulate {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gap-icon);
+  color: var(--secondary);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 320px;
+}
+
+.error {
+  color: var(--red);
+}
