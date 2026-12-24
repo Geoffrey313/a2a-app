@@ -14,7 +14,7 @@ mod tests {
 
     #[test]
     fn app_name_is_the_product_name() {
-        assert_eq!(APP_NAME, "Wrong Studio");
+        assert_eq!(APP_NAME, "A2A Studio");
     }
 
     #[test]
