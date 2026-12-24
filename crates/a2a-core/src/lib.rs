@@ -1,5 +1,7 @@
 //! Shared application metadata for A2A Studio.
 
+pub mod config;
+
 /// Display name of the application, used by the CLI and the daemon.
 pub const APP_NAME: &str = "A2A Studio";
 

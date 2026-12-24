@@ -1,0 +1,165 @@
+//! End-to-end tests of the configuration registry public interface.
+//!
+//! The RB-01 fixtures under `tests/fixtures/` are copied verbatim from the
+//! A2A-US-003 legacy-compatibility suite (commit
+//! `4836283b375c408a49d281ce0ff344d5f21197a5`,
+//! `tests/legacy/fixtures/config.reference.yaml` and
+//! `tests/legacy/golden/rb01_config_load.json`). They pin the historical
+//! `config.yaml` shape and its expected parsed values.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use a2a_core::config::{self, ConfigError};
+
+/// Absolute path to a checked-in test fixture.
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// A fresh, isolated work directory for a single test.
+fn workdir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Expected RB-01 values, from the golden `parsed` object.
+fn rb01_parsed() -> serde_json::Value {
+    let golden: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture("rb01_config_load.json")).unwrap()).unwrap();
+    golden["parsed"].clone()
+}
+
+#[test]
+fn rb01_yaml_load_matches_golden_values() {
+    let cfg = config::load(&fixture("rb01_config_reference.yaml")).unwrap();
+    let loaded: serde_json::Value = serde_json::to_value(cfg.document()).unwrap();
+    assert_eq!(loaded, rb01_parsed());
+}
+
+#[test]
+fn rb01_json_equivalent_input_matches_golden_values() {
+    // The golden `parsed` serialized as JSON is also valid YAML; the same
+    // loader must produce the same values from it (YAML/JSON equivalence).
+    let parsed = rb01_parsed();
+    let dir = workdir("rb01_json_equiv");
+    let input = dir.join("config.json");
+    fs::write(&input, serde_json::to_vec(&parsed).unwrap()).unwrap();
+
+    let cfg = config::load(&input).unwrap();
+    let loaded: serde_json::Value = serde_json::to_value(cfg.document()).unwrap();
+    assert_eq!(loaded, parsed);
+}
+
+#[test]
+fn ca01_missing_workspace_root_locates_the_field() {
+    let dir = workdir("ca01_missing_root");
+    let path = dir.join("config.yaml");
+    fs::write(&path, b"version: 1\nworkspace:\n  worktrees: /wt\n").unwrap();
+
+    let cfg = config::load(&path).unwrap();
+    let err = config::validate(&cfg).unwrap_err();
+    match err {
+        ConfigError::Validation { ref path, .. } => assert_eq!(path, "workspace.root"),
+        other => panic!("expected validation error, got {other:?}"),
+    }
+    assert!(err.to_string().contains("workspace.root"));
+}
+
+#[test]
+fn ca01_future_version_is_rejected() {
+    let dir = workdir("ca01_future_version");
+    let path = dir.join("config.yaml");
+    fs::write(&path, b"version: 99\nworkspace:\n  root: /r\n").unwrap();
+
+    let cfg = config::load(&path).unwrap();
+    assert!(matches!(
+        config::validate(&cfg),
+        Err(ConfigError::UnsupportedVersion { found: 99, max: 1 })
+    ));
+    assert!(matches!(
+        config::load_or_migrate(&path),
+        Err(ConfigError::UnsupportedVersion { found: 99, max: 1 })
+    ));
+}
+
+#[test]
+fn ca01_malformed_yaml_is_a_parse_error() {
+    let dir = workdir("ca01_malformed");
+    let path = dir.join("config.yaml");
+    fs::write(&path, b"version: 1\nworkspace: : :\n").unwrap();
+    assert!(matches!(
+        config::load(&path),
+        Err(ConfigError::Parse { .. })
+    ));
+}
+
+#[test]
+fn ca01_non_mapping_document_is_rejected() {
+    let dir = workdir("ca01_non_mapping");
+    let path = dir.join("config.yaml");
+    fs::write(&path, b"- just\n- a\n- list\n").unwrap();
+    assert!(matches!(
+        config::load(&path),
+        Err(ConfigError::Parse { .. })
+    ));
+}
+
+#[test]
+fn ca02_legacy_is_migrated_with_backup_and_no_loss() {
+    let dir = workdir("ca02_migrate");
+    let path = dir.join("config.yaml");
+    let original =
+        b"workspace:\n  root: /ws\n  worktrees: /wt\n  a2a: /a2a\n  workflows: /wf\nprojects: {}\n";
+    fs::write(&path, original).unwrap();
+
+    let loaded = config::load_or_migrate(&path).unwrap();
+    let report = loaded.migration.expect("a migration should have run");
+    assert_eq!(report.from_version, 0);
+    assert_eq!(report.to_version, 1);
+    assert_eq!(report.steps, vec!["0->1".to_string()]);
+    assert!(report.preserved_keys.contains(&"workspace".to_string()));
+    assert!(report.preserved_keys.contains(&"projects".to_string()));
+
+    // The backup holds the exact original bytes.
+    assert_eq!(fs::read(&report.backup_path).unwrap(), original);
+
+    // The migrated result and the file on disk carry version 1 with no loss.
+    assert_eq!(loaded.config.version().unwrap(), 1);
+    let on_disk = config::load(&path).unwrap();
+    assert_eq!(on_disk.version().unwrap(), 1);
+    assert_eq!(on_disk.workspace().unwrap().root, "/ws");
+    assert_eq!(on_disk.workspace().unwrap().workflows, "/wf");
+}
+
+#[test]
+fn ca02_current_version_is_not_migrated() {
+    let dir = workdir("ca02_noop");
+    let path = dir.join("config.yaml");
+    let bytes =
+        b"version: 1\nworkspace:\n  root: /ws\n  worktrees: /wt\n  a2a: /a2a\n  workflows: /wf\n";
+    fs::write(&path, bytes).unwrap();
+
+    let loaded = config::load_or_migrate(&path).unwrap();
+    assert!(loaded.migration.is_none());
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        bytes,
+        "file was rewritten needlessly"
+    );
+}
+
+#[test]
+fn save_atomic_round_trip_preserves_all_sections() {
+    let dir = workdir("round_trip");
+    let path = dir.join("config.yaml");
+
+    let cfg = config::load(&fixture("rb01_config_reference.yaml")).unwrap();
+    config::save_atomic(&path, &cfg).unwrap();
+    let reloaded = config::load(&path).unwrap();
+    assert_eq!(reloaded.document(), cfg.document());
+}
