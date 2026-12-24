@@ -74,22 +74,36 @@ pub(crate) fn target_mode(path: &Path) -> u32 {
         .unwrap_or(DEFAULT_MODE)
 }
 
+/// Create `target` exclusively and write `bytes`, fsynced, with `mode`.
+///
+/// Removes the file again if any step fails, so a partial write never remains.
+fn write_new_file(target: &Path, bytes: &[u8], mode: u32) -> Result<(), ConfigError> {
+    let result = (|| -> Result<(), ConfigError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(target)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    result
+}
+
 /// Write `bytes` to a fresh temporary file in the target directory.
 ///
-/// The temporary is created exclusively, flushed, fsynced and given `mode`.
-/// The caller renames it onto the target with [`commit`]; until then the
-/// target is untouched. Returns the temporary path.
+/// The temporary is created exclusively, flushed, fsynced and given `mode`;
+/// a failed write leaves nothing behind. The caller renames it onto the
+/// target with [`commit`]; until then the target is untouched.
 pub(crate) fn write_temp(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf, ConfigError> {
     let tmp = sidecar(path, &format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    write_new_file(&tmp, bytes, mode)?;
     Ok(tmp)
 }
 
@@ -105,17 +119,21 @@ pub(crate) fn commit(tmp: PathBuf, path: &Path) -> Result<(), ConfigError> {
 }
 
 /// Create an exclusive, private backup of `original` next to the target.
+///
+/// The bytes are written to a temporary first and renamed into place, so the
+/// backup only ever exists under its final name once complete; a failed write
+/// leaves nothing behind. Returns the backup path.
 pub(crate) fn write_backup(path: &Path, original: &[u8]) -> Result<PathBuf, ConfigError> {
-    let backup = sidecar(path, &format!(".before-migration-{}", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&backup)?;
-    file.write_all(original)?;
-    file.flush()?;
-    file.sync_all()?;
-    Ok(backup)
+    let final_path = sidecar(path, &format!(".before-migration-{}", uuid::Uuid::new_v4()));
+    let tmp = sidecar(path, &format!(".backup-{}.tmp", uuid::Uuid::new_v4()));
+    write_new_file(&tmp, original, 0o600)?;
+    match fs::rename(&tmp, &final_path) {
+        Ok(()) => Ok(final_path),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(ConfigError::Io(err))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +145,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("a2a-config-io-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Names of files in `dir` that are neither the target nor its lock.
+    fn stray_artifacts(dir: &Path, target: &Path) -> Vec<String> {
+        let target_name = target.file_name().unwrap().to_string_lossy().to_string();
+        let lock_name = format!("{target_name}{LOCK_SUFFIX}");
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| *n != target_name && *n != lock_name)
+            .collect()
     }
 
     #[test]
@@ -141,12 +171,10 @@ mod tests {
         commit(tmp, &target).unwrap();
 
         assert_eq!(fs::read(&target).unwrap(), b"version: 1\nkept: true\n");
-        let residue: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(residue.is_empty(), "temporary file left behind");
+        assert!(
+            stray_artifacts(&dir, &target).is_empty(),
+            "temporary file left behind"
+        );
         let final_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(final_mode, 0o640, "target mode was not preserved");
         fs::remove_dir_all(&dir).ok();
@@ -162,48 +190,135 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), b"original\n");
         let mode = fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        // No temporary backup file is left under a non-final name.
+        let strays = stray_artifacts(&dir, &target);
+        assert_eq!(strays.len(), 1, "unexpected extra artifacts: {strays:?}");
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// A child process writes the temporary then is killed before the rename.
-    /// The target must remain byte-identical and readable.
+    /// Writes that fail mid-way must not leave truncated temporaries or
+    /// backups. `RLIMIT_FSIZE` is lowered in a child so the write returns
+    /// `EFBIG`, isolating the limit from the rest of the test process.
+    #[test]
+    fn partial_writes_are_cleaned_up_on_error() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        let original = b"version: 1\nkept: true\n";
+        fs::write(&target, original).unwrap();
+
+        // SAFETY: a short-lived child; it only adjusts its own limits and files.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            run_partial_write_child(&dir, &target, original);
+        }
+
+        let mut status: libc::c_int = 0;
+        // SAFETY: pid is this test's own child.
+        let code = unsafe {
+            libc::waitpid(pid, &mut status, 0);
+            if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                -1
+            }
+        };
+        assert_eq!(
+            code, 0,
+            "child reported a cleanup or integrity failure (code {code})"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Child body for [`partial_writes_are_cleaned_up_on_error`]. Exits with a
+    /// distinct non-zero code per failed expectation, or 0 when all hold.
+    fn run_partial_write_child(dir: &Path, target: &Path, original: &[u8]) -> ! {
+        // A write beyond RLIMIT_FSIZE raises SIGXFSZ, whose default action is
+        // termination; ignore it so the write instead returns EFBIG.
+        // SAFETY: setting a signal disposition and a soft resource limit.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            libc::setrlimit(libc::RLIMIT_FSIZE, &limit);
+        }
+        let big = vec![b'x'; 4096];
+        let mut code = 0;
+        if write_temp(target, &big, 0o644).is_ok() {
+            code = 10;
+        } else if !stray_artifacts(dir, target).is_empty() {
+            code = 11;
+        } else if fs::read(target).ok().as_deref() != Some(original) {
+            code = 12;
+        } else if write_backup(target, &big).is_ok() {
+            code = 13;
+        } else if !stray_artifacts(dir, target).is_empty() {
+            code = 14;
+        }
+        // SAFETY: terminate the child without running the test harness atexit.
+        unsafe { libc::_exit(code) }
+    }
+
+    /// The real write path is driven in a child up to just before the rename,
+    /// then the child is killed. The temporary must be complete and the target
+    /// must stay byte-identical, proving the rename is the only mutation.
     #[test]
     fn target_survives_interruption_before_rename() {
         let dir = scratch();
         let target = dir.join("config.yaml");
         let original = b"version: 1\nworkspace:\n  root: /keep\n";
+        let candidate = b"version: 1\nworkspace:\n  root: /changed-but-never-published\n";
         fs::write(&target, original).unwrap();
         let ready = dir.join("child-ready");
 
-        // SAFETY: a short-lived child that only touches files then blocks.
+        // SAFETY: a short-lived child running the real lock and write path.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            // Child: write the temporary (pre-rename state), signal, then wait.
-            let _ = write_temp(
-                &target,
-                b"version: 1\nworkspace:\n  root: /changed\n",
-                0o644,
-            );
-            let _ = fs::write(&ready, b"1");
+            // Same sequence as save_atomic, stopped before commit (the rename).
+            let lock = FileLock::acquire(&target);
+            let prepared = lock
+                .and_then(|_held| write_temp(&target, candidate, target_mode(&target)))
+                .ok();
+            // Signal readiness only once preparation fully succeeded, recording
+            // the temporary path so the parent can confirm it is complete.
+            if let Some(tmp) = prepared {
+                let _ = fs::write(&ready, tmp.to_string_lossy().as_bytes());
+            }
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
             }
         }
 
-        // Parent: wait for the signal, kill before any rename, then reap.
+        // Parent: wait for the preparation signal, then always kill and reap.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready.exists() {
-            assert!(Instant::now() < deadline, "child did not signal in time");
+        let mut signaled = false;
+        while Instant::now() < deadline {
+            if ready.exists() {
+                signaled = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        // SAFETY: pid is this test's own child.
+        // SAFETY: pid is this test's own child; reap it on every path.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
             let mut status: libc::c_int = 0;
             libc::waitpid(pid, &mut status, 0);
         }
 
+        assert!(
+            signaled,
+            "child did not finish preparation before the deadline"
+        );
+        let tmp_path = PathBuf::from(String::from_utf8(fs::read(&ready).unwrap()).unwrap());
+        assert_eq!(
+            fs::read(&tmp_path).unwrap(),
+            candidate,
+            "temporary was not fully written during preparation"
+        );
         assert_eq!(
             fs::read(&target).unwrap(),
             original,

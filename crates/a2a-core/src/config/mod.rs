@@ -14,6 +14,8 @@ mod model;
 
 use std::path::{Path, PathBuf};
 
+use serde_yaml::Value;
+
 pub use error::ConfigError;
 pub use migrate::MigrationReport;
 pub use model::{Workspace, WorkspaceConfig, CURRENT_SCHEMA_VERSION};
@@ -36,9 +38,10 @@ pub fn load(path: &Path) -> Result<WorkspaceConfig, ConfigError> {
 
 /// Validate a loaded configuration.
 ///
-/// Checks the version type and range and the structure of the `workspace`
-/// block. A legacy document without a `version` key (version 0) is valid; a
-/// version newer than the current schema is rejected.
+/// Checks the version type and range, that every known section present is a
+/// mapping, and the structure of the `workspace` block. A legacy document
+/// without a `version` key (version 0) is valid; a version newer than the
+/// current schema is rejected. Unknown sections are not constrained.
 pub fn validate(cfg: &WorkspaceConfig) -> Result<(), ConfigError> {
     let version = cfg.version()?;
     if version > CURRENT_SCHEMA_VERSION {
@@ -47,6 +50,16 @@ pub fn validate(cfg: &WorkspaceConfig) -> Result<(), ConfigError> {
             max: CURRENT_SCHEMA_VERSION,
         });
     }
+    for name in model::KNOWN_MAPPING_SECTIONS {
+        if let Some(value) = cfg.document().get(*name) {
+            if !matches!(value, Value::Mapping(_)) {
+                return Err(ConfigError::Validation {
+                    path: (*name).to_string(),
+                    reason: "must be a mapping".into(),
+                });
+            }
+        }
+    }
     cfg.workspace()?;
     Ok(())
 }
@@ -54,9 +67,9 @@ pub fn validate(cfg: &WorkspaceConfig) -> Result<(), ConfigError> {
 /// Load a configuration, migrating it to the current version if older.
 ///
 /// A current document is validated and returned unchanged, with no write. An
-/// older document is migrated, validated, backed up and written back
-/// atomically under the writer lock. A newer document is rejected without any
-/// write.
+/// older document is backed up, migrated and written back atomically under the
+/// writer lock. Migration is a targeted text edit, so historical scalar values
+/// keep their exact meaning. A newer document is rejected without any write.
 pub fn load_or_migrate(path: &Path) -> Result<Loaded, ConfigError> {
     let original = std::fs::read(path)?;
     let cfg = parse(&original)?;
@@ -74,18 +87,23 @@ pub fn load_or_migrate(path: &Path) -> Result<Loaded, ConfigError> {
             migration: None,
         });
     }
-    let migrated = migrate::migrate_to_current(&cfg, version)?;
-    validate(&migrated.config)?;
-    let bytes = serialize(&migrated.config)?;
-    let backup_path = persist_migration(path, &original, &bytes)?;
+    let preserved_keys: Vec<String> = cfg
+        .document()
+        .keys()
+        .filter_map(|k| k.as_str().map(str::to_string))
+        .collect();
+    let (migrated_bytes, steps) = migrate::migrate_text(&original, version)?;
+    let migrated = parse(&migrated_bytes)?;
+    validate(&migrated)?;
+    let backup_path = persist_migration(path, &original, &migrated_bytes)?;
     Ok(Loaded {
-        config: migrated.config,
+        config: migrated,
         migration: Some(MigrationReport {
             from_version: version,
             to_version: CURRENT_SCHEMA_VERSION,
-            steps: migrated.steps,
+            steps,
             backup_path,
-            preserved_keys: migrated.preserved_keys,
+            preserved_keys,
         }),
     })
 }
@@ -103,7 +121,9 @@ pub fn save_atomic(path: &Path, cfg: &WorkspaceConfig) -> Result<(), ConfigError
 ///
 /// Rejects with [`ConfigError::Conflict`] if the target no longer holds the
 /// bytes the migration was computed from, so a concurrent writer's update is
-/// preserved. The comparison and the rename stay inside the same held lock.
+/// preserved. The comparison and the rename stay inside the same held lock. On
+/// any failure after the backup is taken, the backup is removed so no stale
+/// file is left behind.
 fn persist_migration(path: &Path, original: &[u8], bytes: &[u8]) -> Result<PathBuf, ConfigError> {
     let _lock = io::FileLock::acquire(path)?;
     if std::fs::read(path)? != original {
@@ -112,30 +132,38 @@ fn persist_migration(path: &Path, original: &[u8], bytes: &[u8]) -> Result<PathB
         });
     }
     let backup = io::write_backup(path, original)?;
+    match write_under_lock(path, original, bytes) {
+        Ok(()) => Ok(backup),
+        Err(err) => {
+            let _ = std::fs::remove_file(&backup);
+            Err(err)
+        }
+    }
+}
+
+/// Write the migrated bytes, re-checking the target immediately before rename.
+fn write_under_lock(path: &Path, original: &[u8], bytes: &[u8]) -> Result<(), ConfigError> {
     let mode = io::target_mode(path);
     let tmp = io::write_temp(path, bytes, mode)?;
     if std::fs::read(path)? != original {
         let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&backup);
         return Err(ConfigError::Conflict {
             reason: "configuration changed before migration could publish".into(),
         });
     }
-    io::commit(tmp, path)?;
-    Ok(backup)
+    io::commit(tmp, path)
 }
 
 /// Parse YAML bytes into a top-level mapping.
 fn parse(bytes: &[u8]) -> Result<WorkspaceConfig, ConfigError> {
-    let value: serde_yaml::Value =
-        serde_yaml::from_slice(bytes).map_err(|err| ConfigError::Parse {
-            location: err
-                .location()
-                .map(|l| format!("line {}, column {}", l.line(), l.column()))
-                .unwrap_or_else(|| err.to_string()),
-        })?;
+    let value: Value = serde_yaml::from_slice(bytes).map_err(|err| ConfigError::Parse {
+        location: err
+            .location()
+            .map(|l| format!("line {}, column {}", l.line(), l.column()))
+            .unwrap_or_else(|| err.to_string()),
+    })?;
     match value {
-        serde_yaml::Value::Mapping(document) => Ok(WorkspaceConfig::from_mapping(document)),
+        Value::Mapping(document) => Ok(WorkspaceConfig::from_mapping(document)),
         _ => Err(ConfigError::Parse {
             location: "top-level document must be a mapping".into(),
         }),
@@ -183,6 +211,35 @@ mod tests {
             cfg.version(),
             Err(ConfigError::Validation { path, .. }) if path == "version"
         ));
+    }
+
+    #[test]
+    fn malformed_known_section_is_rejected_by_type() {
+        let cfg = parse(b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\nprojects: []\n").unwrap();
+        assert!(matches!(
+            validate(&cfg),
+            Err(ConfigError::Validation { path, .. }) if path == "projects"
+        ));
+    }
+
+    #[test]
+    fn migration_preserves_historical_scalar_text() {
+        // Scalars whose meaning differs between YAML readers must survive the
+        // migration unchanged at the byte level, which guarantees any reader
+        // sees the same values before and after.
+        let original =
+            b"workspace:\n  root: /ws\nextra:\n  octal: 012\n  exp: 1e3\n  yaml11_octal: 0o12\n";
+        let (migrated, steps) = migrate::migrate_text(original, 0).unwrap();
+        assert_eq!(steps, vec!["0->1".to_string()]);
+
+        let mut expected = b"version: 1\n".to_vec();
+        expected.extend_from_slice(original);
+        assert_eq!(migrated, expected, "migration altered original bytes");
+
+        let text = String::from_utf8(migrated).unwrap();
+        assert!(text.contains("octal: 012"));
+        assert!(text.contains("exp: 1e3"));
+        assert!(text.contains("yaml11_octal: 0o12"));
     }
 
     #[test]

@@ -163,3 +163,48 @@ fn save_atomic_round_trip_preserves_all_sections() {
     let reloaded = config::load(&path).unwrap();
     assert_eq!(reloaded.document(), cfg.document());
 }
+
+#[test]
+fn ca01_malformed_known_section_is_rejected() {
+    let dir = workdir("ca01_bad_section");
+    let path = dir.join("config.yaml");
+    // `projects` is a known section that the historical reader treats as a
+    // mapping; a sequence must be rejected, locating the field.
+    fs::write(
+        &path,
+        b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\nprojects: []\n",
+    )
+    .unwrap();
+
+    let cfg = config::load(&path).unwrap();
+    match config::validate(&cfg) {
+        Err(ConfigError::Validation { ref path, .. }) => assert_eq!(path, "projects"),
+        other => panic!("expected a validation error on projects, got {other:?}"),
+    }
+    assert!(matches!(
+        config::load_or_migrate(&path),
+        Err(ConfigError::Validation { .. })
+    ));
+}
+
+#[test]
+fn ca02_migration_preserves_historical_bytes_end_to_end() {
+    let dir = workdir("ca02_byte_preserve");
+    let path = dir.join("config.yaml");
+    // A legacy file (no version) with scalars whose reading differs between
+    // YAML versions. After migration the file must equal the original with
+    // only the version line prepended, so every reader keeps its values.
+    let original = b"workspace:\n  root: /ws\n  worktrees: /wt\n  a2a: /a2a\n  workflows: /wf\nextra:\n  octal: 012\n  exp: 1e3\n";
+    fs::write(&path, original).unwrap();
+
+    let loaded = config::load_or_migrate(&path).unwrap();
+    assert!(loaded.migration.is_some());
+
+    let mut expected = b"version: 1\n".to_vec();
+    expected.extend_from_slice(original);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        expected,
+        "migration changed historical bytes"
+    );
+}

@@ -1,11 +1,14 @@
 //! Upward migration of legacy configuration documents.
+//!
+//! Migration is a targeted text edit, not a parse-and-reserialize, so every
+//! original byte (and therefore every scalar's meaning to any reader,
+//! including the historical YAML 1.1 reader) is preserved. Only the new
+//! `version` line is added.
 
 use std::path::PathBuf;
 
-use serde_yaml::{Mapping, Value};
-
 use super::error::ConfigError;
-use super::model::{WorkspaceConfig, CURRENT_SCHEMA_VERSION};
+use super::model::CURRENT_SCHEMA_VERSION;
 
 /// Outcome of a migration, including where the original was backed up.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,30 +20,25 @@ pub struct MigrationReport {
     pub preserved_keys: Vec<String>,
 }
 
-/// Migrated document, the ordered step names, and the original top-level keys.
-pub(crate) struct Migrated {
-    pub config: WorkspaceConfig,
-    pub steps: Vec<String>,
-    pub preserved_keys: Vec<String>,
-}
-
-/// Apply every migration step from `from_version` up to the current version.
-pub(crate) fn migrate_to_current(
-    cfg: &WorkspaceConfig,
+/// Migrate the original YAML text from `from_version` up to the current one.
+///
+/// Returns the migrated bytes and the ordered step names. The text of every
+/// existing line is preserved verbatim; only the schema version is inserted.
+pub(crate) fn migrate_text(
+    original: &[u8],
     from_version: u32,
-) -> Result<Migrated, ConfigError> {
-    let preserved_keys: Vec<String> = cfg
-        .document()
-        .keys()
-        .filter_map(|k| k.as_str().map(str::to_string))
-        .collect();
-    let mut document = cfg.document().clone();
+) -> Result<(Vec<u8>, Vec<String>), ConfigError> {
+    let mut text = std::str::from_utf8(original)
+        .map_err(|_| ConfigError::Migration {
+            reason: "configuration is not valid UTF-8".into(),
+        })?
+        .to_string();
     let mut steps = Vec::new();
     let mut version = from_version;
     while version < CURRENT_SCHEMA_VERSION {
         match version {
             0 => {
-                document = migrate_0_to_1(document);
+                text = insert_version_line(&text, 1);
                 steps.push("0->1".to_string());
                 version = 1;
             }
@@ -51,22 +49,39 @@ pub(crate) fn migrate_to_current(
             }
         }
     }
-    Ok(Migrated {
-        config: WorkspaceConfig::from_mapping(document),
-        steps,
-        preserved_keys,
-    })
+    Ok((text.into_bytes(), steps))
 }
 
-/// Add `version: 1` at the front, preserving all other keys and values.
-fn migrate_0_to_1(document: Mapping) -> Mapping {
-    let mut migrated = Mapping::new();
-    migrated.insert(Value::String("version".into()), Value::Number(1u64.into()));
-    for (key, value) in document {
-        if key.as_str() == Some("version") {
-            continue;
+/// Insert `version: <v>` as the first top-level key, preserving all other text.
+///
+/// The line is placed before the first content line, that is the first line
+/// that is not blank, a comment, a directive or a document-start marker, so
+/// leading comments stay above it and every existing byte is kept. A leading
+/// byte-order mark, if any, stays at the very front.
+fn insert_version_line(text: &str, version: u32) -> String {
+    let line = format!("version: {version}\n");
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
+    let mut offset = body.len();
+    let mut cursor = 0usize;
+    for raw in body.split_inclusive('\n') {
+        let trimmed = raw.trim();
+        let is_content = !(trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('%')
+            || trimmed == "---");
+        if is_content {
+            offset = cursor;
+            break;
         }
-        migrated.insert(key, value);
+        cursor += raw.len();
     }
-    migrated
+    let mut out = String::with_capacity(text.len() + line.len());
+    out.push_str(bom);
+    out.push_str(&body[..offset]);
+    out.push_str(&line);
+    out.push_str(&body[offset..]);
+    out
 }

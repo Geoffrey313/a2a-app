@@ -7,6 +7,22 @@ use super::error::ConfigError;
 /// Current configuration schema version.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// Top-level sections that must be mappings when present, matching the
+/// historical `config.yaml` contract. Unknown sections are preserved as-is.
+pub(crate) const KNOWN_MAPPING_SECTIONS: &[&str] = &[
+    "workspace",
+    "outline",
+    "tracker",
+    "projects",
+    "agents",
+    "defaults",
+    "herdr",
+    "orchestration",
+    "review_modes",
+    "git",
+    "logging",
+];
+
 /// A loaded `config.yaml`, preserving every section without loss.
 ///
 /// The whole top-level mapping is kept so unknown sections survive a
