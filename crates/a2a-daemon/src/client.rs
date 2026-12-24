@@ -6,16 +6,20 @@
 
 use std::time::Duration;
 
-use a2a_core::agents::{EngineType, ProfileTest, RoleAssignments};
+use std::collections::BTreeSet;
+
+use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
+use a2a_core::skills::SkillValidation;
 use a2a_core::workflow::{Command, Event};
 use futures_util::StreamExt;
 use reqwest::Client;
 
 use crate::agents_store::ProfileInput;
 use crate::dto::{
-    ApiError, CommandRequest, EngineProfileDto, EventsPage, SessionHandshake, StateView,
-    TestProfileRequest,
+    ApiError, CommandRequest, EngineProfileDto, EventsPage, SessionHandshake, SkillDetail,
+    SkillSummary, StateView, TestProfileRequest,
 };
+use crate::skills_store::{RolesInput, SkillInput};
 
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -185,6 +189,65 @@ pub async fn set_role_assignments(
     let resp = client
         .put(format!("{base}/api/v1/role-assignments"))
         .json(assignments)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// List the skills catalog (metadata only, no bodies).
+pub async fn list_skills(client: &Client, base: &str) -> Result<Vec<SkillSummary>, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/skills")).send().await?;
+    decode_json(resp).await
+}
+
+/// Read one skill's bounded detail, including its body.
+pub async fn get_skill(client: &Client, base: &str, id: &str) -> Result<SkillDetail, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/skills/{id}"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Import a skill.
+pub async fn import_skill(
+    client: &Client,
+    base: &str,
+    input: &SkillInput,
+) -> Result<SkillSummary, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/skills"))
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Replace a skill's role bindings.
+pub async fn set_skill_roles(
+    client: &Client,
+    base: &str,
+    id: &str,
+    roles: &BTreeSet<Role>,
+) -> Result<SkillSummary, ClientError> {
+    let resp = client
+        .put(format!("{base}/api/v1/skills/{id}/roles"))
+        .json(&RolesInput {
+            roles: roles.clone(),
+        })
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Verify a skill's presence and fingerprint.
+pub async fn validate_skill(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<SkillValidation, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/skills/{id}/validate"))
         .send()
         .await?;
     decode_json(resp).await

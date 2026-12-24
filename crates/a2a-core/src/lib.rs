@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod config;
 pub mod event_log;
+pub mod skills;
 pub mod workflow;
 
 /// Display name of the application, used by the CLI and the daemon.

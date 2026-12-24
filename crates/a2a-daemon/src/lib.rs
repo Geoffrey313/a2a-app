@@ -6,6 +6,7 @@ pub mod api;
 pub mod client;
 pub mod config;
 pub mod dto;
+pub mod skills_store;
 pub mod state;
 
 use std::net::SocketAddr;

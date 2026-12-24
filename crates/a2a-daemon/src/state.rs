@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
 use crate::dto::{SessionHandshake, StateView, PROTOCOL_VERSION};
+use crate::skills_store::SkillsStore;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -44,25 +45,41 @@ struct Inner {
     events_tx: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<Uuid, Session>>,
     agents: AgentsStore,
+    skills: SkillsStore,
 }
 
 impl AppState {
     /// Build state around a restored engine and its durable store.
     ///
-    /// The agents configuration is kept in memory only; use
-    /// [`AppState::new_with_agents`] to attach a persistent agents store.
+    /// The agents and skills stores are kept in memory only; use
+    /// [`AppState::new_with_stores`] to attach persistent stores.
     pub fn new(engine: Engine, store: Arc<dyn EventStore>) -> Self {
         let available = [EngineKind::Claude, EngineKind::Codex, EngineKind::Qwen]
             .into_iter()
             .collect();
-        Self::new_with_agents(engine, store, AgentsStore::in_memory(available))
+        Self::new_with_stores(
+            engine,
+            store,
+            AgentsStore::in_memory(available),
+            SkillsStore::in_memory(),
+        )
     }
 
-    /// Build state with an explicit agents store.
+    /// Build state with an explicit agents store and an in-memory skills store.
     pub fn new_with_agents(
         engine: Engine,
         store: Arc<dyn EventStore>,
         agents: AgentsStore,
+    ) -> Self {
+        Self::new_with_stores(engine, store, agents, SkillsStore::in_memory())
+    }
+
+    /// Build state with explicit agents and skills stores.
+    pub fn new_with_stores(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        agents: AgentsStore,
+        skills: SkillsStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -72,6 +89,7 @@ impl AppState {
                 events_tx,
                 sessions: Mutex::new(HashMap::new()),
                 agents,
+                skills,
             }),
         }
     }
@@ -79,6 +97,11 @@ impl AppState {
     /// The editable engine profiles and role assignments.
     pub fn agents(&self) -> &AgentsStore {
         &self.inner.agents
+    }
+
+    /// The skills catalog and role bindings.
+    pub fn skills(&self) -> &SkillsStore {
+        &self.inner.skills
     }
 
     /// Register a session and return the initial state snapshot.
@@ -174,9 +197,11 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let engine = Engine::replay(&opened.events)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let agents = AgentsStore::open(&config.data_dir)?;
-    Ok(AppState::new_with_agents(
+    let skills = SkillsStore::open(&config.data_dir)?;
+    Ok(AppState::new_with_stores(
         engine,
         Arc::new(opened.log),
         agents,
+        skills,
     ))
 }
