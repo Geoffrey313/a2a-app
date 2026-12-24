@@ -1,0 +1,127 @@
+//! Import and validation against a manifest shaped like the real on-disk
+//! `workflow.yaml`: integer schema version, parameters with and without an
+//! `allowed` set, lifecycle states where terminal and paused states omit
+//! transitions, and additional sections kept verbatim.
+
+use std::collections::BTreeMap;
+
+use a2a_core::templates::{parse_manifest_yaml, validate, TemplateBody, ValidationError};
+
+const MANIFEST: &str = r#"
+version: 1
+name: implementation-review
+description: Peer implementation and independent review of one User Story.
+initial_state: INITIALIZING
+terminal_states:
+- COMPLETED
+paused_states:
+- BLOCKED
+state_owner: implementer
+role_files:
+  implementer: implementer.md
+  auditor: auditor.md
+  arbitrator: arbitrator.md
+protocol_file: protocol.md
+parameters:
+  review_mode:
+    config_key: orchestration.review_mode
+    default: single
+    allowed: [single, multi]
+  decomposition:
+    config_key: orchestration.decomposition
+    default: us
+    allowed: [us, tickets]
+  max_parallel_tickets:
+    config_key: orchestration.max_parallel_tickets
+    default: 4
+  outline_auto_writeback:
+    config_key: outline.auto_writeback
+    default: true
+states:
+  INITIALIZING:
+    agent: implementer
+    transitions:
+      ENVIRONMENT_READY: PLANNING
+      BLOCKED: BLOCKED
+  PLANNING:
+    agent: implementer
+    transitions:
+      PLAN_REVIEW_REQUEST: PLAN_REVIEW
+      BLOCKED: BLOCKED
+  PLAN_REVIEW:
+    agent: auditor
+    transitions:
+      PLAN_APPROVED: PLANNING
+      BLOCKED: BLOCKED
+  COMPLETED:
+    agent: implementer
+  BLOCKED:
+    agent: implementer
+review_topologies:
+  single:
+    coordinator: auditor
+    independent_auditors: 1
+"#;
+
+fn files() -> BTreeMap<String, String> {
+    [
+        ("protocol.md", "protocol"),
+        ("implementer.md", "implementer"),
+        ("auditor.md", "auditor"),
+        ("arbitrator.md", "arbitrator"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+#[test]
+fn the_real_manifest_shape_parses_validates_and_keeps_extra_sections() {
+    let manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
+    assert_eq!(manifest.name, "implementation-review");
+    assert_eq!(manifest.version, 1);
+    assert_eq!(manifest.review_mode(), "single");
+    assert_eq!(manifest.decomposition(), "us");
+
+    // A terminal and a paused state carry no transitions and are accepted.
+    assert!(manifest.states["COMPLETED"].transitions.is_empty());
+    assert!(manifest.states["BLOCKED"].transitions.is_empty());
+
+    // A parameter without `allowed` keeps its typed default.
+    assert_eq!(manifest.parameters["max_parallel_tickets"].default, 4);
+    assert_eq!(manifest.parameters["outline_auto_writeback"].default, true);
+
+    // A section this module does not name is preserved verbatim.
+    assert!(manifest.extra.contains_key("review_topologies"));
+
+    let body = TemplateBody {
+        manifest,
+        files: files(),
+    };
+    assert_eq!(validate(&body), Ok(()));
+}
+
+#[test]
+fn a_transition_to_an_undeclared_state_is_refused_with_a_message() {
+    let mut manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
+    manifest
+        .states
+        .get_mut("PLANNING")
+        .unwrap()
+        .transitions
+        .insert("PLAN_REVIEW_REQUEST".to_string(), "GHOST".to_string());
+    let body = TemplateBody {
+        manifest,
+        files: files(),
+    };
+    let err = validate(&body).unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::UnknownTransitionTarget {
+            state: "PLANNING".to_string(),
+            event: "PLAN_REVIEW_REQUEST".to_string(),
+            target: "GHOST".to_string(),
+        }
+    );
+    assert!(err.to_string().contains("GHOST"));
+}

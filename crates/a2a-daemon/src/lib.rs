@@ -7,6 +7,7 @@ pub mod client;
 pub mod config;
 pub mod dto;
 pub mod state;
+pub mod templates_store;
 
 use std::net::SocketAddr;
 

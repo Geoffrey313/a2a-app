@@ -16,7 +16,10 @@ use a2a_core::agents::{EngineType, ProfileTest, RoleAssignments};
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
-use a2a_daemon::dto::{EngineProfileDto, SessionHandshake, StateView};
+use a2a_daemon::dto::{
+    EngineProfileDto, ImportWorkflowRequest, NewVersionRequest, SessionHandshake, StateView,
+    ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+};
 use reqwest::Client;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -172,6 +175,65 @@ async fn set_role_assignments(
         .map_err(to_message)
 }
 
+#[tauri::command]
+async fn list_workflows(state: State<'_, DesktopState>) -> Result<Vec<WorkflowSummary>, String> {
+    client::list_workflows(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_workflow(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<WorkflowDetail, String> {
+    client::get_workflow(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn import_workflow(
+    state: State<'_, DesktopState>,
+    request: ImportWorkflowRequest,
+) -> Result<WorkflowDetail, String> {
+    client::import_workflow(&state.client, &state.base, &request)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn list_workflow_versions(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<Vec<WorkflowVersionMeta>, String> {
+    client::list_workflow_versions(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn add_workflow_version(
+    state: State<'_, DesktopState>,
+    id: String,
+    request: NewVersionRequest,
+) -> Result<WorkflowDetail, String> {
+    client::add_workflow_version(&state.client, &state.base, &id, &request)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn validate_workflow(
+    state: State<'_, DesktopState>,
+    id: String,
+    request: WorkflowBodyRequest,
+) -> Result<ValidationOutcome, String> {
+    client::validate_workflow(&state.client, &state.base, &id, &request)
+        .await
+        .map_err(to_message)
+}
+
 /// Relay live daemon events to the WebView, reconnecting from the last
 /// delivered seq. Runs for the lifetime of the shell.
 async fn relay<R: tauri::Runtime>(app: AppHandle<R>, client: Client, base: String) {
@@ -205,7 +267,13 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             update_engine,
             test_engine,
             get_role_assignments,
-            set_role_assignments
+            set_role_assignments,
+            list_workflows,
+            get_workflow,
+            import_workflow,
+            list_workflow_versions,
+            add_workflow_version,
+            validate_workflow
         ])
 }
 
@@ -451,5 +519,85 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(stored.by_role.len(), 1);
+    }
+
+    const TEST_WORKFLOW_YAML: &str = r#"
+version: 1
+name: ipc-demo
+initial_state: START
+terminal_states: [DONE]
+state_owner: implementer
+role_files:
+  implementer: implementer.md
+protocol_file: protocol.md
+states:
+  START:
+    agent: implementer
+    transitions:
+      GO: DONE
+  DONE:
+    agent: implementer
+"#;
+
+    fn workflow_files_json() -> serde_json::Value {
+        json!({ "protocol.md": "protocol", "implementer.md": "impl" })
+    }
+
+    // The workflows IPC commands reach the daemon across the real boundary:
+    // import a template, refuse an invalid one with a message, add a new
+    // version and read it back through the command the screen is wired to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflows_ipc_commands_drive_the_daemon() {
+        let base = spawn_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let imported: WorkflowDetail = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "import_workflow",
+                json!({ "request": { "manifest_yaml": TEST_WORKFLOW_YAML, "files": workflow_files_json() } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(imported.revision, 1);
+        let id = imported.id.clone();
+
+        // An import that omits a referenced file is refused with a message.
+        let refusal = invoke(
+            &webview,
+            "import_workflow",
+            json!({ "request": { "manifest_yaml": TEST_WORKFLOW_YAML, "files": { "implementer.md": "impl" } } }),
+        )
+        .unwrap_err();
+        assert!(refusal.to_string().contains("protocol.md"));
+
+        // A new version is stored and read back through get_workflow.
+        let manifest = serde_json::to_value(&imported.manifest).unwrap();
+        let v2: WorkflowDetail = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "add_workflow_version",
+                json!({ "id": id, "request": { "base_revision": 1, "manifest": manifest, "files": workflow_files_json() } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(v2.revision, 2);
+
+        let read_back: WorkflowDetail = serde_json::from_value(body_json(
+            invoke(&webview, "get_workflow", json!({ "id": id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(read_back.revision, 2);
     }
 }

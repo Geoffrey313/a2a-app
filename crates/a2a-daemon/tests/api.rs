@@ -689,3 +689,181 @@ async fn role_assignment_resolves_engine_model_and_effort() {
     assert!(!after.by_role.contains_key(&Role::Auditor));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// --- Workflow templates (A2A-US-010) ---
+
+const WORKFLOW_YAML: &str = r#"
+version: 1
+name: demo-review
+description: A demo workflow
+initial_state: START
+terminal_states: [DONE]
+state_owner: implementer
+role_files:
+  implementer: implementer.md
+protocol_file: protocol.md
+parameters:
+  review_mode:
+    config_key: orchestration.review_mode
+    default: single
+    allowed: [single, multi]
+states:
+  START:
+    agent: implementer
+    transitions:
+      GO: DONE
+  DONE:
+    agent: implementer
+"#;
+
+fn workflow_files() -> std::collections::BTreeMap<String, String> {
+    [("protocol.md", "protocol"), ("implementer.md", "impl")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn import_request() -> a2a_daemon::dto::ImportWorkflowRequest {
+    a2a_daemon::dto::ImportWorkflowRequest {
+        manifest_yaml: WORKFLOW_YAML.to_string(),
+        files: workflow_files(),
+    }
+}
+
+#[tokio::test]
+async fn ca01_importing_an_invalid_workflow_is_refused_with_a_message() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let mut req = import_request();
+    req.files.remove("protocol.md"); // referenced protocol file absent
+    let err = client::import_workflow(&client, &base, &req)
+        .await
+        .unwrap_err();
+    match err {
+        client::ClientError::Api { status, error } => {
+            assert_eq!(status, 422);
+            assert_eq!(error.code, "invalid_workflow");
+            assert!(error.message.contains("protocol.md"));
+        }
+        other => panic!("expected an API error, got {other:?}"),
+    }
+    // Nothing was stored.
+    let list = client::list_workflows(&client, &base).await.unwrap();
+    assert!(list.is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn l1_import_list_and_detail_expose_pipeline_and_roles() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let detail = client::import_workflow(&client, &base, &import_request())
+        .await
+        .unwrap();
+    assert_eq!(detail.revision, 1);
+    assert_eq!(detail.review_mode, "single");
+    assert_eq!(detail.roles, vec!["implementer".to_string()]);
+    assert_eq!(detail.pipeline.first().unwrap().label, "Plan");
+    assert!(detail.manifest_yaml.contains("name: demo-review"));
+    assert!(detail.files.contains_key("protocol.md"));
+
+    let list = client::list_workflows(&client, &base).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "demo-review");
+    assert_eq!(list[0].revision, 1);
+
+    let same = client::get_workflow(&client, &base, &detail.id)
+        .await
+        .unwrap();
+    assert_eq!(same.id, detail.id);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn ca02_a_new_version_is_immutable_and_history_lists_both() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let v1 = client::import_workflow(&client, &base, &import_request())
+        .await
+        .unwrap();
+    let v1_sha = v1.versions[0].manifest_sha256.clone();
+
+    // Edit a default observably and store it as a new version.
+    let mut manifest = v1.manifest.clone();
+    manifest.parameters.get_mut("review_mode").unwrap().default = serde_json::json!("multi");
+    let req = a2a_daemon::dto::NewVersionRequest {
+        base_revision: 1,
+        manifest,
+        files: workflow_files(),
+    };
+    let v2 = client::add_workflow_version(&client, &base, &v1.id, &req)
+        .await
+        .unwrap();
+    assert_eq!(v2.revision, 2);
+    assert_eq!(v2.review_mode, "multi");
+
+    let versions = client::list_workflow_versions(&client, &base, &v1.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 2);
+    // The first version's content hash is unchanged by the new version.
+    assert_eq!(versions[0].manifest_sha256, v1_sha);
+    assert_ne!(versions[1].manifest_sha256, v1_sha);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn a_stale_base_revision_is_rejected_as_a_conflict() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let v1 = client::import_workflow(&client, &base, &import_request())
+        .await
+        .unwrap();
+    let req = a2a_daemon::dto::NewVersionRequest {
+        base_revision: 0, // stale: current is 1
+        manifest: v1.manifest.clone(),
+        files: workflow_files(),
+    };
+    let err = client::add_workflow_version(&client, &base, &v1.id, &req)
+        .await
+        .unwrap_err();
+    match err {
+        client::ClientError::Api { status, error } => {
+            assert_eq!(status, 409);
+            assert_eq!(error.code, "revision_conflict");
+        }
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn validate_reports_an_invalid_candidate_with_a_message() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let v1 = client::import_workflow(&client, &base, &import_request())
+        .await
+        .unwrap();
+    let mut manifest = v1.manifest.clone();
+    manifest.parameters.get_mut("review_mode").unwrap().default = serde_json::json!("triple");
+    let req = a2a_daemon::dto::WorkflowBodyRequest {
+        manifest,
+        files: workflow_files(),
+    };
+    let outcome = client::validate_workflow(&client, &base, &v1.id, &req)
+        .await
+        .unwrap();
+    assert!(!outcome.valid);
+    assert!(outcome.message.unwrap().contains("review_mode"));
+    std::fs::remove_dir_all(&dir).ok();
+}

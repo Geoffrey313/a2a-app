@@ -18,11 +18,17 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use a2a_core::agents::{EngineProfile, RoleAssignments};
+use a2a_core::templates::{self, TemplateBody, VersionedTemplate};
 use a2a_core::workflow::{CommandError, Event};
 
 use crate::agents_store::{ProfileInput, StoreError};
-use crate::dto::{ApiError, CommandRequest, EngineProfileDto, EventsPage, TestProfileRequest};
+use crate::dto::{
+    ApiError, CommandRequest, EngineProfileDto, EventsPage, ImportWorkflowRequest,
+    NewVersionRequest, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail,
+    WorkflowSummary, WorkflowVersionMeta,
+};
 use crate::state::{AppState, SubmitError};
+use crate::templates_store::StoreError as TemplateStoreError;
 
 const SESSION_HEADER: &str = "x-a2a-session";
 
@@ -57,6 +63,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/engines/{id}", patch(patch_engine))
         .route("/api/v1/engines/{id}/test", post(post_engine_test))
         .route("/api/v1/role-assignments", get(get_roles).put(put_roles))
+        .route("/api/v1/workflows", get(get_workflows).post(post_workflow))
+        .route("/api/v1/workflows/{id}", get(get_workflow))
+        .route(
+            "/api/v1/workflows/{id}/versions",
+            get(get_workflow_versions).post(post_workflow_version),
+        )
+        .route(
+            "/api/v1/workflows/{id}/validate",
+            post(post_workflow_validate),
+        )
         .with_state(state)
 }
 
@@ -378,6 +394,200 @@ fn store_error(e: StoreError) -> Response {
             &format!("assignment references unknown engine profile '{id}'"),
         ),
         StoreError::Io(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
+    }
+}
+
+async fn get_workflows(State(app): State<AppState>) -> Response {
+    let summaries: Vec<WorkflowSummary> = app.templates().list().iter().map(to_summary).collect();
+    (StatusCode::OK, Json(summaries)).into_response()
+}
+
+async fn post_workflow(
+    State(app): State<AppState>,
+    body: Result<Json<ImportWorkflowRequest>, JsonRejection>,
+) -> Response {
+    let req = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let manifest = match templates::parse_manifest_yaml(&req.manifest_yaml) {
+        Ok(m) => m,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_body", &e.to_string()),
+    };
+    let template_body = TemplateBody {
+        manifest,
+        files: req.files,
+    };
+    match app.templates().import(template_body) {
+        Ok(template) => match to_detail(&template) {
+            Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
+            Err(r) => r,
+        },
+        Err(e) => template_store_error(e),
+    }
+}
+
+async fn get_workflow(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.templates().get(&id) {
+        Some(template) => match to_detail(&template) {
+            Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
+            Err(r) => r,
+        },
+        None => error(
+            StatusCode::NOT_FOUND,
+            "unknown_workflow",
+            "no workflow template has that id",
+        ),
+    }
+}
+
+async fn get_workflow_versions(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.templates().get(&id) {
+        Some(template) => {
+            let versions: Vec<WorkflowVersionMeta> =
+                template.versions.iter().map(to_version_meta).collect();
+            (StatusCode::OK, Json(versions)).into_response()
+        }
+        None => error(
+            StatusCode::NOT_FOUND,
+            "unknown_workflow",
+            "no workflow template has that id",
+        ),
+    }
+}
+
+async fn post_workflow_version(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<NewVersionRequest>, JsonRejection>,
+) -> Response {
+    let req = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let template_body = TemplateBody {
+        manifest: req.manifest,
+        files: req.files,
+    };
+    match app
+        .templates()
+        .add_version(&id, template_body, req.base_revision)
+    {
+        Ok(template) => match to_detail(&template) {
+            Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
+            Err(r) => r,
+        },
+        Err(e) => template_store_error(e),
+    }
+}
+
+async fn post_workflow_validate(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<WorkflowBodyRequest>, JsonRejection>,
+) -> Response {
+    let req = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let template_body = TemplateBody {
+        manifest: req.manifest,
+        files: req.files,
+    };
+    match app.templates().validate_candidate(&id, &template_body) {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(ValidationOutcome {
+                valid: true,
+                message: None,
+            }),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::OK,
+            Json(ValidationOutcome {
+                valid: false,
+                message: Some(e.to_string()),
+            }),
+        )
+            .into_response(),
+        Err(e) => template_store_error(e),
+    }
+}
+
+/// Build the list summary of a template from its current version's manifest.
+fn to_summary(template: &VersionedTemplate) -> WorkflowSummary {
+    let current = template.current();
+    let manifest = &current.body.manifest;
+    WorkflowSummary {
+        id: template.id.clone(),
+        name: manifest.name.clone(),
+        schema_version: manifest.version,
+        revision: current.revision,
+        review_mode: manifest.review_mode().to_string(),
+        decomposition: manifest.decomposition().to_string(),
+        roles: manifest.roles(),
+        pipeline: templates::pipeline(manifest.review_mode(), manifest.decomposition()),
+    }
+}
+
+fn to_version_meta(version: &templates::TemplateVersion) -> WorkflowVersionMeta {
+    WorkflowVersionMeta {
+        revision: version.revision,
+        manifest_sha256: version.manifest_sha256.clone(),
+        created_at_ms: version.created_at_ms,
+    }
+}
+
+/// Build the detail view of a template's current version, including the
+/// read-only YAML rendering and the derived pipeline and roles.
+fn to_detail(template: &VersionedTemplate) -> Result<WorkflowDetail, Response> {
+    let current = template.current();
+    let manifest = &current.body.manifest;
+    let manifest_yaml = templates::to_yaml(manifest).map_err(|e| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "render_failed",
+            &e.to_string(),
+        )
+    })?;
+    Ok(WorkflowDetail {
+        id: template.id.clone(),
+        revision: current.revision,
+        manifest: manifest.clone(),
+        manifest_yaml,
+        files: current.body.files.clone(),
+        review_mode: manifest.review_mode().to_string(),
+        decomposition: manifest.decomposition().to_string(),
+        roles: manifest.roles(),
+        pipeline: templates::pipeline(manifest.review_mode(), manifest.decomposition()),
+        versions: template.versions.iter().map(to_version_meta).collect(),
+    })
+}
+
+/// Map a templates-store failure to the typed HTTP error contract.
+fn template_store_error(e: TemplateStoreError) -> Response {
+    match e {
+        TemplateStoreError::UnknownTemplate => error(
+            StatusCode::NOT_FOUND,
+            "unknown_workflow",
+            "no workflow template has that id",
+        ),
+        TemplateStoreError::Invalid(err) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_workflow",
+            &err.to_string(),
+        ),
+        TemplateStoreError::RevisionConflict { expected, got } => error(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            &format!("expected base revision {expected}, got {got}"),
+        ),
+        TemplateStoreError::Io(err) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "persist_failed",
             &err.to_string(),

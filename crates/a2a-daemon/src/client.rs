@@ -13,8 +13,9 @@ use reqwest::Client;
 
 use crate::agents_store::ProfileInput;
 use crate::dto::{
-    ApiError, CommandRequest, EngineProfileDto, EventsPage, SessionHandshake, StateView,
-    TestProfileRequest,
+    ApiError, CommandRequest, EngineProfileDto, EventsPage, ImportWorkflowRequest,
+    NewVersionRequest, SessionHandshake, StateView, TestProfileRequest, ValidationOutcome,
+    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
 };
 
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
@@ -185,6 +186,88 @@ pub async fn set_role_assignments(
     let resp = client
         .put(format!("{base}/api/v1/role-assignments"))
         .json(assignments)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// List the workflow templates.
+pub async fn list_workflows(
+    client: &Client,
+    base: &str,
+) -> Result<Vec<WorkflowSummary>, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/workflows"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Read one workflow template's current version.
+pub async fn get_workflow(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<WorkflowDetail, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/workflows/{id}"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Import a workflow template from manifest YAML and its files.
+pub async fn import_workflow(
+    client: &Client,
+    base: &str,
+    req: &ImportWorkflowRequest,
+) -> Result<WorkflowDetail, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/workflows"))
+        .json(req)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// List a template's immutable version history.
+pub async fn list_workflow_versions(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<Vec<WorkflowVersionMeta>, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/workflows/{id}/versions"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Append a new immutable version to a template.
+pub async fn add_workflow_version(
+    client: &Client,
+    base: &str,
+    id: &str,
+    req: &NewVersionRequest,
+) -> Result<WorkflowDetail, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/workflows/{id}/versions"))
+        .json(req)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Validate a candidate body for a template.
+pub async fn validate_workflow(
+    client: &Client,
+    base: &str,
+    id: &str,
+    req: &WorkflowBodyRequest,
+) -> Result<ValidationOutcome, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/workflows/{id}/validate"))
+        .json(req)
         .send()
         .await?;
     decode_json(resp).await

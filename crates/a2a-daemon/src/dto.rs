@@ -1,6 +1,9 @@
 //! Typed wire contracts shared by the HTTP server and the loopback client.
 
+use std::collections::BTreeMap;
+
 use a2a_core::agents::EngineProfile;
+use a2a_core::templates::{PipelineStage, WorkflowManifest};
 use a2a_core::workflow::{Command, Event, FlowState};
 use serde::{Deserialize, Serialize};
 
@@ -59,4 +62,76 @@ pub struct EngineProfileDto {
 pub struct TestProfileRequest {
     #[serde(default)]
     pub simulate_license_invalid: bool,
+}
+
+// --- Workflow templates ---
+
+/// A workflow template in the list: identity, current revision and the facts
+/// that drive the readable pipeline and role summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowSummary {
+    pub id: String,
+    pub name: String,
+    pub schema_version: u32,
+    pub revision: u32,
+    pub review_mode: String,
+    pub decomposition: String,
+    pub roles: Vec<String>,
+    pub pipeline: Vec<PipelineStage>,
+}
+
+/// Metadata of one immutable version, without its full body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowVersionMeta {
+    pub revision: u32,
+    pub manifest_sha256: String,
+    pub created_at_ms: u64,
+}
+
+/// The current version of a template with its manifest, files and derivations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDetail {
+    pub id: String,
+    pub revision: u32,
+    pub manifest: WorkflowManifest,
+    pub manifest_yaml: String,
+    pub files: BTreeMap<String, String>,
+    pub review_mode: String,
+    pub decomposition: String,
+    pub roles: Vec<String>,
+    pub pipeline: Vec<PipelineStage>,
+    pub versions: Vec<WorkflowVersionMeta>,
+}
+
+/// Import request: the real `workflow.yaml` text plus the referenced files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportWorkflowRequest {
+    pub manifest_yaml: String,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+}
+
+/// A structured template body, used to validate or version an edited template.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowBodyRequest {
+    pub manifest: WorkflowManifest,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+}
+
+/// New-version request: the edited body plus the base revision it builds on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewVersionRequest {
+    pub base_revision: u32,
+    pub manifest: WorkflowManifest,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+}
+
+/// The result of validating a candidate body: valid, or a reason message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationOutcome {
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }

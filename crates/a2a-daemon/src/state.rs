@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
 use crate::dto::{SessionHandshake, StateView, PROTOCOL_VERSION};
+use crate::templates_store::TemplatesStore;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -44,6 +45,7 @@ struct Inner {
     events_tx: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<Uuid, Session>>,
     agents: AgentsStore,
+    templates: TemplatesStore,
 }
 
 impl AppState {
@@ -58,11 +60,22 @@ impl AppState {
         Self::new_with_agents(engine, store, AgentsStore::in_memory(available))
     }
 
-    /// Build state with an explicit agents store.
+    /// Build state with an explicit agents store and an in-memory templates
+    /// store.
     pub fn new_with_agents(
         engine: Engine,
         store: Arc<dyn EventStore>,
         agents: AgentsStore,
+    ) -> Self {
+        Self::new_with_stores(engine, store, agents, TemplatesStore::in_memory())
+    }
+
+    /// Build state with explicit agents and templates stores.
+    pub fn new_with_stores(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        agents: AgentsStore,
+        templates: TemplatesStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -72,6 +85,7 @@ impl AppState {
                 events_tx,
                 sessions: Mutex::new(HashMap::new()),
                 agents,
+                templates,
             }),
         }
     }
@@ -79,6 +93,11 @@ impl AppState {
     /// The editable engine profiles and role assignments.
     pub fn agents(&self) -> &AgentsStore {
         &self.inner.agents
+    }
+
+    /// The workflow protocol templates and their immutable versions.
+    pub fn templates(&self) -> &TemplatesStore {
+        &self.inner.templates
     }
 
     /// Register a session and return the initial state snapshot.
@@ -174,9 +193,11 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let engine = Engine::replay(&opened.events)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let agents = AgentsStore::open(&config.data_dir)?;
-    Ok(AppState::new_with_agents(
+    let templates = TemplatesStore::open(&config.data_dir)?;
+    Ok(AppState::new_with_stores(
         engine,
         Arc::new(opened.log),
         agents,
+        templates,
     ))
 }

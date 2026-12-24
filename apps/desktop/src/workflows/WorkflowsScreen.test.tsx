@@ -1,0 +1,246 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { axe } from 'jest-axe';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  ImportWorkflowRequest,
+  NewVersionRequest,
+  PipelineStage,
+  WorkflowBodyRequest,
+  WorkflowDetail,
+  WorkflowManifest,
+  WorkflowSummary,
+} from '../api/types';
+
+const h = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }));
+
+import { WorkflowsScreen } from './WorkflowsScreen';
+import { ThemeProvider } from '../theme';
+
+interface Ver {
+  revision: number;
+  manifest: WorkflowManifest;
+  files: Record<string, string>;
+  sha: string;
+}
+let templates: { id: string; versions: Ver[] }[];
+
+function demoManifest(name: string): WorkflowManifest {
+  return {
+    name,
+    version: 1,
+    description: 'A demo workflow',
+    initial_state: 'START',
+    terminal_states: ['DONE'],
+    state_owner: 'implementer',
+    role_files: { implementer: 'implementer.md', auditor: 'auditor.md' },
+    protocol_file: 'protocol.md',
+    parameters: {
+      review_mode: { default: 'single', allowed: ['single', 'multi'] },
+      decomposition: { default: 'us', allowed: ['us', 'tickets'] },
+      max_plan_revisions: { default: 8 },
+    },
+    states: {
+      START: { agent: 'implementer', transitions: { GO: 'DONE' } },
+      DONE: { agent: 'implementer' },
+    },
+  };
+}
+
+function demoFiles(): Record<string, string> {
+  return { 'protocol.md': 'protocol', 'implementer.md': 'impl', 'auditor.md': 'audit' };
+}
+
+function pipeline(reviewMode: string): PipelineStage[] {
+  return reviewMode === 'multi'
+    ? [
+        { label: 'Plan', review: false },
+        { label: 'Multi review', review: true },
+        { label: 'Implement', review: false },
+        { label: 'Arbitrate', review: true },
+        { label: 'Writeback', review: false },
+      ]
+    : [
+        { label: 'Plan', review: false },
+        { label: 'Review', review: true },
+        { label: 'Implement', review: false },
+        { label: 'Audit', review: true },
+        { label: 'Writeback', review: false },
+      ];
+}
+
+function summaryOf(t: { id: string; versions: Ver[] }): WorkflowSummary {
+  const cur = t.versions[t.versions.length - 1];
+  const reviewMode = String(cur.manifest.parameters?.review_mode?.default ?? 'single');
+  return {
+    id: t.id,
+    name: cur.manifest.name,
+    schema_version: cur.manifest.version,
+    revision: cur.revision,
+    review_mode: reviewMode,
+    decomposition: String(cur.manifest.parameters?.decomposition?.default ?? 'us'),
+    roles: Object.keys(cur.manifest.role_files ?? {}),
+    pipeline: pipeline(reviewMode),
+  };
+}
+
+function detailOf(t: { id: string; versions: Ver[] }): WorkflowDetail {
+  const cur = t.versions[t.versions.length - 1];
+  const reviewMode = String(cur.manifest.parameters?.review_mode?.default ?? 'single');
+  return {
+    id: t.id,
+    revision: cur.revision,
+    manifest: cur.manifest,
+    manifest_yaml: `name: ${cur.manifest.name}`,
+    files: cur.files,
+    review_mode: reviewMode,
+    decomposition: String(cur.manifest.parameters?.decomposition?.default ?? 'us'),
+    roles: Object.keys(cur.manifest.role_files ?? {}),
+    pipeline: pipeline(reviewMode),
+    versions: t.versions.map((v) => ({ revision: v.revision, manifest_sha256: v.sha, created_at_ms: 0 })),
+  };
+}
+
+function validateBody(manifest: WorkflowManifest, files: Record<string, string>): string | null {
+  if (!(manifest.protocol_file in files)) {
+    return `protocol file '${manifest.protocol_file}' is referenced but not provided`;
+  }
+  for (const [name, p] of Object.entries(manifest.parameters ?? {})) {
+    if (p.allowed && !p.allowed.includes(p.default)) {
+      return `parameter '${name}' default is not in its allowed set`;
+    }
+  }
+  return null;
+}
+
+beforeEach(() => {
+  (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+  templates = [{ id: 't1', versions: [{ revision: 1, manifest: demoManifest('Demo review'), files: demoFiles(), sha: 'sha-r1' }] }];
+  h.invoke.mockReset();
+  h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+    switch (cmd) {
+      case 'list_workflows':
+        return Promise.resolve(templates.map(summaryOf));
+      case 'get_workflow': {
+        const t = templates.find((x) => x.id === args?.id);
+        return t ? Promise.resolve(detailOf(t)) : Promise.reject(new Error('unknown_workflow'));
+      }
+      case 'import_workflow': {
+        const req = args?.request as ImportWorkflowRequest;
+        const refs = [...req.manifest_yaml.matchAll(/:\s*([\w./-]+\.md)\b/g)].map((m) => m[1]);
+        const missing = refs.find((f) => !(f in req.files));
+        if (missing) return Promise.reject(new Error(`protocol file '${missing}' is referenced but not provided`));
+        const name = req.manifest_yaml.match(/name:\s*(.+)/)?.[1]?.trim() ?? 'Imported';
+        const t = { id: `t${templates.length + 1}`, versions: [{ revision: 1, manifest: demoManifest(name), files: req.files, sha: 'sha-new' }] };
+        templates = [...templates, t];
+        return Promise.resolve(detailOf(t));
+      }
+      case 'list_workflow_versions': {
+        const t = templates.find((x) => x.id === args?.id);
+        return t ? Promise.resolve(detailOf(t).versions) : Promise.reject(new Error('unknown_workflow'));
+      }
+      case 'add_workflow_version': {
+        const t = templates.find((x) => x.id === args?.id);
+        if (!t) return Promise.reject(new Error('unknown_workflow'));
+        const req = args?.request as NewVersionRequest;
+        const cur = t.versions[t.versions.length - 1];
+        if (req.base_revision !== cur.revision) {
+          return Promise.reject(new Error(`expected base revision ${cur.revision}, got ${req.base_revision}`));
+        }
+        t.versions.push({ revision: cur.revision + 1, manifest: req.manifest, files: req.files, sha: `sha-r${cur.revision + 1}` });
+        return Promise.resolve(detailOf(t));
+      }
+      case 'validate_workflow': {
+        const t = templates.find((x) => x.id === args?.id);
+        if (!t) return Promise.reject(new Error('unknown_workflow'));
+        const req = args?.request as WorkflowBodyRequest;
+        const problem = validateBody(req.manifest, req.files);
+        return Promise.resolve(problem ? { valid: false, message: problem } : { valid: true });
+      }
+      default:
+        return Promise.reject(new Error(`no handler for ${cmd}`));
+    }
+  });
+});
+
+function renderScreen() {
+  return render(
+    <ThemeProvider defaultMode="light">
+      <WorkflowsScreen />
+    </ThemeProvider>,
+  );
+}
+
+describe('WorkflowsScreen', () => {
+  it('lists templates and shows the selected pipeline, roles and files', async () => {
+    renderScreen();
+    const inspector = await screen.findByLabelText('Workflow detail');
+    await within(inspector).findByRole('heading', { name: 'Demo review', level: 3 });
+    // The single-review pipeline is readable in the inspector.
+    expect(within(inspector).getByText('Review')).toBeInTheDocument();
+    expect(within(inspector).getByText('Audit')).toBeInTheDocument();
+    expect(within(inspector).getByRole('button', { name: 'protocol.md' })).toBeInTheDocument();
+    expect(within(inspector).getByText('implementer, auditor')).toBeInTheDocument();
+  });
+
+  it('refuses an invalid import with a message and leaves the list unchanged (CA-01)', async () => {
+    renderScreen();
+    await screen.findByLabelText('Workflow detail');
+    await userEvent.click(screen.getByRole('button', { name: 'Import workflow' }));
+    // A manifest that references protocol.md, with files that omit it.
+    fireEvent.change(screen.getByLabelText('Manifest (workflow.yaml)'), {
+      target: { value: 'name: Broken\nprotocol_file: protocol.md' },
+    });
+    fireEvent.change(screen.getByLabelText('Protocol files (JSON: name to content)'), {
+      target: { value: '{"implementer.md":"impl"}' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('protocol.md');
+    expect(templates).toHaveLength(1);
+  });
+
+  it('imports a valid workflow and selects it', async () => {
+    renderScreen();
+    await screen.findByLabelText('Workflow detail');
+    await userEvent.click(screen.getByRole('button', { name: 'Import workflow' }));
+    fireEvent.change(screen.getByLabelText('Manifest (workflow.yaml)'), {
+      target: { value: 'name: Fresh flow\nprotocol_file: protocol.md' },
+    });
+    fireEvent.change(screen.getByLabelText('Protocol files (JSON: name to content)'), {
+      target: { value: '{"protocol.md":"p"}' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(templates).toHaveLength(2));
+    const inspector = screen.getByLabelText('Workflow detail');
+    expect(await within(inspector).findByRole('heading', { name: 'Fresh flow', level: 3 })).toBeInTheDocument();
+  });
+
+  it('edits a default and stores it as a new immutable version (CA-02, L2)', async () => {
+    renderScreen();
+    await screen.findByLabelText('Workflow detail');
+    await userEvent.click(screen.getByRole('button', { name: 'Edit defaults' }));
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Edited copy' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save new version' }));
+    // The inspector now shows revision 2 and the history lists both versions.
+    const inspector = await screen.findByLabelText('Workflow detail');
+    // The current-version chip and the version history both read v2.
+    await waitFor(() => expect(within(inspector).getAllByText('v2').length).toBeGreaterThan(0));
+    expect(templates[0].versions).toHaveLength(2);
+    // The first version body is untouched by the edit.
+    expect(templates[0].versions[0].manifest.description).toBe('A demo workflow');
+  });
+
+  it('validates the current workflow and shows a status (L3)', async () => {
+    renderScreen();
+    await screen.findByLabelText('Workflow detail');
+    await userEvent.click(screen.getByRole('button', { name: 'Validate' }));
+    expect(await screen.findByText('Valid')).toBeInTheDocument();
+  });
+
+  it('has no accessibility violations', async () => {
+    const { container } = renderScreen();
+    await screen.findByLabelText('Workflow detail');
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
