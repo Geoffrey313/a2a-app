@@ -6,7 +6,7 @@
 # A2A_PY selects the Python interpreter the suite runs under (default: the
 # installed harness venv, which provides PyYAML). A2A_HARNESS_DIR locates the
 # reference harness oracle. Missing prerequisites or a format divergence return
-# a non-zero exit code so a CI job turns red.
+# a non-zero exit code, so this works as a pre-push validation gate.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

@@ -14,7 +14,7 @@ keep these contracts (see `COMPATIBILITY.md`).
 - `fixtures/`: frozen inputs (reference config, resolved document, ticket graphs, a sample run).
 - `golden/`: frozen expected outputs, one per scenario.
 - `COMPATIBILITY.md`: the compatibility contracts.
-- `run.sh`: launcher used locally and in CI.
+- `run.sh`: launcher that validates the suite locally.
 
 ## Requirements
 
@@ -41,7 +41,7 @@ execute the shell script itself.
 
 ## Recorded evidence (current harness, A2A v2.4.1)
 
-- Nominal: `Ran 25 tests ... OK`, exit 0.
+- Nominal: `Ran 30 tests ... OK`, exit 0.
 - Divergence demo: parity red, exit 1, naming `manifest.review_mode` and
   `manifest.outline_auto_writeback`.
 - Prerequisite guard (harness absent): exit 3 with an actionable message.
@@ -55,9 +55,16 @@ Only after a confirmed, intended change to the harness contracts, re-baseline:
 Review the diff before committing; an unexpected change is the regression CA-02
 is meant to surface.
 
-## CI
+## Validation
 
-`.github/workflows/legacy-compat.yml` runs `bash tests/legacy/run.sh` on a
-self-hosted runner that has the reference harness and PyYAML. GitHub-hosted
-runners do not carry the harness oracle. Final wiring into the A2A-US-001 CI
-pipeline is pending that story (the job is provided and reconciled on merge).
+This suite is validated locally, on a host that has the reference harness and
+PyYAML, before the branch is pushed. The green run below is the gate:
+
+    timeout --signal=TERM --kill-after=15s 20m bash tests/legacy/run.sh
+
+The suite is deliberately not run by GitHub: a GitHub-hosted runner has no
+harness oracle, so it would only ever fail the prerequisite check. GitHub holds
+the repository; the harness lives on the maintainer's host, so the run belongs
+there. `run.sh` returns a non-zero exit code on any divergence or missing
+prerequisite, which makes it usable as a pre-push gate or in any runner that
+does carry the harness.
