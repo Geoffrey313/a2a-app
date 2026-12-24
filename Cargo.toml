@@ -20,6 +20,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 a2a-core = { path = "crates/a2a-core" }
+a2a-daemon = { path = "crates/a2a-daemon" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }

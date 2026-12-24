@@ -5,6 +5,8 @@
 node_modules
 # Frontend build
 apps/desktop/dist
+# Tauri generated schemas
+apps/desktop/src-tauri/gen/schemas
 # OS and logs
 .DS_Store
 *.log

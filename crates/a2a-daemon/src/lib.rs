@@ -1,0 +1,21 @@
+//! A2A core daemon: typed configuration, service-owned state, the HTTP API and
+//! the loopback client used by the desktop shell.
+
+pub mod api;
+pub mod client;
+pub mod config;
+pub mod dto;
+pub mod state;
+
+use std::net::SocketAddr;
+
+use tokio::net::TcpListener;
+
+pub use config::{DaemonConfig, DaemonConfigError};
+pub use state::{startup, AppState};
+
+/// Bind the API on `addr` and serve until the process is stopped.
+pub async fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    axum::serve(listener, api::router(state)).await
+}
