@@ -359,3 +359,40 @@ fn ca02_flow_mapping_on_marker_line_is_migrated() {
 
     migrate_and_assert_v1(&path);
 }
+
+#[test]
+fn ca02_version_value_via_alias_is_migrated() {
+    let dir = workdir("ca02_value_alias");
+    let path = dir.join("config.yaml");
+    // The version value is an alias to an anchor defined on another field.
+    fs::write(
+        &path,
+        format!("default_version: &legacy 0\nversion: *legacy\n{LEGACY_WORKSPACE}"),
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+    let on_disk = config::load(&path).unwrap();
+    assert_eq!(
+        on_disk
+            .document()
+            .get("default_version")
+            .and_then(|v| v.as_u64()),
+        Some(0),
+        "the anchored field must keep its value"
+    );
+}
+
+#[test]
+fn ca02_version_key_via_alias_is_migrated() {
+    let dir = workdir("ca02_key_alias");
+    let path = dir.join("config.yaml");
+    // The version key is given through an aliased, explicitly keyed entry.
+    fs::write(
+        &path,
+        format!("version_key: &schema_key version\n? *schema_key\n: 0\n{LEGACY_WORKSPACE}"),
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+}

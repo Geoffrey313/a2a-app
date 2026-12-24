@@ -10,15 +10,19 @@
 //! The caller re-parses the result and checks the version and the other fields
 //! before publishing, so a bad edit fails cleanly instead of being written.
 
+use std::collections::HashMap;
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
+use std::os::raw::c_char;
 use std::path::PathBuf;
 
 use unsafe_libyaml::{
     yaml_parser_delete, yaml_parser_initialize, yaml_parser_scan, yaml_parser_set_input_string,
-    yaml_parser_t, yaml_token_delete, yaml_token_t, YAML_BLOCK_END_TOKEN,
-    YAML_BLOCK_MAPPING_START_TOKEN, YAML_BLOCK_SEQUENCE_START_TOKEN, YAML_FLOW_MAPPING_END_TOKEN,
-    YAML_FLOW_MAPPING_START_TOKEN, YAML_FLOW_SEQUENCE_END_TOKEN, YAML_FLOW_SEQUENCE_START_TOKEN,
-    YAML_KEY_TOKEN, YAML_SCALAR_TOKEN, YAML_STREAM_END_TOKEN, YAML_VALUE_TOKEN,
+    yaml_parser_t, yaml_token_delete, yaml_token_t, YAML_ALIAS_TOKEN, YAML_ANCHOR_TOKEN,
+    YAML_BLOCK_END_TOKEN, YAML_BLOCK_MAPPING_START_TOKEN, YAML_BLOCK_SEQUENCE_START_TOKEN,
+    YAML_FLOW_MAPPING_END_TOKEN, YAML_FLOW_MAPPING_START_TOKEN, YAML_FLOW_SEQUENCE_END_TOKEN,
+    YAML_FLOW_SEQUENCE_START_TOKEN, YAML_KEY_TOKEN, YAML_SCALAR_TOKEN, YAML_STREAM_END_TOKEN,
+    YAML_VALUE_TOKEN,
 };
 
 use super::error::ConfigError;
@@ -118,10 +122,14 @@ fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
     let mut current_key: Option<String> = None;
     let mut first_key: Option<(usize, usize)> = None;
     let mut version_span: Option<(usize, usize)> = None;
+    // Anchor name -> its resolved scalar text, so an aliased key or value that
+    // the loader resolves can be matched and edited at its source position.
+    let mut anchors: HashMap<String, String> = HashMap::new();
+    let mut pending_anchor: Option<String> = None;
 
     // SAFETY: the parser is initialized, fed the input, scanned token by token
     // and every token and the parser are freed before returning. Union fields
-    // are read only in the scalar arm, for scalar tokens.
+    // are read only in the arm matching the token type that defines them.
     unsafe {
         let mut parser = MaybeUninit::<yaml_parser_t>::uninit();
         if !yaml_parser_initialize(parser.as_mut_ptr()).ok {
@@ -161,6 +169,7 @@ fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
                         flow_just_opened = true;
                     }
                 }
+                pending_anchor = None;
                 depth += 1;
                 awaiting = Await::None;
             } else if ttype == YAML_BLOCK_END_TOKEN
@@ -175,24 +184,43 @@ fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
                 awaiting = Await::Key;
             } else if ttype == YAML_VALUE_TOKEN && depth == 1 {
                 awaiting = Await::Value;
-            } else if ttype == YAML_SCALAR_TOKEN && depth == 1 {
+            } else if ttype == YAML_ANCHOR_TOKEN {
+                pending_anchor = Some(cstr_to_string((*tp).data.anchor.value));
+            } else if ttype == YAML_SCALAR_TOKEN {
                 let scalar = (*tp).data.scalar;
                 let bytes = std::slice::from_raw_parts(scalar.value, scalar.length as usize);
                 let value = String::from_utf8_lossy(bytes).into_owned();
-                match awaiting {
-                    Await::Key => {
-                        first_key.get_or_insert((start, column));
-                        current_key = Some(value);
-                    }
-                    Await::Value => {
-                        if current_key.as_deref() == Some("version") {
-                            version_span = Some((start, end));
-                        }
-                        current_key = None;
-                    }
-                    Await::None => {}
+                if let Some(name) = pending_anchor.take() {
+                    anchors.insert(name, value.clone());
                 }
-                awaiting = Await::None;
+                if depth == 1 {
+                    record_entry(
+                        &awaiting,
+                        value,
+                        Some((start, column)),
+                        (start, end),
+                        &mut first_key,
+                        &mut current_key,
+                        &mut version_span,
+                    );
+                    awaiting = Await::None;
+                }
+            } else if ttype == YAML_ALIAS_TOKEN {
+                let name = cstr_to_string((*tp).data.alias.value);
+                pending_anchor = None;
+                if depth == 1 {
+                    let resolved = anchors.get(&name).cloned().unwrap_or_default();
+                    record_entry(
+                        &awaiting,
+                        resolved,
+                        None,
+                        (start, end),
+                        &mut first_key,
+                        &mut current_key,
+                        &mut version_span,
+                    );
+                    awaiting = Await::None;
+                }
             }
 
             if ttype != YAML_FLOW_MAPPING_START_TOKEN {
@@ -236,6 +264,49 @@ fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
     Err(ConfigError::Migration {
         reason: "document has no mapping root to version".into(),
     })
+}
+
+/// Fold one top-level key or value (scalar or resolved alias) into the scan
+/// state: remember the first key's anchor for insertion, the current key, and
+/// the `version` value's byte range when that key is reached.
+fn record_entry(
+    awaiting: &Await,
+    resolved: String,
+    key_anchor: Option<(usize, usize)>,
+    value_span: (usize, usize),
+    first_key: &mut Option<(usize, usize)>,
+    current_key: &mut Option<String>,
+    version_span: &mut Option<(usize, usize)>,
+) {
+    match awaiting {
+        Await::Key => {
+            if let Some(pos) = key_anchor {
+                first_key.get_or_insert(pos);
+            }
+            *current_key = Some(resolved);
+        }
+        Await::Value => {
+            if current_key.as_deref() == Some("version") {
+                *version_span = Some(value_span);
+            }
+            *current_key = None;
+        }
+        Await::None => {}
+    }
+}
+
+/// Read a NUL-terminated anchor or alias name into an owned string.
+///
+/// # Safety
+/// `ptr` must be null or point to a valid NUL-terminated C string, as libyaml
+/// guarantees for anchor and alias token values.
+unsafe fn cstr_to_string(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(ptr as *const c_char)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -316,6 +387,22 @@ mod tests {
         assert_eq!(
             migrate("{\"\\u0076ersion\": 0}\n"),
             "{\"\\u0076ersion\": 1}\n"
+        );
+    }
+
+    #[test]
+    fn version_value_given_by_alias_is_edited_at_the_use_site() {
+        assert_eq!(
+            migrate("default_version: &legacy 0\nversion: *legacy\n"),
+            "default_version: &legacy 0\nversion: 1\n"
+        );
+    }
+
+    #[test]
+    fn version_key_given_by_alias_is_matched() {
+        assert_eq!(
+            migrate("version_key: &schema_key version\n? *schema_key\n: 0\n"),
+            "version_key: &schema_key version\n? *schema_key\n: 1\n"
         );
     }
 
