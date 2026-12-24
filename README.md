@@ -86,8 +86,11 @@ launch recipe are delivered in a later milestone.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on push and pull request across
-`ubuntu-latest` and `macos-latest`. It installs the pinned toolchains, runs
-the Rust and frontend lint, type, test and build gates, compiles the unsigned
-desktop binary, and uploads one binary artifact per operating system. A lint
-or test failure fails the pipeline.
+`.github/workflows/ci.yml` runs on push and pull request on `ubuntu-latest`.
+It installs the pinned toolchains, runs the Rust and frontend lint, type, test
+and build gates, compiles the unsigned desktop binary, and uploads the binary
+as an artifact. A lint or test failure fails the pipeline.
+
+Native macOS validation (build, window launch and signed distribution) is
+delivered in a later milestone; adding a macOS leg to the matrix is a one-line
+change to the `os` list when a macOS runner is available.
