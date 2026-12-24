@@ -183,10 +183,11 @@ impl TemplateBody {
 
 /// Validate a template body against the manifest's own references.
 ///
-/// Checks that referenced files are present, that state and role references
-/// resolve, that every transition targets a declared state, and that a
-/// parameter with an `allowed` set has its default inside it. A state without
-/// transitions, such as a terminal or paused state, is accepted.
+/// Checks that referenced files are present, that `state_owner` is set and is a
+/// declared role, that state and role references resolve, that every transition
+/// targets a declared state, and that a parameter with an `allowed` set has its
+/// default inside it. A state without transitions, such as a terminal or paused
+/// state, is accepted.
 pub fn validate(body: &TemplateBody) -> Result<(), ValidationError> {
     let m = &body.manifest;
     if m.name.trim().is_empty() {
@@ -215,11 +216,18 @@ pub fn validate(body: &TemplateBody) -> Result<(), ValidationError> {
             });
         }
     }
-    if let Some(owner) = &m.state_owner {
-        if !m.role_files.contains_key(owner) {
-            return Err(ValidationError::UnknownStateOwner {
-                owner: owner.clone(),
+    match m.state_owner.as_deref().map(str::trim) {
+        None | Some("") => {
+            return Err(ValidationError::Empty {
+                field: "state_owner",
             });
+        }
+        Some(owner) => {
+            if !m.role_files.contains_key(owner) {
+                return Err(ValidationError::UnknownStateOwner {
+                    owner: owner.to_string(),
+                });
+            }
         }
     }
     if !m.states.contains_key(&m.initial_state) {

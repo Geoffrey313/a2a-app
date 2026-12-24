@@ -756,6 +756,36 @@ async fn ca01_importing_an_invalid_workflow_is_refused_with_a_message() {
 }
 
 #[tokio::test]
+async fn importing_a_manifest_without_a_state_owner_is_refused_with_a_message() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    // The plan requires a declared owner role; an absent state_owner is refused.
+    let yaml = WORKFLOW_YAML.replace("state_owner: implementer\n", "");
+    let req = a2a_daemon::dto::ImportWorkflowRequest {
+        manifest_yaml: yaml,
+        files: workflow_files(),
+    };
+    let err = client::import_workflow(&client, &base, &req)
+        .await
+        .unwrap_err();
+    match err {
+        client::ClientError::Api { status, error } => {
+            assert_eq!(status, 422);
+            assert_eq!(error.code, "invalid_workflow");
+            assert!(error.message.contains("state_owner"));
+        }
+        other => panic!("expected an API error, got {other:?}"),
+    }
+    assert!(client::list_workflows(&client, &base)
+        .await
+        .unwrap()
+        .is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
 async fn importing_an_unknown_per_mode_role_is_refused_with_a_message() {
     let dir = tempdir();
     let (base, _server) = serve(state_in(&dir)).await;

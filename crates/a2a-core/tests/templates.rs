@@ -114,6 +114,24 @@ fn the_real_manifest_shape_parses_validates_and_keeps_extra_sections() {
 }
 
 #[test]
+fn a_manifest_without_a_state_owner_is_refused() {
+    let mut manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
+    manifest.state_owner = None;
+    let body = TemplateBody {
+        manifest,
+        files: files(),
+    };
+    let err = validate(&body).unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::Empty {
+            field: "state_owner"
+        }
+    );
+    assert!(err.to_string().contains("state_owner"));
+}
+
+#[test]
 fn a_per_mode_role_outside_role_files_is_refused_with_a_message() {
     let mut manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
     manifest
