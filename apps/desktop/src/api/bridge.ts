@@ -140,7 +140,7 @@ function skillRejectReason(input: SkillInput): string | null {
   if (firstIdx === -1) return 'skill content is malformed: content is empty';
   // A frontmatter delimiter is exactly `---` at the start of the line (column
   // 0); an indented `---` inside a block scalar is content, not a terminator.
-  const isDelimiter = (l: string) => /^---[ \t]*$/.test(l);
+  const isDelimiter = (l: string) => /^---[ \t\r]*$/.test(l);
   let bodyStart = firstIdx;
   if (isDelimiter(lines[firstIdx])) {
     const closeRel = lines.slice(firstIdx + 1).findIndex((l) => isDelimiter(l));

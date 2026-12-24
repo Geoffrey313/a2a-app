@@ -329,6 +329,110 @@ describe('SkillsScreen', () => {
     );
   });
 
+  // C009-03: a role response carries the status from when it was made; it must
+  // not revert a newer catalog status (e.g. a validation that landed meanwhile).
+  it('keeps the newer catalog status when a role response lands after validation', async () => {
+    const user = userEvent.setup();
+    let resolveRoles!: (v: SkillSummary) => void;
+    const rolesPromise = new Promise<SkillSummary>((r) => {
+      resolveRoles = r;
+    });
+    let resolveValidate!: (v: SkillValidation) => void;
+    const validatePromise = new Promise<SkillValidation>((r) => {
+      resolveValidate = r;
+    });
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_skills':
+          return Promise.resolve(skills.map(summary));
+        case 'get_skill':
+          return Promise.resolve(skills.find((s) => s.id === (args?.id as string)));
+        case 'set_skill_roles':
+          return rolesPromise;
+        case 'validate_skill':
+          return validatePromise;
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    renderScreen();
+    await waitFor(() => expect(screen.getByText('Available for')).toBeInTheDocument());
+    const localItem = () => within(catalog()).getByRole('button', { name: /clean-code-structure/ });
+
+    // Assign a role, then validate the same skill; both responses are held.
+    await user.click(screen.getByRole('checkbox', { name: 'implementer' }));
+    await user.click(screen.getByRole('button', { name: 'Validate skill' }));
+    // Validation lands first: the catalog row becomes Validated.
+    resolveValidate({ status: 'validated', message: 'presence and fingerprint verified' });
+    await waitFor(() => expect(within(localItem()).getByText('Validated')).toBeInTheDocument());
+    // The older role response (made while Pending) lands last.
+    resolveRoles({ ...summary(skills[0]), roles: ['implementer'], status: 'pending' });
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'implementer' })).toBeChecked());
+    // It must not revert the catalog to Pending.
+    expect(within(localItem()).getByText('Validated')).toBeInTheDocument();
+    expect(within(localItem()).queryByText('Pending')).not.toBeInTheDocument();
+  });
+
+  // C009-04: a failed detail load shows an error, not a perpetual loading state.
+  it('shows an error instead of a perpetual loading state when the detail fails', async () => {
+    const user = userEvent.setup();
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_skills':
+          return Promise.resolve(skills.map(summary));
+        case 'get_skill': {
+          const id = args?.id as string;
+          if (id === 'remote') return Promise.reject(new Error('detail unavailable'));
+          return Promise.resolve(skills.find((s) => s.id === id));
+        }
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    renderScreen();
+    await waitFor(() => expect(screen.getByText('Available for')).toBeInTheDocument());
+    await user.click(within(catalog()).getByRole('button', { name: /remote-skill/ }));
+    await waitFor(() => expect(screen.getByText('detail unavailable')).toBeInTheDocument());
+    expect(screen.queryByText('Loading skill…')).not.toBeInTheDocument();
+  });
+
+  // C009-04: an action error from a previous selection must not appear under the
+  // newly selected skill.
+  it('does not show an old selection action error under the new selection', async () => {
+    const user = userEvent.setup();
+    let rejectRoles!: (e: Error) => void;
+    const rolesPromise = new Promise<SkillSummary>((_resolve, reject) => {
+      rejectRoles = reject;
+    });
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_skills':
+          return Promise.resolve(skills.map(summary));
+        case 'get_skill':
+          return Promise.resolve(skills.find((s) => s.id === (args?.id as string)));
+        case 'set_skill_roles':
+          return rolesPromise;
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    renderScreen();
+    await waitFor(() => expect(screen.getByText('Available for')).toBeInTheDocument());
+    await user.click(screen.getByRole('checkbox', { name: 'implementer' }));
+    await user.click(within(catalog()).getByRole('button', { name: /remote-skill/ }));
+    await waitFor(() =>
+      expect(screen.getByText('remote · remote-skill/SKILL.md')).toBeInTheDocument(),
+    );
+
+    // The local role request fails after the remote skill is shown.
+    rejectRoles(new Error('failed to update roles'));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'auditor' })).toBeEnabled());
+    expect(screen.queryByText('failed to update roles')).not.toBeInTheDocument();
+  });
+
   it('has no accessibility violations', async () => {
     const { container } = renderScreen();
     await waitFor(() => expect(within(catalog()).getByText('clean-code-structure')).toBeInTheDocument());

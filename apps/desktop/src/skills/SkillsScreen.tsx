@@ -63,11 +63,14 @@ export function SkillsScreen() {
   const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
-  // A load failure replaces the screen; action failures do not.
+  // A catalog load failure replaces the screen; a detail or action failure does
+  // not. The detail failure is tracked separately from "not yet loaded" so the
+  // inspector shows an error instead of a perpetual loading state.
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  // Validation is bound to the skill it describes, so a late response is never
-  // shown under a different selection.
+  const [detailError, setDetailError] = useState<string | null>(null);
+  // Action errors and validation are bound to the skill they concern, so a late
+  // response is never shown under a different selection.
+  const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
   const [validation, setValidation] = useState<{ id: string; result: SkillValidation } | null>(
     null,
   );
@@ -107,6 +110,7 @@ export function SkillsScreen() {
     // its actions while the new detail loads.
     setValidation(null);
     setActionError(null);
+    setDetailError(null);
     setDetail(null);
     if (!selectedId) return;
     let active = true;
@@ -115,7 +119,7 @@ export function SkillsScreen() {
         const got = await getSkill(selectedId);
         if (active) setDetail(got);
       } catch (e) {
-        if (active) setActionError(e instanceof Error ? e.message : 'failed to load the skill');
+        if (active) setDetailError(e instanceof Error ? e.message : 'failed to load the skill');
       }
     })();
     return () => {
@@ -179,12 +183,20 @@ export function SkillsScreen() {
       setActionError(null);
       try {
         const updated = await setSkillRoles(targetId, next);
-        // The summary of the affected skill updates regardless of selection; the
-        // inspector only when it still shows that skill.
-        setSummaries((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        // Merge only the roles into the catalog, never the whole summary: a role
+        // response carries the status as it was when the request was made, so
+        // replacing the summary could revert a newer status (e.g. a validation
+        // that landed meanwhile). The inspector updates only while it still
+        // shows that skill.
+        setSummaries((prev) =>
+          prev.map((s) => (s.id === updated.id ? { ...s, roles: updated.roles } : s)),
+        );
         setDetail((d) => (d && d.id === targetId ? { ...d, roles: updated.roles } : d));
       } catch (e) {
-        setActionError(e instanceof Error ? e.message : 'failed to update roles');
+        setActionError({
+          id: targetId,
+          message: e instanceof Error ? e.message : 'failed to update roles',
+        });
       } finally {
         setRolesBusy(false);
       }
@@ -206,7 +218,10 @@ export function SkillsScreen() {
       setValidation({ id: targetId, result });
       setDetail((d) => (d && d.id === targetId ? { ...d, status: result.status } : d));
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'failed to validate skill');
+      setActionError({
+        id: targetId,
+        message: e instanceof Error ? e.message : 'failed to validate skill',
+      });
     }
   }, [detail]);
 
@@ -235,9 +250,9 @@ export function SkillsScreen() {
         </Button>
       </div>
 
-      {actionError && (
+      {actionError && actionError.id === selectedId && (
         <p role="alert" className={styles.error}>
-          {actionError}
+          {actionError.message}
         </p>
       )}
 
@@ -341,6 +356,12 @@ export function SkillsScreen() {
               </div>
             </div>
           </InspectorPanel>
+          ) : detailError ? (
+            <InspectorPanel title="Unavailable">
+              <p role="alert" className={styles.error}>
+                {detailError}
+              </p>
+            </InspectorPanel>
           ) : (
             <InspectorPanel title="Loading…">
               <p className={styles.muted}>Loading skill…</p>
