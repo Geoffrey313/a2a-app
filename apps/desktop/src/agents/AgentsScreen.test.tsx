@@ -413,4 +413,87 @@ describe('AgentsScreen', () => {
     expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
     expect(createCount).toBe(1);
   });
+
+  it('does not resend a rejected assignment when another role is chosen next', async () => {
+    const user = userEvent.setup();
+    const roleCalls: Array<Record<string, string>> = [];
+    const resolvers: Array<() => void> = [];
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'set_role_assignments': {
+          const a = args?.assignments as Record<string, string>;
+          roleCalls.push(a);
+          // The first write (implementer) is rejected; later writes succeed.
+          if (roleCalls.length === 1) return Promise.reject(new Error('persist_failed'));
+          return new Promise((res) => resolvers.push(() => res(a)));
+        }
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Codex profile')).toBeInTheDocument());
+
+    await user.selectOptions(screen.getByLabelText('implementer'), 'x');
+    await waitFor(() => expect(roleCalls).toHaveLength(1));
+
+    // Choose another role while the rejected write is being reconciled.
+    await user.selectOptions(screen.getByLabelText('auditor'), 'x');
+    await waitFor(() => expect(roleCalls).toHaveLength(2));
+
+    // The second write builds on the confirmed (empty) state, so it must not
+    // carry the rejected implementer assignment.
+    expect(roleCalls[1]).toEqual({ auditor: 'x' });
+    resolvers[0]();
+  });
+
+  it('creates only one profile when Save is clicked twice while in flight', async () => {
+    const user = userEvent.setup();
+    let createCount = 0;
+    const resolvers: Array<() => void> = [];
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'create_engine': {
+          createCount += 1;
+          const c = { id: `new${createCount}`, secret_present: false, ...(args?.input as object) };
+          return new Promise((res) =>
+            resolvers.push(() => {
+              profiles = [...profiles, c as EngineProfileDto];
+              res(c);
+            }),
+          );
+        }
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Claude profile')).toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: 'New profile' }));
+    await user.type(screen.getByLabelText('Name'), 'Once');
+    await user.type(screen.getByLabelText('Model'), 'm');
+
+    const saveButton = screen.getByRole('button', { name: 'Save' });
+    await user.click(saveButton);
+    // A second click while the create is in flight must be ignored.
+    await user.click(saveButton);
+
+    expect(createCount).toBe(1);
+    resolvers.forEach((r) => r());
+    // After the single create settles, exactly one row exists for the profile.
+    await waitFor(() => expect(within(table()).getAllByText('Once')).toHaveLength(1));
+  });
 });

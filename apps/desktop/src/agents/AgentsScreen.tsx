@@ -61,19 +61,22 @@ export function AgentsScreen() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [simulateLicense, setSimulateLicense] = useState(false);
+  const [saving, setSaving] = useState(false);
 
-  // Optimistic, cumulative copy of the role map: the base every change builds
-  // on, so two quick selections never overwrite one another.
-  const assignmentsRef = useRef<RoleAssignments>({});
-  // Role writes run one after another; only the last one's echo is applied.
+  // Last role map confirmed by the server: the authoritative base every queued
+  // change applies its single delta to, so a rejected or superseded change is
+  // never resent and a later action never inherits an unconfirmed value.
+  const confirmedRolesRef = useRef<RoleAssignments>({});
+  // Role writes run one after another on this chain.
   const assignChainRef = useRef<Promise<void>>(Promise.resolve());
-  const assignSeqRef = useRef(0);
+  // Blocks a repeated Save while its mutation is in flight.
+  const savingRef = useRef(false);
   // Per-profile generation: a test response is dropped if the profile was
   // edited while the test was in flight.
   const testGenRef = useRef<Record<string, number>>({});
 
-  const applyRoles = useCallback((assignments: RoleAssignments) => {
-    assignmentsRef.current = assignments;
+  const applyConfirmedRoles = useCallback((assignments: RoleAssignments) => {
+    confirmedRolesRef.current = assignments;
     setRoles(assignments);
   }, []);
 
@@ -95,7 +98,7 @@ export function AgentsScreen() {
         if (!active) return;
         setEngineTypes(types);
         setProfiles(list);
-        applyRoles(assignments);
+        applyConfirmedRoles(assignments);
       } catch (e) {
         if (active) setLoadError(e instanceof Error ? e.message : 'failed to load agents');
       } finally {
@@ -105,7 +108,7 @@ export function AgentsScreen() {
     return () => {
       active = false;
     };
-  }, [applyRoles]);
+  }, [applyConfirmedRoles]);
 
   const engineOptions = useMemo(
     () => engineTypes.map((t) => ({ value: t.engine, label: t.display_name })),
@@ -137,45 +140,55 @@ export function AgentsScreen() {
   };
 
   const save = useCallback(async () => {
-    const input: ProfileInput = {
-      name: form.name,
-      engine: form.engine,
-      model: form.model,
-      reasoning_effort: form.effort === '' ? undefined : form.effort,
-      secret_env: form.secretEnv.trim() === '' ? undefined : form.secretEnv.trim(),
-    };
-    setFormError(null);
-    const editId = editingId;
-    let saved: EngineProfileDto;
+    // Ignore a repeated confirmation while a save is already in flight so a
+    // double click cannot create two profiles.
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
     try {
-      saved = editId ? await updateEngine(editId, input) : await createEngine(input);
-    } catch (e) {
-      // The mutation itself failed: keep the dialog and fields for a retry.
-      setFormError(e instanceof Error ? e.message : 'failed to save profile');
-      return;
-    }
-    // The mutation succeeded. Apply its returned profile locally and close the
-    // dialog so a later reload failure can never resend the same mutation.
-    if (editId) {
-      // The profile changed, so any earlier test result no longer describes it.
-      testGenRef.current[editId] = (testGenRef.current[editId] ?? 0) + 1;
-      setResults((prev) => {
-        const next = { ...prev };
-        delete next[editId];
-        return next;
-      });
-      setProfiles((prev) => prev.map((p) => (p.id === editId ? saved : p)));
-    } else {
-      setProfiles((prev) => [...prev, saved]);
-    }
-    setDialogOpen(false);
-    // Best-effort resync with the server; a reload failure does not undo the
-    // saved profile and must not reopen the editor.
-    try {
-      await reloadProfiles();
-    } catch (e) {
-      const detail = e instanceof Error ? e.message : 'unknown error';
-      setActionError(`The profile was saved, but refreshing the list failed: ${detail}`);
+      const input: ProfileInput = {
+        name: form.name,
+        engine: form.engine,
+        model: form.model,
+        reasoning_effort: form.effort === '' ? undefined : form.effort,
+        secret_env: form.secretEnv.trim() === '' ? undefined : form.secretEnv.trim(),
+      };
+      setFormError(null);
+      const editId = editingId;
+      let saved: EngineProfileDto;
+      try {
+        saved = editId ? await updateEngine(editId, input) : await createEngine(input);
+      } catch (e) {
+        // The mutation itself failed: keep the dialog and fields for a retry.
+        setFormError(e instanceof Error ? e.message : 'failed to save profile');
+        return;
+      }
+      // The mutation succeeded. Apply its returned profile locally and close the
+      // dialog so a later reload failure can never resend the same mutation.
+      if (editId) {
+        // The profile changed, so any earlier test result no longer describes it.
+        testGenRef.current[editId] = (testGenRef.current[editId] ?? 0) + 1;
+        setResults((prev) => {
+          const next = { ...prev };
+          delete next[editId];
+          return next;
+        });
+        setProfiles((prev) => prev.map((p) => (p.id === editId ? saved : p)));
+      } else {
+        setProfiles((prev) => [...prev, saved]);
+      }
+      setDialogOpen(false);
+      // Best-effort resync with the server; a reload failure does not undo the
+      // saved profile and must not reopen the editor.
+      try {
+        await reloadProfiles();
+      } catch (e) {
+        const detail = e instanceof Error ? e.message : 'unknown error';
+        setActionError(`The profile was saved, but refreshing the list failed: ${detail}`);
+      }
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   }, [editingId, form, reloadProfiles]);
 
@@ -197,43 +210,40 @@ export function AgentsScreen() {
 
   const assignRole = useCallback(
     (role: Role, profileId: string) => {
-      const next: RoleAssignments = { ...assignmentsRef.current };
-      if (profileId === '') {
-        delete next[role];
-      } else {
-        next[role] = profileId;
-      }
-      // Apply optimistically and make this the base for any concurrent change.
-      assignmentsRef.current = next;
-      setRoles(next);
+      // Show the choice at once.
+      setRoles((prev) => {
+        const display = { ...prev };
+        if (profileId === '') {
+          delete display[role];
+        } else {
+          display[role] = profileId;
+        }
+        return display;
+      });
       setActionError(null);
-      const seq = (assignSeqRef.current += 1);
       assignChainRef.current = assignChainRef.current
         .catch(() => undefined)
         .then(async () => {
-          // Only the most recent write reconciles the view; an earlier write's
-          // outcome is superseded and must not move a later optimistic change.
+          // Apply this single change to the confirmed state at execution time,
+          // not to an optimistic value that a prior change may have set and
+          // that may since have been rejected.
+          const desired: RoleAssignments = { ...confirmedRolesRef.current };
+          if (profileId === '') {
+            delete desired[role];
+          } else {
+            desired[role] = profileId;
+          }
           try {
-            const stored = await setRoleAssignments({ ...next });
-            if (seq === assignSeqRef.current) {
-              applyRoles(stored);
-            }
+            applyConfirmedRoles(await setRoleAssignments(desired));
           } catch (e) {
-            if (seq === assignSeqRef.current) {
-              setActionError(e instanceof Error ? e.message : 'failed to assign role');
-              // The desired state was not stored. Reconcile the selectors with
-              // the authoritative server state instead of leaving the rejected
-              // value shown.
-              try {
-                applyRoles(await getRoleAssignments());
-              } catch {
-                // Keep the current view if the reconciling read also fails.
-              }
-            }
+            setActionError(e instanceof Error ? e.message : 'failed to assign role');
+            // The change was not stored; revert the selectors to the confirmed
+            // state so a rejected value is never shown or reused.
+            setRoles({ ...confirmedRolesRef.current });
           }
         });
     },
-    [applyRoles],
+    [applyConfirmedRoles],
   );
 
   const columns: Array<DataTableColumn<EngineProfileDto>> = [
@@ -354,6 +364,7 @@ export function AgentsScreen() {
         }}
         title={editingId ? 'Edit profile' : 'New profile'}
         confirm={{ label: 'Save', onConfirm: () => void save() }}
+        loading={saving}
       >
         <div className={styles.form}>
           {formError && (
