@@ -6,6 +6,6 @@ import { APP_NAME } from './appInfo';
 describe('App', () => {
   it('renders the application name as a heading', () => {
     render(<App />);
-    expect(screen.getByRole('heading', { name: APP_NAME })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: `${APP_NAME} MISMATCH` })).toBeInTheDocument();
   });
 });
