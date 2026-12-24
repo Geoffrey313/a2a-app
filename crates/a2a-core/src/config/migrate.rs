@@ -95,8 +95,8 @@ enum Await {
 struct Scan {
     /// Byte range of the value to overwrite with `1`.
     version_span: Option<(usize, usize)>,
-    /// Anchor name defined on the version value, if any.
-    version_anchor: Option<String>,
+    /// Anchor name and its scalar value, when the version value defines one.
+    version_anchor: Option<(String, String)>,
     /// All alias uses in the document: name and byte range.
     alias_uses: Vec<(String, usize, usize)>,
     /// `true` if the root is a block mapping.
@@ -122,21 +122,33 @@ fn plan_version_edit(body: &str) -> Result<String, ConfigError> {
     let scan = scan_document(body)?;
 
     if let Some((vs, ve)) = scan.version_span {
-        if let Some(name) = scan.version_anchor {
-            if let Some(used) = scan.alias_uses.iter().find(|(n, _, _)| *n == name) {
-                let (astart, aend) = (used.1, used.2);
-                if ve <= astart {
-                    // Move the anchor definition to its first reuse so that use
-                    // keeps the value 0, and give version a detached 1.
-                    let anchor_def = &body[vs..ve];
-                    return Ok(format!(
-                        "{}1{}{}{}",
-                        &body[..vs],
-                        &body[ve..astart],
-                        anchor_def,
-                        &body[aend..]
-                    ));
+        if let Some((name, value)) = scan.version_anchor {
+            // The version value defines an anchor. Give version a detached 1 and
+            // inline the anchor's scalar value at each reuse, so those fields
+            // keep value 0. A scalar carries no indentation, so this stays valid
+            // at any depth or collection style.
+            let mut edits: Vec<(usize, usize, String)> = vec![(vs, ve, "1".to_string())];
+            for (n, s, e) in &scan.alias_uses {
+                if *n == name {
+                    edits.push((*s, *e, value.clone()));
                 }
+            }
+            edits.sort_by_key(|(s, _, _)| *s);
+            let mut out = String::new();
+            let mut cursor = 0usize;
+            let mut overlapped = false;
+            for (s, e, rep) in &edits {
+                if *s < cursor {
+                    overlapped = true;
+                    break;
+                }
+                out.push_str(&body[cursor..*s]);
+                out.push_str(rep);
+                cursor = *e;
+            }
+            if !overlapped {
+                out.push_str(&body[cursor..]);
+                return Ok(out);
             }
         }
         return Ok(format!("{}1{}", &body[..vs], &body[ve..]));
@@ -267,7 +279,7 @@ fn scan_document(body: &str) -> Result<Scan, ConfigError> {
                                 match &anchor {
                                     Some((name, astart)) => {
                                         scan.version_span = Some((*astart, end));
-                                        scan.version_anchor = Some(name.clone());
+                                        scan.version_anchor = Some((name.clone(), value.clone()));
                                     }
                                     None => scan.version_span = Some((start, end)),
                                 }
@@ -426,10 +438,21 @@ mod tests {
 
     #[test]
     fn anchor_defined_on_version_and_reused_detaches_the_new_version() {
-        // version and other_setting share a node; only version becomes 1.
+        // version and other_setting share a node; version becomes 1 and the
+        // reuse keeps value 0 by inlining the scalar.
         assert_eq!(
             migrate("version: &legacy 0\nother_setting: *legacy\n"),
-            "version: 1\nother_setting: &legacy 0\n"
+            "version: 1\nother_setting: 0\n"
+        );
+    }
+
+    #[test]
+    fn multiline_anchored_version_reused_in_a_nested_field() {
+        // The anchored value sits on its own indented line and is reused inside
+        // a nested mapping; inlining the scalar keeps the result valid.
+        assert_eq!(
+            migrate("version: &legacy\n  0\nother_setting:\n  nested_value: *legacy\n"),
+            "version: 1\nother_setting:\n  nested_value: 0\n"
         );
     }
 

@@ -421,6 +421,31 @@ fn ca02_anchor_on_version_reused_keeps_other_field() {
 }
 
 #[test]
+fn ca02_multiline_anchor_reused_in_nested_field_is_migrated() {
+    let dir = workdir("ca02_multiline_anchor");
+    let path = dir.join("config.yaml");
+    // The anchored version value is on its own indented line and reused in a
+    // nested field; migration must stay valid and keep the nested value at 0.
+    fs::write(
+        &path,
+        format!(
+            "version: &legacy\n  0\nother_setting:\n  nested_value: *legacy\n{LEGACY_WORKSPACE}"
+        ),
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+    let on_disk = config::load(&path).unwrap();
+    let nested = on_disk
+        .document()
+        .get("other_setting")
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get("nested_value"))
+        .and_then(|v| v.as_u64());
+    assert_eq!(nested, Some(0), "the nested reuse must keep value 0");
+}
+
+#[test]
 fn ca02_explicit_multiline_first_key_is_migrated() {
     let dir = workdir("ca02_explicit_multiline");
     let path = dir.join("config.yaml");
