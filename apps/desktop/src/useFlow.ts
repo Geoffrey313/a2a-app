@@ -37,12 +37,32 @@ export function useFlow() {
   useEffect(() => {
     let cancelled = false;
     let unlisten: UnlistenFn | undefined;
+    let listening = false;
     const buffer: FlowEvent[] = [];
     let joined = false;
 
-    // A single join attempt: take the snapshot once, then catch up to the live
-    // edge. Safe to retry; it resumes from the last confirmed cursor.
+    // A single join attempt: subscribe first (so no live event is missed), take
+    // the snapshot once, then catch up to the live edge. Safe to retry; it
+    // resumes from the last confirmed cursor. A failure to register the listener
+    // (for example the Vite browser preview with no Tauri runtime) is raised
+    // here so the retry loop surfaces the unavailability instead of leaving an
+    // unhandled rejection.
     const joinOnce = async () => {
+      if (!listening) {
+        unlisten = await onFlowEvent((event) => {
+          if (joined) {
+            apply(event);
+          } else {
+            buffer.push(event);
+          }
+        });
+        listening = true;
+        if (cancelled) {
+          unlisten?.();
+          unlisten = undefined;
+          return;
+        }
+      }
       if (!sessionRef.current) {
         const handshake = await openSession();
         sessionRef.current = handshake.session_id;
@@ -78,20 +98,10 @@ export function useFlow() {
     };
 
     const run = async () => {
-      unlisten = await onFlowEvent((event) => {
-        if (joined) {
-          apply(event);
-        } else {
-          buffer.push(event);
-        }
-      });
-      if (cancelled) {
-        unlisten();
-        unlisten = undefined;
-        return;
-      }
       // Resume the join after a transient failure, from the last confirmed
       // cursor, with bounded backoff, until it succeeds or the hook unmounts.
+      // The listener registration is part of the attempt, so its failure is
+      // handled here and never escapes as an unhandled rejection.
       let delayMs = RETRY_BASE_MS;
       while (!cancelled && !joined) {
         try {

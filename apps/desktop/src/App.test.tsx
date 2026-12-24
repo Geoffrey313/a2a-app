@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   invoke: vi.fn(),
   unlisten: vi.fn(),
   listener: { current: null as FlowListener | null },
+  listenError: { current: null as Error | null },
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -16,6 +17,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: (...args: [string, FlowListener]) => {
+    // Browser preview without a Tauri runtime: registering the listener fails.
+    if (h.listenError.current) {
+      return Promise.reject(h.listenError.current);
+    }
     h.listener.current = args[1];
     return Promise.resolve(h.unlisten);
   },
@@ -30,6 +35,7 @@ afterEach(() => {
 
 beforeEach(() => {
   h.listener.current = null;
+  h.listenError.current = null;
   h.invoke.mockReset();
   h.invoke.mockImplementation((cmd: string) => {
     switch (cmd) {
@@ -127,6 +133,18 @@ describe('App', () => {
       timeout: 3000,
     });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('surfaces an unavailability alert when the event runtime is missing', async () => {
+    // Browser preview (Vite, no Tauri): the first listen registration rejects.
+    h.listenError.current = new Error('window.__TAURI_INTERNALS__ is undefined');
+    render(<App />);
+    // The failure is handled: an alert is shown and the view stays idle, with no
+    // unhandled rejection crashing the preview.
+    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+    expect(screen.getByTestId('flow-state')).toHaveTextContent('idle');
+    // No command is issued because the subscription never succeeded.
+    expect(h.invoke).not.toHaveBeenCalled();
   });
 
   it('unlistens and rejoins cleanly after a reopen', async () => {
