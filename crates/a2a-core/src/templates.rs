@@ -216,8 +216,15 @@ pub fn validate(body: &TemplateBody) -> Result<(), ValidationError> {
             });
         }
     }
-    match m.state_owner.as_deref().map(str::trim) {
-        None | Some("") => {
+    match &m.state_owner {
+        None => {
+            return Err(ValidationError::Empty {
+                field: "state_owner",
+            });
+        }
+        // Trim only to detect an empty value; the role lookup uses the stored
+        // string, so a padded owner is not silently accepted.
+        Some(owner) if owner.trim().is_empty() => {
             return Err(ValidationError::Empty {
                 field: "state_owner",
             });
@@ -225,7 +232,7 @@ pub fn validate(body: &TemplateBody) -> Result<(), ValidationError> {
         Some(owner) => {
             if !m.role_files.contains_key(owner) {
                 return Err(ValidationError::UnknownStateOwner {
-                    owner: owner.to_string(),
+                    owner: owner.clone(),
                 });
             }
         }

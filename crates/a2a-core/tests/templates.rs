@@ -132,6 +132,35 @@ fn a_manifest_without_a_state_owner_is_refused() {
 }
 
 #[test]
+fn a_state_owner_padded_with_spaces_is_not_a_declared_role() {
+    // A declared name surrounded by spaces is not a key of role_files, so the
+    // owner stored in the manifest does not resolve and the body is refused.
+    let mut manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
+    manifest.state_owner = Some(" implementer ".to_string());
+    let body = TemplateBody {
+        manifest,
+        files: files(),
+    };
+    assert_eq!(
+        validate(&body),
+        Err(ValidationError::UnknownStateOwner {
+            owner: " implementer ".to_string(),
+        })
+    );
+}
+
+#[test]
+fn the_exact_state_owner_role_is_accepted() {
+    let manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
+    assert_eq!(manifest.state_owner.as_deref(), Some("implementer"));
+    let body = TemplateBody {
+        manifest,
+        files: files(),
+    };
+    assert_eq!(validate(&body), Ok(()));
+}
+
+#[test]
 fn a_per_mode_role_outside_role_files_is_refused_with_a_message() {
     let mut manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
     manifest
