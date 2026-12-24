@@ -76,14 +76,16 @@ pub(crate) fn target_mode(path: &Path) -> u32 {
 
 /// Create `target` exclusively and write `bytes`, fsynced, with `mode`.
 ///
-/// Removes the file again if any step fails, so a partial write never remains.
+/// The exclusive create fails if `target` already exists, and in that case the
+/// pre-existing file is left untouched. Once this call has created the file, a
+/// later failure removes it, so a partial write never remains.
 fn write_new_file(target: &Path, bytes: &[u8], mode: u32) -> Result<(), ConfigError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(target)?;
     let result = (|| -> Result<(), ConfigError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(target)?;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -120,20 +122,13 @@ pub(crate) fn commit(tmp: PathBuf, path: &Path) -> Result<(), ConfigError> {
 
 /// Create an exclusive, private backup of `original` next to the target.
 ///
-/// The bytes are written to a temporary first and renamed into place, so the
-/// backup only ever exists under its final name once complete; a failed write
-/// leaves nothing behind. Returns the backup path.
+/// The backup is created exclusively (`O_EXCL`) under its final name with mode
+/// `0600`, matching the existing writer. A failed write removes the file it
+/// created, so no truncated backup is ever left behind. Returns the path.
 pub(crate) fn write_backup(path: &Path, original: &[u8]) -> Result<PathBuf, ConfigError> {
-    let final_path = sidecar(path, &format!(".before-migration-{}", uuid::Uuid::new_v4()));
-    let tmp = sidecar(path, &format!(".backup-{}.tmp", uuid::Uuid::new_v4()));
-    write_new_file(&tmp, original, 0o600)?;
-    match fs::rename(&tmp, &final_path) {
-        Ok(()) => Ok(final_path),
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            Err(ConfigError::Io(err))
-        }
-    }
+    let backup = sidecar(path, &format!(".before-migration-{}", uuid::Uuid::new_v4()));
+    write_new_file(&backup, original, 0o600)?;
+    Ok(backup)
 }
 
 #[cfg(test)]
@@ -278,14 +273,16 @@ mod tests {
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             // Same sequence as save_atomic, stopped before commit (the rename).
-            let lock = FileLock::acquire(&target);
-            let prepared = lock
-                .and_then(|_held| write_temp(&target, candidate, target_mode(&target)))
-                .ok();
-            // Signal readiness only once preparation fully succeeded, recording
-            // the temporary path so the parent can confirm it is complete.
-            if let Some(tmp) = prepared {
-                let _ = fs::write(&ready, tmp.to_string_lossy().as_bytes());
+            // The lock stays held until the kill, as it would during a commit.
+            if let Ok(_held) = FileLock::acquire(&target) {
+                if let Ok(tmp) = write_temp(&target, candidate, target_mode(&target)) {
+                    // Signal readiness only once the temporary is fully written,
+                    // recording its path so the parent can confirm completeness.
+                    let _ = fs::write(&ready, tmp.to_string_lossy().as_bytes());
+                }
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
             }
             loop {
                 std::thread::sleep(Duration::from_secs(3600));

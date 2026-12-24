@@ -6,6 +6,12 @@
 //! preserved across a load then save. Writes are serialized with the existing
 //! writer through a shared `flock(2)` sidecar so a concurrent update is never
 //! overwritten.
+//!
+//! Restoring a pre-migration file: a migration records the backup location in
+//! [`MigrationReport::backup_path`] (a sibling named `<config>.before-migration-<id>`,
+//! holding the original bytes). To roll back, copy that backup over the
+//! configuration path. The backup is kept on success and removed only if the
+//! migration itself fails to publish.
 
 mod error;
 mod io;
@@ -92,7 +98,8 @@ pub fn load_or_migrate(path: &Path) -> Result<Loaded, ConfigError> {
         .keys()
         .filter_map(|k| k.as_str().map(str::to_string))
         .collect();
-    let (migrated_bytes, steps) = migrate::migrate_text(&original, version)?;
+    let version_present = cfg.document().get("version").is_some();
+    let (migrated_bytes, steps) = migrate::migrate_text(&original, version, version_present)?;
     let migrated = parse(&migrated_bytes)?;
     validate(&migrated)?;
     let backup_path = persist_migration(path, &original, &migrated_bytes)?;
@@ -142,16 +149,25 @@ fn persist_migration(path: &Path, original: &[u8], bytes: &[u8]) -> Result<PathB
 }
 
 /// Write the migrated bytes, re-checking the target immediately before rename.
+///
+/// The temporary is removed on every error path, including a failed re-read,
+/// so a failure never leaves a stray `.tmp`.
 fn write_under_lock(path: &Path, original: &[u8], bytes: &[u8]) -> Result<(), ConfigError> {
     let mode = io::target_mode(path);
     let tmp = io::write_temp(path, bytes, mode)?;
-    if std::fs::read(path)? != original {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ConfigError::Conflict {
-            reason: "configuration changed before migration could publish".into(),
-        });
+    match std::fs::read(path) {
+        Ok(current) if current == original => io::commit(tmp, path),
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(ConfigError::Conflict {
+                reason: "configuration changed before migration could publish".into(),
+            })
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(ConfigError::Io(err))
+        }
     }
-    io::commit(tmp, path)
 }
 
 /// Parse YAML bytes into a top-level mapping.
@@ -229,7 +245,7 @@ mod tests {
         // sees the same values before and after.
         let original =
             b"workspace:\n  root: /ws\nextra:\n  octal: 012\n  exp: 1e3\n  yaml11_octal: 0o12\n";
-        let (migrated, steps) = migrate::migrate_text(original, 0).unwrap();
+        let (migrated, steps) = migrate::migrate_text(original, 0, false).unwrap();
         assert_eq!(steps, vec!["0->1".to_string()]);
 
         let mut expected = b"version: 1\n".to_vec();
@@ -270,6 +286,26 @@ mod tests {
             b"version: 1\nlegacy: true\n"
         );
         assert_eq!(std::fs::read(&backup).unwrap(), original);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_error_on_final_recheck_cleans_temporary() {
+        let dir = scratch();
+        // The target does not exist, so the re-read before the rename fails.
+        let target = dir.join("config.yaml");
+        let result = write_under_lock(&target, b"original\n", b"version: 1\n");
+        assert!(matches!(result, Err(ConfigError::Io(_))));
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "temporary left after re-read error: {strays:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

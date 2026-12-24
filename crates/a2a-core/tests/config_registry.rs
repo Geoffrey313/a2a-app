@@ -208,3 +208,71 @@ fn ca02_migration_preserves_historical_bytes_end_to_end() {
         "migration changed historical bytes"
     );
 }
+
+/// A complete legacy workspace body, so migrated output passes validation.
+const LEGACY_WORKSPACE: &str =
+    "workspace:\n  root: /ws\n  worktrees: /wt\n  a2a: /a2a\n  workflows: /wf\n";
+
+/// Migrate a legacy file and assert the on-disk result is version 1 and valid.
+fn migrate_and_assert_v1(path: &Path) {
+    let loaded = config::load_or_migrate(path).unwrap();
+    assert!(loaded.migration.is_some(), "expected a migration to run");
+    assert_eq!(loaded.config.version().unwrap(), 1);
+    let on_disk = config::load(path).unwrap();
+    assert_eq!(on_disk.version().unwrap(), 1);
+    config::validate(&on_disk).unwrap();
+}
+
+#[test]
+fn ca02_explicit_version_zero_is_migrated_without_duplicate() {
+    let dir = workdir("ca02_explicit_zero");
+    let path = dir.join("config.yaml");
+    fs::write(&path, format!("version: 0\n{LEGACY_WORKSPACE}")).unwrap();
+
+    migrate_and_assert_v1(&path);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("version:").count(), 1, "duplicate version key");
+    assert!(!text.contains("version: 0"));
+}
+
+#[test]
+fn ca02_json_flow_root_is_migrated() {
+    let dir = workdir("ca02_json_root");
+    let path = dir.join("config.yaml");
+    // A JSON document is a valid YAML flow mapping the historical reader accepts.
+    fs::write(
+        &path,
+        br#"{"workspace": {"root": "/ws", "worktrees": "/wt", "a2a": "/a2a", "workflows": "/wf"}}
+"#,
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+}
+
+#[test]
+fn ca02_document_marker_with_comment_is_migrated() {
+    let dir = workdir("ca02_marker_comment");
+    let path = dir.join("config.yaml");
+    fs::write(&path, format!("--- # legacy config\n{LEGACY_WORKSPACE}")).unwrap();
+
+    migrate_and_assert_v1(&path);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        text.starts_with("--- # legacy config\n"),
+        "marker not preserved"
+    );
+}
+
+#[test]
+fn ca02_indented_root_is_migrated() {
+    let dir = workdir("ca02_indented_root");
+    let path = dir.join("config.yaml");
+    fs::write(
+        &path,
+        b"  workspace:\n    root: /ws\n    worktrees: /wt\n    a2a: /a2a\n    workflows: /wf\n",
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+}
