@@ -98,8 +98,7 @@ pub fn load_or_migrate(path: &Path) -> Result<Loaded, ConfigError> {
         .keys()
         .filter_map(|k| k.as_str().map(str::to_string))
         .collect();
-    let version_present = cfg.document().get("version").is_some();
-    let (migrated_bytes, steps) = migrate::migrate_text(&original, version, version_present)?;
+    let (migrated_bytes, steps) = migrate::migrate_text(&original, version)?;
     let migrated = parse(&migrated_bytes)?;
     validate(&migrated)?;
     verify_migration(&cfg, &migrated)?;
@@ -272,7 +271,7 @@ mod tests {
         // sees the same values before and after.
         let original =
             b"workspace:\n  root: /ws\nextra:\n  octal: 012\n  exp: 1e3\n  yaml11_octal: 0o12\n";
-        let (migrated, steps) = migrate::migrate_text(original, 0, false).unwrap();
+        let (migrated, steps) = migrate::migrate_text(original, 0).unwrap();
         assert_eq!(steps, vec!["0->1".to_string()]);
 
         let mut expected = b"version: 1\n".to_vec();

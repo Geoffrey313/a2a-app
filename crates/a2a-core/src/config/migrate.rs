@@ -1,15 +1,25 @@
 //! Upward migration of legacy configuration documents.
 //!
-//! Migration is a structure-aware text edit, not a parse-and-reserialize, so
-//! every original scalar keeps its exact text and therefore its meaning to any
+//! Migration is a targeted text edit, not a parse-and-reserialize, so every
+//! original scalar keeps its exact text and therefore its meaning to any
 //! reader, including the historical YAML 1.1 reader. Only the top-level schema
-//! version is added or updated. The top-level `version` key is located
-//! structurally (never by a raw substring search, so `plugin_version` and
-//! quoted keys are handled), in both block and flow or JSON documents. The
-//! caller re-parses the result and checks the version and the other fields
+//! version is added or updated. The top-level `version` key and the byte span
+//! of its value are located with the same scanner that serde_yaml uses
+//! (`unsafe-libyaml`), so escapes, Unicode-escaped keys, document markers and
+//! flow or block layout are resolved exactly as when the document is accepted.
+//! The caller re-parses the result and checks the version and the other fields
 //! before publishing, so a bad edit fails cleanly instead of being written.
 
+use std::mem::MaybeUninit;
 use std::path::PathBuf;
+
+use unsafe_libyaml::{
+    yaml_parser_delete, yaml_parser_initialize, yaml_parser_scan, yaml_parser_set_input_string,
+    yaml_parser_t, yaml_token_delete, yaml_token_t, YAML_BLOCK_END_TOKEN,
+    YAML_BLOCK_MAPPING_START_TOKEN, YAML_BLOCK_SEQUENCE_START_TOKEN, YAML_FLOW_MAPPING_END_TOKEN,
+    YAML_FLOW_MAPPING_START_TOKEN, YAML_FLOW_SEQUENCE_END_TOKEN, YAML_FLOW_SEQUENCE_START_TOKEN,
+    YAML_KEY_TOKEN, YAML_SCALAR_TOKEN, YAML_STREAM_END_TOKEN, YAML_VALUE_TOKEN,
+};
 
 use super::error::ConfigError;
 use super::model::CURRENT_SCHEMA_VERSION;
@@ -29,14 +39,11 @@ pub struct MigrationReport {
 
 /// Migrate the original YAML text from `from_version` up to the current one.
 ///
-/// `version_present` states whether the document already has a top-level
-/// `version` key, so the edit replaces its value rather than inserting a
-/// duplicate. Returns the migrated bytes and the ordered step names, preserving
-/// every other byte.
+/// Returns the migrated bytes and the ordered step names, preserving every
+/// byte other than the schema version.
 pub(crate) fn migrate_text(
     original: &[u8],
     from_version: u32,
-    version_present: bool,
 ) -> Result<(Vec<u8>, Vec<String>), ConfigError> {
     let mut text = std::str::from_utf8(original)
         .map_err(|_| ConfigError::Migration {
@@ -48,7 +55,7 @@ pub(crate) fn migrate_text(
     while version < CURRENT_SCHEMA_VERSION {
         match version {
             0 => {
-                text = set_version_0_to_1(&text, version_present)?;
+                text = set_version_to_one(&text)?;
                 steps.push("0->1".to_string());
                 version = 1;
             }
@@ -62,204 +69,187 @@ pub(crate) fn migrate_text(
     Ok((text.into_bytes(), steps))
 }
 
+/// Edit that sets the top-level `version` to 1 in the document text.
+enum VersionEdit {
+    /// Replace the value's byte range `[start, end)` with `1`.
+    Replace { start: usize, end: usize },
+    /// Insert `text` at byte offset `at`.
+    Insert { at: usize, text: String },
+}
+
 /// Set the top-level `version` to 1, preserving every other byte.
-fn set_version_0_to_1(text: &str, version_present: bool) -> Result<String, ConfigError> {
+fn set_version_to_one(text: &str) -> Result<String, ConfigError> {
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text),
     };
-    let root_offset = root_offset(body);
-    let (prefix, root) = body.split_at(root_offset);
-
-    let new_root = if root.trim_start().starts_with('{') {
-        flow_set_version(root, version_present)?
-    } else {
-        block_set_version(root, version_present)?
+    let edited = match locate_version_edit(body)? {
+        VersionEdit::Replace { start, end } => {
+            format!("{}1{}", &body[..start], &body[end..])
+        }
+        VersionEdit::Insert { at, text } => {
+            format!("{}{}{}", &body[..at], text, &body[at..])
+        }
     };
-    Ok(format!("{bom}{prefix}{new_root}"))
+    Ok(format!("{bom}{edited}"))
 }
 
-/// Byte offset of the first content line: the first line that is not blank, a
-/// comment, a directive, or a document-start marker (`---`, possibly with a
-/// trailing comment). Leading matter is kept verbatim as a prefix.
-fn root_offset(body: &str) -> usize {
-    let mut cursor = 0usize;
-    for line in body.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let after_marker = trimmed.strip_prefix("---").map(str::trim_start);
-        let is_marker = trimmed == "---"
-            || matches!(after_marker, Some(rest) if rest.is_empty() || rest.starts_with('#'));
-        let is_skippable =
-            trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('%') || is_marker;
-        if !is_skippable {
-            return cursor;
-        }
-        cursor += line.len();
-    }
-    body.len()
+/// What the scanner is currently reading inside the top-level mapping.
+#[derive(PartialEq)]
+enum Await {
+    None,
+    Key,
+    Value,
 }
 
-/// Leading whitespace of a line.
-fn indent_of(line: &str) -> &str {
-    &line[..line.len() - line.trim_start().len()]
-}
+/// Decide how to set the top-level `version`, using the YAML scanner's marks.
+///
+/// Returns a [`VersionEdit::Replace`] over the existing value's byte range, or
+/// a [`VersionEdit::Insert`] that adds the key. Errors if the document has no
+/// mapping root.
+fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
+    let mut depth: i32 = 0;
+    let mut root_started = false;
+    let mut root_is_block = false;
+    let mut flow_open_end = 0usize;
+    let mut flow_just_opened = false;
+    let mut flow_empty = false;
+    let mut awaiting = Await::None;
+    let mut current_key: Option<String> = None;
+    let mut first_key: Option<(usize, usize)> = None;
+    let mut version_span: Option<(usize, usize)> = None;
 
-/// Strip one layer of matching single or double quotes from a key token.
-fn unquote(token: &str) -> &str {
-    let t = token.trim();
-    let quoted = (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2);
-    if quoted {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    }
-}
-
-/// Set `version` in a block-style root, matching the first key's indentation.
-fn block_set_version(root: &str, version_present: bool) -> Result<String, ConfigError> {
-    let first = root.split_inclusive('\n').next().unwrap_or(root);
-    let indent = indent_of(first).to_string();
-
-    if version_present {
-        let mut out = String::with_capacity(root.len() + 1);
-        let mut replaced = false;
-        for line in root.split_inclusive('\n') {
-            if !replaced && block_top_level_key(line, &indent).as_deref() == Some("version") {
-                out.push_str(&block_rewrite_value(line));
-                replaced = true;
-            } else {
-                out.push_str(line);
-            }
-        }
-        if !replaced {
+    // SAFETY: the parser is initialized, fed the input, scanned token by token
+    // and every token and the parser are freed before returning. Union fields
+    // are read only in the scalar arm, for scalar tokens.
+    unsafe {
+        let mut parser = MaybeUninit::<yaml_parser_t>::uninit();
+        if !yaml_parser_initialize(parser.as_mut_ptr()).ok {
             return Err(ConfigError::Migration {
-                reason: "version key present but not found as a top-level line".into(),
+                reason: "could not initialize the YAML scanner".into(),
             });
         }
-        Ok(out)
-    } else {
-        Ok(format!("{indent}version: 1\n{root}"))
-    }
-}
+        let parser = parser.as_mut_ptr();
+        yaml_parser_set_input_string(parser, body.as_ptr(), body.len() as u64);
 
-/// The unquoted key of a top-level block line at `indent`, if it is one.
-fn block_top_level_key(line: &str, indent: &str) -> Option<String> {
-    let rest = line.strip_prefix(indent)?;
-    if rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let content = rest.trim_end_matches('\n');
-    let colon = content.find(':')?;
-    Some(unquote(&content[..colon]).to_string())
-}
-
-/// Rewrite a top-level block line's value to 1, keeping its key and comment.
-fn block_rewrite_value(line: &str) -> String {
-    let newline = if line.ends_with('\n') { "\n" } else { "" };
-    let content = line.trim_end_matches('\n');
-    let colon = content.find(':').expect("caller matched a key line");
-    let key = &content[..colon];
-    let comment = content[colon + 1..]
-        .find('#')
-        .map(|h| &content[colon + 1 + h..]);
-    match comment {
-        Some(c) => format!("{key}: 1 {c}{newline}"),
-        None => format!("{key}: 1{newline}"),
-    }
-}
-
-/// Set `version` in a flow or JSON root mapping.
-fn flow_set_version(root: &str, version_present: bool) -> Result<String, ConfigError> {
-    let open = root.find('{').ok_or_else(|| ConfigError::Migration {
-        reason: "flow document has no opening brace".into(),
-    })?;
-    if version_present {
-        let (value_start, value_end) =
-            flow_version_value_span(root, open).ok_or_else(|| ConfigError::Migration {
-                reason: "version key present but not found in the flow mapping".into(),
-            })?;
-        let segment = &root[value_start..value_end];
-        let value = segment.trim();
-        let rewritten = segment.replacen(value, "1", 1);
-        Ok(format!(
-            "{}{}{}",
-            &root[..value_start],
-            rewritten,
-            &root[value_end..]
-        ))
-    } else {
-        let after = open + 1;
-        let empty = root[after..].trim_start().starts_with('}');
-        let insertion = if empty { "version: 1" } else { "version: 1, " };
-        Ok(format!("{}{insertion}{}", &root[..after], &root[after..]))
-    }
-}
-
-/// Byte range of the top-level `version` key's value inside a flow mapping.
-///
-/// Scans entries at the top level of the outer braces, tracking nested
-/// brackets and quotes, so a key such as `plugin_version` or a value comma is
-/// never mistaken for the `version` entry.
-fn flow_version_value_span(root: &str, open: usize) -> Option<(usize, usize)> {
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut seg_start = open + 1;
-    let mut value_start: Option<usize> = None;
-    let mut key: Option<String> = None;
-
-    for (b, c) in root.char_indices() {
-        if b <= open {
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
+        let mut scan_ok = true;
+        loop {
+            let mut token = MaybeUninit::<yaml_token_t>::uninit();
+            if !yaml_parser_scan(parser, token.as_mut_ptr()).ok {
+                scan_ok = false;
+                break;
             }
-            continue;
-        }
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '{' | '[' => depth += 1,
-            '}' | ']' if depth > 0 => depth -= 1,
-            '}' => {
-                if key.as_deref() == Some("version") {
-                    return value_start.map(|vs| (vs, b));
-                }
-                return None;
-            }
-            ':' if depth == 0 && value_start.is_none() => {
-                key = Some(unquote(&root[seg_start..b]).to_string());
-                value_start = Some(b + 1);
-            }
-            ',' if depth == 0 => {
-                if key.as_deref() == Some("version") {
-                    if let Some(vs) = value_start {
-                        return Some((vs, b));
+            let tp = token.as_mut_ptr();
+            let ttype = (*tp).type_;
+            let start = (*tp).start_mark.index as usize;
+            let end = (*tp).end_mark.index as usize;
+            let column = (*tp).start_mark.column as usize;
+
+            if ttype == YAML_STREAM_END_TOKEN {
+                yaml_token_delete(tp);
+                break;
+            } else if ttype == YAML_BLOCK_MAPPING_START_TOKEN
+                || ttype == YAML_FLOW_MAPPING_START_TOKEN
+                || ttype == YAML_BLOCK_SEQUENCE_START_TOKEN
+                || ttype == YAML_FLOW_SEQUENCE_START_TOKEN
+            {
+                if !root_started && depth == 0 {
+                    root_started = true;
+                    root_is_block = ttype == YAML_BLOCK_MAPPING_START_TOKEN;
+                    if ttype == YAML_FLOW_MAPPING_START_TOKEN {
+                        flow_open_end = end;
+                        flow_just_opened = true;
                     }
                 }
-                seg_start = b + 1;
-                value_start = None;
-                key = None;
+                depth += 1;
+                awaiting = Await::None;
+            } else if ttype == YAML_BLOCK_END_TOKEN
+                || ttype == YAML_FLOW_MAPPING_END_TOKEN
+                || ttype == YAML_FLOW_SEQUENCE_END_TOKEN
+            {
+                if flow_just_opened && ttype == YAML_FLOW_MAPPING_END_TOKEN {
+                    flow_empty = true;
+                }
+                depth -= 1;
+            } else if ttype == YAML_KEY_TOKEN && depth == 1 {
+                awaiting = Await::Key;
+            } else if ttype == YAML_VALUE_TOKEN && depth == 1 {
+                awaiting = Await::Value;
+            } else if ttype == YAML_SCALAR_TOKEN && depth == 1 {
+                let scalar = (*tp).data.scalar;
+                let bytes = std::slice::from_raw_parts(scalar.value, scalar.length as usize);
+                let value = String::from_utf8_lossy(bytes).into_owned();
+                match awaiting {
+                    Await::Key => {
+                        first_key.get_or_insert((start, column));
+                        current_key = Some(value);
+                    }
+                    Await::Value => {
+                        if current_key.as_deref() == Some("version") {
+                            version_span = Some((start, end));
+                        }
+                        current_key = None;
+                    }
+                    Await::None => {}
+                }
+                awaiting = Await::None;
             }
-            _ => {}
+
+            if ttype != YAML_FLOW_MAPPING_START_TOKEN {
+                flow_just_opened = false;
+            }
+            yaml_token_delete(tp);
+        }
+        yaml_parser_delete(parser);
+        if !scan_ok {
+            return Err(ConfigError::Migration {
+                reason: "the YAML scanner failed to read the document".into(),
+            });
         }
     }
-    None
+
+    if let Some((start, end)) = version_span {
+        return Ok(VersionEdit::Replace { start, end });
+    }
+    if root_is_block {
+        let (index, column) = first_key.ok_or_else(|| ConfigError::Migration {
+            reason: "block mapping has no key to anchor the version".into(),
+        })?;
+        let line_start = index - column;
+        let indent = " ".repeat(column);
+        return Ok(VersionEdit::Insert {
+            at: line_start,
+            text: format!("{indent}version: 1\n"),
+        });
+    }
+    if root_started {
+        let insertion = if flow_empty {
+            "version: 1"
+        } else {
+            "version: 1, "
+        };
+        return Ok(VersionEdit::Insert {
+            at: flow_open_end,
+            text: insertion.to_string(),
+        });
+    }
+    Err(ConfigError::Migration {
+        reason: "document has no mapping root to version".into(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn migrate(text: &str, present: bool) -> String {
-        set_version_0_to_1(text, present).unwrap()
+    fn migrate(text: &str) -> String {
+        set_version_to_one(text).unwrap()
     }
 
     #[test]
     fn block_absent_inserts_version_at_top() {
         assert_eq!(
-            migrate("workspace:\n  root: /r\n", false),
+            migrate("workspace:\n  root: /r\n"),
             "version: 1\nworkspace:\n  root: /r\n"
         );
     }
@@ -267,7 +257,7 @@ mod tests {
     #[test]
     fn explicit_version_zero_is_replaced_not_duplicated() {
         assert_eq!(
-            migrate("version: 0\nworkspace:\n  root: /r\n", true),
+            migrate("version: 0\nworkspace:\n  root: /r\n"),
             "version: 1\nworkspace:\n  root: /r\n"
         );
     }
@@ -275,15 +265,15 @@ mod tests {
     #[test]
     fn explicit_version_keeps_inline_comment() {
         assert_eq!(
-            migrate("version: 0  # schema\nworkspace:\n  root: /r\n", true),
-            "version: 1 # schema\nworkspace:\n  root: /r\n"
+            migrate("version: 0  # schema\nworkspace:\n  root: /r\n"),
+            "version: 1  # schema\nworkspace:\n  root: /r\n"
         );
     }
 
     #[test]
     fn quoted_block_version_key_is_replaced() {
         assert_eq!(
-            migrate("\"version\": 0\nworkspace:\n  root: /r\n", true),
+            migrate("\"version\": 0\nworkspace:\n  root: /r\n"),
             "\"version\": 1\nworkspace:\n  root: /r\n"
         );
     }
@@ -291,7 +281,7 @@ mod tests {
     #[test]
     fn plugin_version_is_not_mistaken_for_version_in_block() {
         assert_eq!(
-            migrate("plugin_version: 0\nworkspace:\n  root: /r\n", false),
+            migrate("plugin_version: 0\nworkspace:\n  root: /r\n"),
             "version: 1\nplugin_version: 0\nworkspace:\n  root: /r\n"
         );
     }
@@ -299,7 +289,7 @@ mod tests {
     #[test]
     fn flow_root_inserts_version_inside_braces() {
         assert_eq!(
-            migrate("{\"workspace\": {\"root\": \"/r\"}}\n", false),
+            migrate("{\"workspace\": {\"root\": \"/r\"}}\n"),
             "{version: 1, \"workspace\": {\"root\": \"/r\"}}\n"
         );
     }
@@ -307,30 +297,55 @@ mod tests {
     #[test]
     fn flow_replaces_the_exact_version_not_a_prefix_match() {
         assert_eq!(
-            migrate("{\"plugin_version\": 0, \"version\": 0}\n", true),
+            migrate("{\"plugin_version\": 0, \"version\": 0}\n"),
             "{\"plugin_version\": 0, \"version\": 1}\n"
+        );
+    }
+
+    #[test]
+    fn escaped_quote_in_a_value_does_not_confuse_the_scan() {
+        assert_eq!(
+            migrate("{\"note\": \"a \\\" }\", \"version\": 0}\n"),
+            "{\"note\": \"a \\\" }\", \"version\": 1}\n"
+        );
+    }
+
+    #[test]
+    fn unicode_escaped_version_key_is_matched() {
+        // `\u0076` is `v`, so the decoded key is `version`.
+        assert_eq!(
+            migrate("{\"\\u0076ersion\": 0}\n"),
+            "{\"\\u0076ersion\": 1}\n"
         );
     }
 
     #[test]
     fn document_marker_with_comment_is_preserved() {
         assert_eq!(
-            migrate("--- # hello\nworkspace:\n  root: /r\n", false),
+            migrate("--- # hello\nworkspace:\n  root: /r\n"),
             "--- # hello\nversion: 1\nworkspace:\n  root: /r\n"
+        );
+    }
+
+    #[test]
+    fn flow_mapping_on_the_marker_line_is_handled() {
+        assert_eq!(
+            migrate("--- {version: 0, workspace: {root: /r}}\n"),
+            "--- {version: 1, workspace: {root: /r}}\n"
         );
     }
 
     #[test]
     fn indented_root_matches_indentation() {
         assert_eq!(
-            migrate("  workspace:\n    root: /r\n", false),
+            migrate("  workspace:\n    root: /r\n"),
             "  version: 1\n  workspace:\n    root: /r\n"
         );
     }
 
     #[test]
     fn historical_scalars_are_preserved_verbatim() {
-        let out = migrate("extra:\n  octal: 012\n  exp: 1e3\n  y11: 0o12\n", false);
+        let out = migrate("extra:\n  octal: 012\n  exp: 1e3\n  y11: 0o12\n");
         assert_eq!(
             out,
             "version: 1\nextra:\n  octal: 012\n  exp: 1e3\n  y11: 0o12\n"

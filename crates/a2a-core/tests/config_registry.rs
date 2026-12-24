@@ -310,3 +310,52 @@ fn ca02_quoted_version_key_is_migrated() {
 
     migrate_and_assert_v1(&path);
 }
+
+#[test]
+fn ca02_escaped_quote_value_before_version_is_migrated() {
+    let dir = workdir("ca02_escaped_quote");
+    let path = dir.join("config.yaml");
+    // A string value containing an escaped quote and a brace, before `version`.
+    fs::write(
+        &path,
+        br#"{"note": "a \" }", "version": 0, "workspace": {"root": "/ws", "worktrees": "/wt", "a2a": "/a2a", "workflows": "/wf"}}
+"#,
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+    let on_disk = config::load(&path).unwrap();
+    assert_eq!(
+        on_disk.document().get("note").and_then(|v| v.as_str()),
+        Some("a \" }"),
+        "the escaped-quote value must be preserved"
+    );
+}
+
+#[test]
+fn ca02_unicode_escaped_version_key_is_migrated() {
+    let dir = workdir("ca02_unicode_key");
+    let path = dir.join("config.yaml");
+    // `\u0076` decodes to `v`, so the key reads as `version`.
+    fs::write(
+        &path,
+        br#"{"\u0076ersion": 0, "workspace": {"root": "/ws", "worktrees": "/wt", "a2a": "/a2a", "workflows": "/wf"}}
+"#,
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+}
+
+#[test]
+fn ca02_flow_mapping_on_marker_line_is_migrated() {
+    let dir = workdir("ca02_marker_flow");
+    let path = dir.join("config.yaml");
+    fs::write(
+        &path,
+        b"--- {version: 0, workspace: {root: /ws, worktrees: /wt, a2a: /a2a, workflows: /wf}}\n",
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+}
