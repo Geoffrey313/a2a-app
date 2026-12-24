@@ -40,6 +40,7 @@ function demoManifest(name: string): WorkflowManifest {
       review_mode: { default: 'single', allowed: ['single', 'multi'] },
       decomposition: { default: 'us', allowed: ['us', 'tickets'] },
       max_plan_revisions: { default: 8 },
+      outline_auto_writeback: { default: true },
     },
     states: {
       START: { agent: 'implementer', transitions: { GO: 'DONE' } },
@@ -120,17 +121,19 @@ beforeEach(() => {
   h.invoke.mockReset();
   h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
+      // A Tauri command error reaches the frontend as a plain string, not an
+      // Error. The mock rejects with strings so the boundary is modelled.
       case 'list_workflows':
         return Promise.resolve(templates.map(summaryOf));
       case 'get_workflow': {
         const t = templates.find((x) => x.id === args?.id);
-        return t ? Promise.resolve(detailOf(t)) : Promise.reject(new Error('unknown_workflow'));
+        return t ? Promise.resolve(detailOf(t)) : Promise.reject('unknown_workflow');
       }
       case 'import_workflow': {
         const req = args?.request as ImportWorkflowRequest;
         const refs = [...req.manifest_yaml.matchAll(/:\s*([\w./-]+\.md)\b/g)].map((m) => m[1]);
         const missing = refs.find((f) => !(f in req.files));
-        if (missing) return Promise.reject(new Error(`protocol file '${missing}' is referenced but not provided`));
+        if (missing) return Promise.reject(`protocol file '${missing}' is referenced but not provided`);
         const name = req.manifest_yaml.match(/name:\s*(.+)/)?.[1]?.trim() ?? 'Imported';
         const t = { id: `t${templates.length + 1}`, versions: [{ revision: 1, manifest: demoManifest(name), files: req.files, sha: 'sha-new' }] };
         templates = [...templates, t];
@@ -138,28 +141,28 @@ beforeEach(() => {
       }
       case 'list_workflow_versions': {
         const t = templates.find((x) => x.id === args?.id);
-        return t ? Promise.resolve(detailOf(t).versions) : Promise.reject(new Error('unknown_workflow'));
+        return t ? Promise.resolve(detailOf(t).versions) : Promise.reject('unknown_workflow');
       }
       case 'add_workflow_version': {
         const t = templates.find((x) => x.id === args?.id);
-        if (!t) return Promise.reject(new Error('unknown_workflow'));
+        if (!t) return Promise.reject('unknown_workflow');
         const req = args?.request as NewVersionRequest;
         const cur = t.versions[t.versions.length - 1];
         if (req.base_revision !== cur.revision) {
-          return Promise.reject(new Error(`expected base revision ${cur.revision}, got ${req.base_revision}`));
+          return Promise.reject(`expected base revision ${cur.revision}, got ${req.base_revision}`);
         }
         t.versions.push({ revision: cur.revision + 1, manifest: req.manifest, files: req.files, sha: `sha-r${cur.revision + 1}` });
         return Promise.resolve(detailOf(t));
       }
       case 'validate_workflow': {
         const t = templates.find((x) => x.id === args?.id);
-        if (!t) return Promise.reject(new Error('unknown_workflow'));
+        if (!t) return Promise.reject('unknown_workflow');
         const req = args?.request as WorkflowBodyRequest;
         const problem = validateBody(req.manifest, req.files);
         return Promise.resolve(problem ? { valid: false, message: problem } : { valid: true });
       }
       default:
-        return Promise.reject(new Error(`no handler for ${cmd}`));
+        return Promise.reject(`no handler for ${cmd}`);
     }
   });
 });
@@ -184,7 +187,7 @@ describe('WorkflowsScreen', () => {
     expect(within(inspector).getByText('implementer, auditor')).toBeInTheDocument();
   });
 
-  it('refuses an invalid import with a message and leaves the list unchanged (CA-01)', async () => {
+  it('keeps the native string reason of a refused import and leaves the list unchanged (CA-01, C010-03)', async () => {
     renderScreen();
     await screen.findByLabelText('Workflow detail');
     await userEvent.click(screen.getByRole('button', { name: 'Import workflow' }));
@@ -196,6 +199,7 @@ describe('WorkflowsScreen', () => {
       target: { value: '{"implementer.md":"impl"}' },
     });
     await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    // The daemon's reason (a string across the IPC boundary) reaches the alert.
     expect(await screen.findByRole('alert')).toHaveTextContent('protocol.md');
     expect(templates).toHaveLength(1);
   });
@@ -229,6 +233,41 @@ describe('WorkflowsScreen', () => {
     expect(templates[0].versions).toHaveLength(2);
     // The first version body is untouched by the edit.
     expect(templates[0].versions[0].manifest.description).toBe('A demo workflow');
+  });
+
+  it('versions the template the dialog opened on, not a later selection (C010-02)', async () => {
+    templates.push({
+      id: 't2',
+      versions: [{ revision: 1, manifest: demoManifest('Demo B'), files: demoFiles(), sha: 'b-r1' }],
+    });
+    renderScreen();
+    const inspector = await screen.findByLabelText('Workflow detail');
+    await within(inspector).findByRole('heading', { name: 'Demo review', level: 3 });
+    // Open the edit dialog on template A, freezing its identity and revision.
+    await userEvent.click(screen.getByRole('button', { name: 'Edit defaults' }));
+    // The selection moves to B while the dialog stays open on A.
+    await userEvent.click(screen.getByRole('button', { name: 'Select Demo B' }));
+    await within(inspector).findByRole('heading', { name: 'Demo B', level: 3 });
+    // Edit the frozen A form and save.
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A edited' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save new version' }));
+    // A is versioned with the edit; B is untouched.
+    await waitFor(() => expect(templates[0].versions).toHaveLength(2));
+    expect(templates[0].versions[1].manifest.description).toBe('A edited');
+    expect(templates[1].versions).toHaveLength(1);
+  });
+
+  it('edits the auto-writeback default and stores it in a new version (C010-04)', async () => {
+    renderScreen();
+    await screen.findByLabelText('Workflow detail');
+    await userEvent.click(screen.getByRole('button', { name: 'Edit defaults' }));
+    // The toggle exists because the manifest declares the parameter.
+    fireEvent.change(screen.getByLabelText('Auto-writeback'), { target: { value: 'false' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save new version' }));
+    await waitFor(() => expect(templates[0].versions).toHaveLength(2));
+    expect(templates[0].versions[1].manifest.parameters?.outline_auto_writeback?.default).toBe(false);
+    // The earlier version keeps the original boolean.
+    expect(templates[0].versions[0].manifest.parameters?.outline_auto_writeback?.default).toBe(true);
   });
 
   it('validates the current workflow and shows a status (L3)', async () => {

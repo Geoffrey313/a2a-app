@@ -206,6 +206,7 @@ mod tests {
                     "START".to_string(),
                     StateDef {
                         agent: Some("implementer".to_string()),
+                        agent_by_mode: BTreeMap::new(),
                         transitions: BTreeMap::from([("GO".to_string(), "DONE".to_string())]),
                         extra: BTreeMap::new(),
                     },
@@ -214,6 +215,7 @@ mod tests {
                     "DONE".to_string(),
                     StateDef {
                         agent: None,
+                        agent_by_mode: BTreeMap::new(),
                         transitions: BTreeMap::new(),
                         extra: BTreeMap::new(),
                     },

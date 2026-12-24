@@ -50,6 +50,9 @@ states:
       BLOCKED: BLOCKED
   PLAN_REVIEW:
     agent: auditor
+    agent_by_mode:
+      single: auditor
+      multi: arbitrator
     transitions:
       PLAN_APPROVED: PLANNING
       BLOCKED: BLOCKED
@@ -94,11 +97,45 @@ fn the_real_manifest_shape_parses_validates_and_keeps_extra_sections() {
     // A section this module does not name is preserved verbatim.
     assert!(manifest.extra.contains_key("review_topologies"));
 
+    // The per-mode role selection is typed and kept, not swept into `extra`.
+    assert_eq!(
+        manifest.states["PLAN_REVIEW"].agent_by_mode["multi"],
+        "arbitrator"
+    );
+    assert!(!manifest.states["PLAN_REVIEW"]
+        .extra
+        .contains_key("agent_by_mode"));
+
     let body = TemplateBody {
         manifest,
         files: files(),
     };
     assert_eq!(validate(&body), Ok(()));
+}
+
+#[test]
+fn a_per_mode_role_outside_role_files_is_refused_with_a_message() {
+    let mut manifest = parse_manifest_yaml(MANIFEST).expect("manifest parses");
+    manifest
+        .states
+        .get_mut("PLAN_REVIEW")
+        .unwrap()
+        .agent_by_mode
+        .insert("multi".to_string(), "ghost_role".to_string());
+    let body = TemplateBody {
+        manifest,
+        files: files(),
+    };
+    let err = validate(&body).unwrap_err();
+    assert_eq!(
+        err,
+        ValidationError::UnknownStateModeRole {
+            state: "PLAN_REVIEW".to_string(),
+            mode: "multi".to_string(),
+            role: "ghost_role".to_string(),
+        }
+    );
+    assert!(err.to_string().contains("ghost_role"));
 }
 
 #[test]

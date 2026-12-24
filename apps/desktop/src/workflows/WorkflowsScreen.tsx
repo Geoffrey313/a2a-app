@@ -18,11 +18,32 @@ import styles from './WorkflowsScreen.module.css';
 
 // Parameters surfaced as editable defaults in the edit dialog.
 const NUMERIC_PARAMS = ['max_plan_revisions', 'max_iterations'] as const;
+const AUTO_WRITEBACK = 'outline_auto_writeback';
+const BOOL_OPTIONS = [
+  { value: 'true', label: 'true' },
+  { value: 'false', label: 'false' },
+];
 
+// Preserve the reason text of a rejection. A Tauri command error reaches the
+// frontend as a plain string, not an Error, so string rejections are kept too.
+function messageOf(e: unknown, fallback: string): string {
+  if (e instanceof Error && e.message) return e.message;
+  if (typeof e === 'string' && e.trim() !== '') return e;
+  return fallback;
+}
+
+// The edit form freezes the template it targets at the moment it opens: its id,
+// base revision, source manifest and files. A later selection change cannot
+// redirect the save to another template.
 interface EditForm {
+  targetId: string;
+  baseRevision: number;
+  manifest: WorkflowManifest;
+  files: Record<string, string>;
   description: string;
   reviewMode: string;
   decomposition: string;
+  autoWriteback: string;
   numeric: Record<string, string>;
 }
 
@@ -41,31 +62,42 @@ function allowedOptions(manifest: WorkflowManifest, key: string, fallback: strin
   return values.length > 0 ? values : fallback;
 }
 
-function editFormFrom(manifest: WorkflowManifest): EditForm {
+function editFormFrom(detail: WorkflowDetail): EditForm {
+  const manifest = detail.manifest;
   const numeric: Record<string, string> = {};
   for (const key of NUMERIC_PARAMS) {
     if (manifest.parameters?.[key]) numeric[key] = paramDefaultString(manifest, key);
   }
   return {
+    targetId: detail.id,
+    baseRevision: detail.revision,
+    manifest,
+    files: detail.files,
     description: manifest.description ?? '',
     reviewMode: manifest.parameters?.review_mode ? paramDefaultString(manifest, 'review_mode') : '',
     decomposition: manifest.parameters?.decomposition
       ? paramDefaultString(manifest, 'decomposition')
       : '',
+    autoWriteback: manifest.parameters?.[AUTO_WRITEBACK]
+      ? paramDefaultString(manifest, AUTO_WRITEBACK)
+      : '',
     numeric,
   };
 }
 
-// Apply the edited defaults onto a copy of the manifest, keeping every other
-// field so a new version never drops manifest content.
-function applyEdits(manifest: WorkflowManifest, form: EditForm): WorkflowManifest {
-  const next: WorkflowManifest = structuredClone(manifest);
+// Apply the edited defaults onto a copy of the frozen manifest, keeping every
+// other field so a new version never drops manifest content.
+function applyEdits(form: EditForm): WorkflowManifest {
+  const next: WorkflowManifest = structuredClone(form.manifest);
   next.description = form.description;
   if (next.parameters?.review_mode && form.reviewMode) {
     next.parameters.review_mode.default = form.reviewMode;
   }
   if (next.parameters?.decomposition && form.decomposition) {
     next.parameters.decomposition.default = form.decomposition;
+  }
+  if (next.parameters?.[AUTO_WRITEBACK] && form.autoWriteback) {
+    next.parameters[AUTO_WRITEBACK].default = form.autoWriteback === 'true';
   }
   for (const key of NUMERIC_PARAMS) {
     const raw = form.numeric[key];
@@ -106,7 +138,7 @@ export function WorkflowsScreen() {
     try {
       setDetail(await getWorkflow(id));
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'failed to load the workflow');
+      setActionError(messageOf(e, 'failed to load the workflow'));
     }
   }, []);
 
@@ -119,7 +151,7 @@ export function WorkflowsScreen() {
         setWorkflows(list);
         if (list.length > 0) await selectWorkflow(list[0].id);
       } catch (e) {
-        if (active) setLoadError(e instanceof Error ? e.message : 'failed to load workflows');
+        if (active) setLoadError(messageOf(e, 'failed to load workflows'));
       } finally {
         if (active) setLoading(false);
       }
@@ -151,7 +183,7 @@ export function WorkflowsScreen() {
       setImportYaml('');
       setImportFiles(IMPORT_PLACEHOLDER);
     } catch (e) {
-      setImportError(e instanceof Error ? e.message : 'failed to import the workflow');
+      setImportError(messageOf(e, 'failed to import the workflow'));
     } finally {
       setImporting(false);
     }
@@ -159,32 +191,33 @@ export function WorkflowsScreen() {
 
   const openEdit = useCallback(() => {
     if (!detail) return;
-    setEditForm(editFormFrom(detail.manifest));
+    setEditForm(editFormFrom(detail));
     setEditError(null);
     setEditOpen(true);
   }, [detail]);
 
   const saveEdit = useCallback(async () => {
-    if (!detail || !editForm) return;
+    if (!editForm) return;
     setSaving(true);
     setEditError(null);
     try {
-      const manifest = applyEdits(detail.manifest, editForm);
-      const updated = await addWorkflowVersion(detail.id, {
-        base_revision: detail.revision,
+      const manifest = applyEdits(editForm);
+      const updated = await addWorkflowVersion(editForm.targetId, {
+        base_revision: editForm.baseRevision,
         manifest,
-        files: detail.files,
+        files: editForm.files,
       });
-      setDetail(updated);
+      // Reflect the new version only when the edited template is still shown.
+      setDetail((cur) => (cur && cur.id === updated.id ? updated : cur));
       setEditOpen(false);
       setValidation(null);
       await refreshList();
     } catch (e) {
-      setEditError(e instanceof Error ? e.message : 'failed to save a new version');
+      setEditError(messageOf(e, 'failed to save a new version'));
     } finally {
       setSaving(false);
     }
-  }, [detail, editForm, refreshList]);
+  }, [editForm, refreshList]);
 
   const runValidate = useCallback(async () => {
     if (!detail) return;
@@ -192,29 +225,29 @@ export function WorkflowsScreen() {
     try {
       setValidation(await validateWorkflow(detail.id, { manifest: detail.manifest, files: detail.files }));
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'failed to validate the workflow');
+      setActionError(messageOf(e, 'failed to validate the workflow'));
     }
   }, [detail]);
 
   const reviewModeOptions = useMemo(
     () =>
-      detail
-        ? allowedOptions(detail.manifest, 'review_mode', ['single', 'multi']).map((v) => ({
+      editForm
+        ? allowedOptions(editForm.manifest, 'review_mode', ['single', 'multi']).map((v) => ({
             value: v,
             label: v,
           }))
         : [],
-    [detail],
+    [editForm],
   );
   const decompositionOptions = useMemo(
     () =>
-      detail
-        ? allowedOptions(detail.manifest, 'decomposition', ['us', 'tickets']).map((v) => ({
+      editForm
+        ? allowedOptions(editForm.manifest, 'decomposition', ['us', 'tickets']).map((v) => ({
             value: v,
             label: v,
           }))
         : [],
-    [detail],
+    [editForm],
   );
 
   if (loadError) {
@@ -381,7 +414,7 @@ export function WorkflowsScreen() {
       <Dialog
         open={editOpen}
         onClose={() => setEditOpen(false)}
-        title="Edit defaults — saves a new version"
+        title="Edit defaults: saves a new version"
         confirm={{ label: 'Save new version', onConfirm: () => void saveEdit() }}
         loading={saving}
       >
@@ -412,6 +445,14 @@ export function WorkflowsScreen() {
                   options={decompositionOptions}
                   value={editForm.decomposition}
                   onChange={(e) => setEditForm({ ...editForm, decomposition: e.target.value })}
+                />
+              )}
+              {editForm.autoWriteback !== '' && (
+                <Select
+                  label="Auto-writeback"
+                  options={BOOL_OPTIONS}
+                  value={editForm.autoWriteback}
+                  onChange={(e) => setEditForm({ ...editForm, autoWriteback: e.target.value })}
                 />
               )}
               {NUMERIC_PARAMS.filter((k) => k in editForm.numeric).map((key) => (

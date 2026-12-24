@@ -32,12 +32,16 @@ pub struct Parameter {
 /// One lifecycle state with its outgoing transitions.
 ///
 /// `transitions` maps an event name to the destination state. A terminal state
-/// such as COMPLETED or a paused state such as BLOCKED may declare none. Any
-/// other manifest field on the state is preserved in `extra`.
+/// such as COMPLETED or a paused state such as BLOCKED may declare none.
+/// `agent_by_mode` maps a review mode to the role that owns the state in that
+/// mode, as the historical manifest does for its review states. Any other
+/// manifest field on the state is preserved in `extra`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_by_mode: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub transitions: BTreeMap<String, String>,
     #[serde(flatten)]
@@ -143,6 +147,12 @@ pub enum ValidationError {
     },
     #[error("state '{state}' references unknown role '{role}'")]
     UnknownStateRole { state: String, role: String },
+    #[error("state '{state}' mode '{mode}' references unknown role '{role}'")]
+    UnknownStateModeRole {
+        state: String,
+        mode: String,
+        role: String,
+    },
     #[error("parameter '{param}' default is not in its allowed set")]
     DefaultNotAllowed { param: String },
 }
@@ -248,6 +258,15 @@ pub fn validate(body: &TemplateBody) -> Result<(), ValidationError> {
                 return Err(ValidationError::UnknownStateRole {
                     state: state.clone(),
                     role: agent.clone(),
+                });
+            }
+        }
+        for (mode, role) in &def.agent_by_mode {
+            if !m.role_files.contains_key(role) {
+                return Err(ValidationError::UnknownStateModeRole {
+                    state: state.clone(),
+                    mode: mode.clone(),
+                    role: role.clone(),
                 });
             }
         }
@@ -411,6 +430,7 @@ mod tests {
                     "START".to_string(),
                     StateDef {
                         agent: Some("implementer".to_string()),
+                        agent_by_mode: BTreeMap::new(),
                         transitions: BTreeMap::from([("GO".to_string(), "DONE".to_string())]),
                         extra: BTreeMap::new(),
                     },
@@ -420,6 +440,7 @@ mod tests {
                     "DONE".to_string(),
                     StateDef {
                         agent: None,
+                        agent_by_mode: BTreeMap::new(),
                         transitions: BTreeMap::new(),
                         extra: BTreeMap::new(),
                     },
@@ -428,6 +449,7 @@ mod tests {
                     "BLOCKED".to_string(),
                     StateDef {
                         agent: None,
+                        agent_by_mode: BTreeMap::new(),
                         transitions: BTreeMap::new(),
                         extra: BTreeMap::new(),
                     },
