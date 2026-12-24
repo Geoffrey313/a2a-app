@@ -290,4 +290,127 @@ describe('AgentsScreen', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(within(row('Codex profile')).queryByText('License error')).not.toBeInTheDocument();
   });
+
+  it('keeps pending assignments when a profile is saved during the role write queue', async () => {
+    const user = userEvent.setup();
+    const roleCalls: Array<Record<string, string>> = [];
+    const resolvers: Array<() => void> = [];
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'create_engine': {
+          const created = { id: 'third', secret_present: false, ...(args?.input as object) };
+          profiles = [...profiles, created as EngineProfileDto];
+          return Promise.resolve(created);
+        }
+        case 'set_role_assignments': {
+          const a = args?.assignments as Record<string, string>;
+          roleCalls.push(a);
+          return new Promise((res) => resolvers.push(() => res(a)));
+        }
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Codex profile')).toBeInTheDocument());
+
+    await user.selectOptions(screen.getByLabelText('implementer'), 'x');
+    await user.selectOptions(screen.getByLabelText('auditor'), 'x');
+
+    // Save a new profile while the first role write is still in flight.
+    await user.click(screen.getByRole('button', { name: 'New profile' }));
+    await user.type(screen.getByLabelText('Name'), 'Third');
+    await user.type(screen.getByLabelText('Model'), 'm');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(h.invoke).toHaveBeenCalledWith('create_engine', expect.anything()));
+
+    // A third assignment made after the save must still build on the pending map.
+    await user.selectOptions(screen.getByLabelText('a1'), 'x');
+
+    await waitFor(() => expect(roleCalls).toHaveLength(1));
+    resolvers[0]();
+    await waitFor(() => expect(roleCalls).toHaveLength(2));
+    resolvers[1]();
+    await waitFor(() => expect(roleCalls).toHaveLength(3));
+    expect(roleCalls[2]).toEqual({ implementer: 'x', auditor: 'x', a1: 'x' });
+    resolvers[2]();
+  });
+
+  it('reverts a rejected assignment to the stored state', async () => {
+    const user = userEvent.setup();
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'set_role_assignments':
+          return Promise.reject(new Error('persist_failed'));
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Codex profile')).toBeInTheDocument());
+
+    await user.selectOptions(screen.getByLabelText('implementer'), 'x');
+
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/persist_failed/i));
+    // The selector reconciles with the empty stored map, not the rejected value.
+    await waitFor(() =>
+      expect((screen.getByLabelText('implementer') as HTMLSelectElement).value).toBe(''),
+    );
+  });
+
+  it('does not recreate a profile when the post-save reload fails', async () => {
+    const user = userEvent.setup();
+    let created = false;
+    let reloadFailed = false;
+    let createCount = 0;
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          if (created && !reloadFailed) {
+            reloadFailed = true;
+            return Promise.reject(new Error('read failed'));
+          }
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'create_engine': {
+          created = true;
+          createCount += 1;
+          const c = { id: `new${createCount}`, secret_present: false, ...(args?.input as object) };
+          profiles = [...profiles, c as EngineProfileDto];
+          return Promise.resolve(c);
+        }
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Claude profile')).toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: 'New profile' }));
+    await user.type(screen.getByLabelText('Name'), 'Dupe');
+    await user.type(screen.getByLabelText('Model'), 'm');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    // The save succeeded; the reload failure is surfaced without reopening the editor.
+    await waitFor(() =>
+      expect(screen.getByRole('alert')).toHaveTextContent(/refreshing the list failed/i),
+    );
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+    expect(createCount).toBe(1);
+  });
 });

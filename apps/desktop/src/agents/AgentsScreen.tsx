@@ -77,11 +77,11 @@ export function AgentsScreen() {
     setRoles(assignments);
   }, []);
 
+  // Reloads only the profile list. Role assignments are owned by the optimistic
+  // ref and the write queue, so a reload must never overwrite a pending change.
   const reloadProfiles = useCallback(async () => {
-    const [list, assignments] = await Promise.all([listEngines(), getRoleAssignments()]);
-    setProfiles(list);
-    applyRoles(assignments);
-  }, [applyRoles]);
+    setProfiles(await listEngines());
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -145,26 +145,37 @@ export function AgentsScreen() {
       secret_env: form.secretEnv.trim() === '' ? undefined : form.secretEnv.trim(),
     };
     setFormError(null);
+    const editId = editingId;
+    let saved: EngineProfileDto;
     try {
-      if (editingId) {
-        await updateEngine(editingId, input);
-        // The profile changed, so any earlier test result no longer describes
-        // it. Bump its generation so a test still in flight is also dropped.
-        testGenRef.current[editingId] = (testGenRef.current[editingId] ?? 0) + 1;
-        const invalidatedId = editingId;
-        setResults((prev) => {
-          const next = { ...prev };
-          delete next[invalidatedId];
-          return next;
-        });
-      } else {
-        await createEngine(input);
-      }
-      await reloadProfiles();
-      setDialogOpen(false);
+      saved = editId ? await updateEngine(editId, input) : await createEngine(input);
     } catch (e) {
-      // Keep the dialog open with the entered fields so the user can retry.
+      // The mutation itself failed: keep the dialog and fields for a retry.
       setFormError(e instanceof Error ? e.message : 'failed to save profile');
+      return;
+    }
+    // The mutation succeeded. Apply its returned profile locally and close the
+    // dialog so a later reload failure can never resend the same mutation.
+    if (editId) {
+      // The profile changed, so any earlier test result no longer describes it.
+      testGenRef.current[editId] = (testGenRef.current[editId] ?? 0) + 1;
+      setResults((prev) => {
+        const next = { ...prev };
+        delete next[editId];
+        return next;
+      });
+      setProfiles((prev) => prev.map((p) => (p.id === editId ? saved : p)));
+    } else {
+      setProfiles((prev) => [...prev, saved]);
+    }
+    setDialogOpen(false);
+    // Best-effort resync with the server; a reload failure does not undo the
+    // saved profile and must not reopen the editor.
+    try {
+      await reloadProfiles();
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : 'unknown error';
+      setActionError(`The profile was saved, but refreshing the list failed: ${detail}`);
     }
   }, [editingId, form, reloadProfiles]);
 
@@ -200,15 +211,25 @@ export function AgentsScreen() {
       assignChainRef.current = assignChainRef.current
         .catch(() => undefined)
         .then(async () => {
+          // Only the most recent write reconciles the view; an earlier write's
+          // outcome is superseded and must not move a later optimistic change.
           try {
             const stored = await setRoleAssignments({ ...next });
-            // Only the most recent write reconciles with the server echo;
-            // an earlier echo must not regress a later optimistic change.
             if (seq === assignSeqRef.current) {
               applyRoles(stored);
             }
           } catch (e) {
-            setActionError(e instanceof Error ? e.message : 'failed to assign role');
+            if (seq === assignSeqRef.current) {
+              setActionError(e instanceof Error ? e.message : 'failed to assign role');
+              // The desired state was not stored. Reconcile the selectors with
+              // the authoritative server state instead of leaving the rejected
+              // value shown.
+              try {
+                applyRoles(await getRoleAssignments());
+              } catch {
+                // Keep the current view if the reconciling read also fails.
+              }
+            }
           }
         });
     },
