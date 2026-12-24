@@ -6,3 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_yaml = "0.9"
+# serde_yaml's own YAML scanner; used to locate the version token's byte span.
+unsafe-libyaml = "0.2"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"
