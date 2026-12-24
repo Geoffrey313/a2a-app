@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/a2a-core",
+    "crates/a2a-daemon",
+    "crates/a2a-cli",
+    "apps/desktop/src-tauri",
+]
+default-members = [
+    "crates/a2a-core",
+    "crates/a2a-daemon",
+    "crates/a2a-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+a2a-core = { path = "crates/a2a-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

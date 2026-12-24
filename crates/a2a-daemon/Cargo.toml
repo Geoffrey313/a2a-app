@@ -1,0 +1,16 @@
+[package]
+name = "a2a-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "a2ad"
+path = "src/main.rs"
+
+[dependencies]
+a2a-core = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }

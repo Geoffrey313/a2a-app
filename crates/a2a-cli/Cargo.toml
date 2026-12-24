@@ -1,0 +1,14 @@
+[package]
+name = "a2a-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "a2a"
+path = "src/main.rs"
+
+[dependencies]
+a2a-core = { workspace = true }
+clap = { workspace = true }
