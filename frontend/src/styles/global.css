@@ -1,0 +1,32 @@
+/* Base element styles and the shared focus-visible treatment.
+   Consumes tokens only; contains no hexadecimal colors. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--base);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size);
+  line-height: var(--line-height);
+  letter-spacing: var(--letter-spacing);
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Single owner of the keyboard focus indicator, reused by every component.
+   Kept visible in both themes; components must not remove it. */
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent);
+  outline-offset: 2px;
+}
