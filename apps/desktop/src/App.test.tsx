@@ -86,4 +86,83 @@ describe('App', () => {
     });
     await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'));
   });
+
+  it('resumes the join after a transient catch-up error and flushes buffered events', async () => {
+    let catchUpCalls = 0;
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({
+            session_id: 's1',
+            protocol_version: 1,
+            state: 'idle',
+            cursor: 0,
+          });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          catchUpCalls += 1;
+          // The first catch-up fails; later attempts succeed with nothing new.
+          return catchUpCalls === 1
+            ? Promise.reject(new Error('journal_read_failed'))
+            : Promise.resolve([]);
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    render(<App />);
+    // The failed catch-up surfaces an alert while the join is not yet live.
+    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+    // An event arriving during the error is buffered, not dropped.
+    act(() => {
+      h.listener.current?.({
+        payload: { schema_version: 1, seq: 1, kind: 'started', state: 'running', at_ms: 0 },
+      });
+    });
+    // The join resumes from the last cursor, clears the alert, and the buffered
+    // event is applied rather than stranding the view at idle.
+    await waitFor(() => expect(catchUpCalls).toBeGreaterThan(1), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'), {
+      timeout: 3000,
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('unlistens and rejoins cleanly after a reopen', async () => {
+    h.invoke.mockImplementation((cmd: string, args?: { cursor?: number }) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({
+            session_id: 's1',
+            protocol_version: 1,
+            state: 'idle',
+            cursor: 0,
+          });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          // The persisted history restores the running state on each join; the
+          // page is relative to the cursor, so it empties once applied.
+          return Promise.resolve(
+            (args?.cursor ?? 0) < 1
+              ? [{ schema_version: 1, seq: 1, kind: 'started', state: 'running', at_ms: 0 }]
+              : [],
+          );
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    const first = render(<App />);
+    await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'));
+    first.unmount();
+    // The flow-event listener is released on teardown.
+    expect(h.unlisten).toHaveBeenCalled();
+
+    // Reopening mounts a fresh hook that re-subscribes and restores the state.
+    render(<App />);
+    await waitFor(() => expect(h.listener.current).not.toBeNull());
+    await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'));
+  });
 });

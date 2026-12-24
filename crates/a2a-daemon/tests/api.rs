@@ -352,3 +352,91 @@ async fn p005_04_reconnect_from_cursor_delivers_only_newer_events() {
     assert_eq!(since[0].seq, 2);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A true relay reconnection: the fake daemon streams the events newer than the
+/// requested cursor and then ends the stream, as a dropped connection would.
+/// `follow_events` must reopen from the last delivered seq and resume without a
+/// gap or a duplicate.
+#[tokio::test]
+async fn c005_follow_events_reconnects_from_cursor_after_a_stream_cut() {
+    use axum::extract::{Query, State};
+    use axum::response::sse::{Event as SseEvent, Sse};
+    use axum::routing::get;
+    use std::collections::HashMap;
+    use std::convert::Infallible;
+    use std::sync::Mutex;
+
+    async fn stream_events(
+        State(log): State<Arc<Mutex<Vec<Event>>>>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        let cursor: u64 = params
+            .get("cursor")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let newer: Vec<Event> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.seq > cursor)
+            .cloned()
+            .collect();
+        // The stream completes after the current batch, closing the connection.
+        let body = futures_util::stream::iter(
+            newer
+                .into_iter()
+                .map(|e| Ok(SseEvent::default().data(serde_json::to_string(&e).unwrap()))),
+        );
+        Sse::new(body)
+    }
+
+    // Two confirmed events to hand out across two connections.
+    let mut engine = Engine::new();
+    let e1 = engine.prepare(Command::Start, 0).unwrap();
+    engine.commit(&e1).unwrap();
+    let e2 = engine.prepare(Command::Pause, 1).unwrap();
+    engine.commit(&e2).unwrap();
+    assert_eq!((e1.seq, e2.seq), (1, 2));
+
+    let log: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(vec![e1]));
+    let app = axum::Router::new()
+        .route("/api/v1/events", get(stream_events))
+        .with_state(log.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+
+    let seen: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cl = seen.clone();
+    let client = Client::new();
+    let follow = tokio::spawn(async move {
+        client::follow_events(&client, &base, 0, move |event| {
+            seen_cl.lock().unwrap().push(event.seq);
+        })
+        .await;
+    });
+
+    // First connection delivers seq 1, then ends.
+    wait_until(Duration::from_secs(3), || seen.lock().unwrap().contains(&1)).await;
+    // A new event appears; the reconnection from the cursor delivers it.
+    log.lock().unwrap().push(e2);
+    wait_until(Duration::from_secs(3), || seen.lock().unwrap().contains(&2)).await;
+
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2], "no gap and no duplicate");
+    follow.abort();
+}
+
+/// Poll `pred` until it holds or the budget elapses, then panic.
+async fn wait_until(budget: Duration, pred: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + budget;
+    while std::time::Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("condition not met within {budget:?}");
+}

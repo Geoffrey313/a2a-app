@@ -7,6 +7,10 @@
 //! shell never exchanges a session with a remote host. To point the shell at a
 //! daemon started on a custom loopback port (its `A2AD_ADDR`), set `A2AD_BASE`
 //! to the matching `http://127.0.0.1:<port>`.
+//!
+//! The HTTP client follows no redirects and ignores ambient proxy settings, so
+//! the validated loopback base is the only destination reached: a redirect to
+//! another origin is surfaced as a non-success status, never followed.
 
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::client::{self, ClientError};
@@ -28,10 +32,21 @@ impl DesktopState {
     pub fn from_env() -> Result<Self, String> {
         let base = resolve_base(std::env::var("A2AD_BASE").ok())?;
         Ok(Self {
-            client: Client::new(),
+            client: local_client(),
             base,
         })
     }
+}
+
+/// An HTTP client pinned to the local daemon: it follows no redirects and uses
+/// no ambient proxy, so a redirect to another origin cannot divert a request
+/// away from the validated loopback base.
+fn local_client() -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("loopback HTTP client builds")
 }
 
 /// Resolve and validate the daemon base URL, enforcing a loopback host.
@@ -202,7 +217,7 @@ mod tests {
 
         let app = configure(mock_builder())
             .manage(DesktopState {
-                client: Client::new(),
+                client: local_client(),
                 base: base.clone(),
             })
             .build(mock_context(noop_assets()))
@@ -210,7 +225,7 @@ mod tests {
 
         // Start the relay against the live daemon with this app's handle.
         let handle = app.handle().clone();
-        tauri::async_runtime::spawn(relay(handle, Client::new(), base.clone()));
+        tauri::async_runtime::spawn(relay(handle, local_client(), base.clone()));
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
         app.listen(FLOW_EVENT, move |event| {
@@ -259,6 +274,41 @@ mod tests {
             .expect("flow-event not emitted in time")
             .expect("relay channel closed");
         assert_eq!(emitted.seq, 1);
+    }
+
+    // The local client must not follow a redirect to another origin: it returns
+    // the redirect status rather than chasing the Location header.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_client_does_not_follow_redirects() {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        async fn redirect_away() -> impl IntoResponse {
+            (
+                axum::http::StatusCode::FOUND,
+                [(axum::http::header::LOCATION, "http://127.0.0.1:9/landed")],
+            )
+        }
+        async fn landed() -> &'static str {
+            "landed"
+        }
+        let app = axum::Router::new()
+            .route("/start", get(redirect_away))
+            .route("/landed", get(landed));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = local_client();
+        let resp = client
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .expect("request completes");
+        // The redirect is surfaced, not followed to the other origin.
+        assert_eq!(resp.status().as_u16(), 302);
     }
 
     #[test]

@@ -3,12 +3,17 @@
 //   2. open a session for the authoritative snapshot and cursor,
 //   3. catch up events since that cursor,
 //   4. flush the buffered live events, then stay live.
-// Every event is applied at most once, keyed by its seq.
+// Every event is applied at most once, keyed by its seq. A transient failure
+// during the catch-up does not strand the view: the join resumes from the last
+// confirmed cursor with bounded backoff, keeping buffered events until it does.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { eventsSince, getState, onFlowEvent, openSession, sendCommand } from './api/ipc';
 import type { Command, FlowEvent, FlowState } from './api/types';
+
+const RETRY_BASE_MS = 200;
+const RETRY_MAX_MS = 2000;
 
 interface FlowView {
   state: FlowState;
@@ -35,7 +40,44 @@ export function useFlow() {
     const buffer: FlowEvent[] = [];
     let joined = false;
 
-    const join = async () => {
+    // A single join attempt: take the snapshot once, then catch up to the live
+    // edge. Safe to retry; it resumes from the last confirmed cursor.
+    const joinOnce = async () => {
+      if (!sessionRef.current) {
+        const handshake = await openSession();
+        sessionRef.current = handshake.session_id;
+        if (handshake.cursor > cursorRef.current) {
+          cursorRef.current = handshake.cursor;
+          setView({ state: handshake.state, cursor: handshake.cursor });
+        }
+        // getState confirms the snapshot the handshake already carried.
+        await getState();
+      }
+      // Catch up in bounded pages until the journal has nothing newer; apply
+      // advances the cursor, so pages stay contiguous and never overlap. Stop
+      // if a page fails to advance the cursor, so a misbehaving server cannot
+      // spin this loop.
+      for (;;) {
+        const from = cursorRef.current;
+        const page = await eventsSince(from);
+        if (page.length === 0) {
+          break;
+        }
+        for (const event of page) {
+          apply(event);
+        }
+        if (cursorRef.current <= from) {
+          break;
+        }
+      }
+      // Go live first, then flush buffered events; dedup by seq covers overlap.
+      joined = true;
+      for (const event of buffer.splice(0)) {
+        apply(event);
+      }
+    };
+
+    const run = async () => {
       unlisten = await onFlowEvent((event) => {
         if (joined) {
           apply(event);
@@ -44,36 +86,31 @@ export function useFlow() {
         }
       });
       if (cancelled) {
+        unlisten();
+        unlisten = undefined;
         return;
       }
-      const handshake = await openSession();
-      sessionRef.current = handshake.session_id;
-      cursorRef.current = handshake.cursor;
-      setView({ state: handshake.state, cursor: handshake.cursor });
-      // getState confirms the snapshot the handshake already carried.
-      await getState();
-      // Catch up in bounded pages until the journal has nothing newer; apply
-      // advances the cursor, so pages stay contiguous and never overlap.
-      for (;;) {
-        const page = await eventsSince(cursorRef.current);
-        if (page.length === 0) {
-          break;
-        }
-        for (const event of page) {
-          apply(event);
+      // Resume the join after a transient failure, from the last confirmed
+      // cursor, with bounded backoff, until it succeeds or the hook unmounts.
+      let delayMs = RETRY_BASE_MS;
+      while (!cancelled && !joined) {
+        try {
+          await joinOnce();
+          if (!cancelled) {
+            setError(null);
+          }
+        } catch (reason) {
+          if (cancelled) {
+            break;
+          }
+          setError(String(reason));
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          delayMs = Math.min(delayMs * 2, RETRY_MAX_MS);
         }
       }
-      for (const event of buffer) {
-        apply(event);
-      }
-      joined = true;
     };
 
-    join().catch((reason) => {
-      if (!cancelled) {
-        setError(String(reason));
-      }
-    });
+    void run();
 
     return () => {
       cancelled = true;

@@ -132,20 +132,30 @@ impl EventStore for FileEventLog {
     }
 
     fn load(&self) -> io::Result<Vec<Event>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(&self.path)?;
+        // Only a genuinely absent journal is empty; an access error is reported,
+        // never silently treated as an empty history.
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
         let (events, _tail) = parse_complete_lines(&bytes)?;
         Ok(events)
     }
 
     fn load_from(&self, after_seq: u64, limit: usize) -> io::Result<Vec<Event>> {
         let mut out = Vec::new();
-        if limit == 0 || !self.path.exists() {
+        if limit == 0 {
             return Ok(out);
         }
-        let mut reader = BufReader::new(File::open(&self.path)?);
+        // An absent journal is empty; an access error (for example a directory
+        // that lost traversal permission) is reported, not read as empty.
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        let mut reader = BufReader::new(file);
         let mut line = String::new();
         loop {
             line.clear();
@@ -361,6 +371,33 @@ mod tests {
         assert_eq!(next.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4]);
         // A cursor at the end yields nothing.
         assert!(opened.log.load_from(4, 2).unwrap().is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_reports_a_directory_access_error_as_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let opened = FileEventLog::open(&dir).unwrap();
+        opened.log.append(&make_events(1)[0]).unwrap();
+
+        // Remove traversal permission on the journal directory.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = opened.log.load_from(0, 10);
+        // Restore permissions so the directory can be cleaned up.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        match result {
+            // An access error is reported, never read as a silently empty history.
+            Err(e) => assert_ne!(e.kind(), io::ErrorKind::NotFound),
+            // A privileged runner bypasses the mode; it must still return the
+            // real history, so an empty page is wrong either way.
+            Ok(events) => assert!(
+                !events.is_empty(),
+                "a directory access error must not read as an empty journal"
+            ),
+        }
         fs::remove_dir_all(&dir).ok();
     }
 
