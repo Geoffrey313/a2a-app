@@ -1,0 +1,28 @@
+/* Theme-agnostic scales: spacing rhythm, radii, layout sizes, motion.
+   These carry no color and never change between themes. Color and shadow
+   tokens live in light.css and dark.css; typography lives in typography.css. */
+
+:root {
+  /* Spacing rhythm: 8 / 12 / 16 / 24 (docs/README.md design principles). */
+  --space-1: 8px;
+  --space-2: 12px;
+  --space-3: 16px;
+  --space-4: 24px;
+  --gap-icon: 6px;
+
+  /* Corner radii, 7-12px range. --radius is taken verbatim from the prototype. */
+  --radius-sm: 7px;
+  --radius: 12px;
+
+  /* Desktop shell layout sizes. */
+  --sidebar-w: 222px;
+  --topbar-h: 55px;
+  --content-max: 1600px;
+  --inspector-min: 322px;
+  --inspector-max: 360px;
+
+  /* Focus ring width used by the shared :focus-visible treatment. */
+  --focus-ring-width: 2px;
+
+  --transition-fast: 120ms ease;
+}

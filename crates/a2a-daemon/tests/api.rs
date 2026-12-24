@@ -440,3 +440,252 @@ async fn wait_until(budget: Duration, pred: impl Fn() -> bool) {
     }
     panic!("condition not met within {budget:?}");
 }
+
+// --- Agent engines, model profiles, test and role assignment ---
+
+use a2a_core::agents::{EngineKind, ProfileTestStatus, ReasoningEffort, Role, RoleAssignments};
+use a2a_daemon::agents_store::{AgentsStore, ProfileInput};
+
+fn profile_input(name: &str, engine: EngineKind, secret: Option<&str>) -> ProfileInput {
+    ProfileInput {
+        name: name.to_string(),
+        engine,
+        model: "example-model".to_string(),
+        reasoning_effort: Some(ReasoningEffort::High),
+        secret_env: secret.map(str::to_string),
+    }
+}
+
+#[tokio::test]
+async fn profiles_round_trip_without_leaking_a_secret_value() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    // The engine catalog lists the three engines.
+    let kinds: Vec<_> = client::list_engine_types(&client, &base)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.engine)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![EngineKind::Claude, EngineKind::Codex, EngineKind::Qwen]
+    );
+
+    let created = client::create_engine(
+        &client,
+        &base,
+        &profile_input(
+            "My Claude",
+            EngineKind::Claude,
+            Some("A2A_TEST_ABSENT_SECRET_ENV"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        created.profile.secret_env.as_deref(),
+        Some("A2A_TEST_ABSENT_SECRET_ENV")
+    );
+    assert!(
+        !created.secret_present,
+        "unset variable reads as not present"
+    );
+
+    // The raw response carries the variable name and a presence flag, never a value.
+    let raw = client
+        .get(format!("{base}/api/v1/engines"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(raw.contains("\"secret_env\":\"A2A_TEST_ABSENT_SECRET_ENV\""));
+    assert!(raw.contains("\"secret_present\":false"));
+
+    let renamed = client::update_engine(
+        &client,
+        &base,
+        &created.profile.id,
+        &profile_input("Renamed", EngineKind::Codex, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(renamed.profile.id, created.profile.id);
+    assert_eq!(renamed.profile.name, "Renamed");
+    assert_eq!(renamed.profile.engine, EngineKind::Codex);
+
+    // Updating a missing profile is a typed 404.
+    let err = client::update_engine(
+        &client,
+        &base,
+        "no-such-id",
+        &profile_input("x", EngineKind::Qwen, None),
+    )
+    .await
+    .unwrap_err();
+    match err {
+        client::ClientError::Api { status, error } => {
+            assert_eq!(status, 404);
+            assert_eq!(error.code, "unknown_engine");
+        }
+        other => panic!("expected a typed 404, got {other:?}"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn unavailable_is_distinct_from_license_error() {
+    let dir = tempdir();
+    // Only Codex is available on this host snapshot.
+    let agents = AgentsStore::in_memory([EngineKind::Codex].into_iter().collect());
+    let store = Arc::new(FileEventLog::open(&dir).unwrap().log);
+    let state = AppState::new_with_agents(Engine::new(), store, agents);
+    let (base, _server) = serve(state).await;
+    let client = Client::new();
+
+    let claude = client::create_engine(
+        &client,
+        &base,
+        &profile_input("c", EngineKind::Claude, None),
+    )
+    .await
+    .unwrap();
+    let codex = client::create_engine(&client, &base, &profile_input("x", EngineKind::Codex, None))
+        .await
+        .unwrap();
+
+    // Claude is not available -> unavailable (not a license problem).
+    let unavailable = client::test_engine(&client, &base, &claude.profile.id, false)
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status, ProfileTestStatus::Unavailable);
+
+    // Codex is available; a simulated invalid license -> license_error.
+    let license = client::test_engine(&client, &base, &codex.profile.id, true)
+        .await
+        .unwrap();
+    assert_eq!(license.status, ProfileTestStatus::LicenseError);
+    assert_ne!(unavailable.status, license.status);
+
+    // With a valid simulated license, the available engine tests as available.
+    let ok = client::test_engine(&client, &base, &codex.profile.id, false)
+        .await
+        .unwrap();
+    assert_eq!(ok.status, ProfileTestStatus::Available);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn test_endpoint_defaults_on_empty_body_but_rejects_a_malformed_one() {
+    let dir = tempdir();
+    let agents = AgentsStore::in_memory([EngineKind::Codex].into_iter().collect());
+    let store = Arc::new(FileEventLog::open(&dir).unwrap().log);
+    let state = AppState::new_with_agents(Engine::new(), store, agents);
+    let (base, _server) = serve(state).await;
+    let client = Client::new();
+
+    let codex = client::create_engine(&client, &base, &profile_input("x", EngineKind::Codex, None))
+        .await
+        .unwrap();
+    let url = format!("{base}/api/v1/engines/{}/test", codex.profile.id);
+
+    // A bare request with no body runs with default parameters.
+    let bare = client.post(&url).send().await.unwrap();
+    assert_eq!(bare.status(), 200);
+    assert!(bare
+        .text()
+        .await
+        .unwrap()
+        .contains("\"status\":\"available\""));
+
+    // A valid body is honored.
+    let valid = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(r#"{"simulate_license_invalid":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), 200);
+    assert!(valid
+        .text()
+        .await
+        .unwrap()
+        .contains("\"status\":\"license_error\""));
+
+    // A body that is present but malformed is a typed contract error, not a
+    // silent default that would report the engine as available.
+    let malformed = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(r#"{"simulate_license_invalid":"nope"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 422);
+    let body = malformed.text().await.unwrap();
+    assert!(body.contains("\"code\":\"invalid_body\""), "got {body}");
+    assert!(!body.contains("\"status\":\"available\""));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn role_assignment_resolves_engine_model_and_effort() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let created = client::create_engine(
+        &client,
+        &base,
+        &profile_input("impl", EngineKind::Claude, None),
+    )
+    .await
+    .unwrap();
+
+    let mut assign = RoleAssignments::default();
+    assign
+        .by_role
+        .insert(Role::Implementer, created.profile.id.clone());
+    let stored = client::set_role_assignments(&client, &base, &assign)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.by_role.get(&Role::Implementer),
+        Some(&created.profile.id)
+    );
+
+    // A consumer resolves the engine from the role via the typed surface.
+    let roles = client::get_role_assignments(&client, &base).await.unwrap();
+    let profiles: Vec<_> = client::list_engines(&client, &base)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|dto| dto.profile)
+        .collect();
+    let resolved = roles.resolve(Role::Implementer, &profiles).unwrap();
+    assert_eq!(resolved.engine, EngineKind::Claude);
+    assert_eq!(resolved.model, "example-model");
+    assert_eq!(resolved.reasoning_effort, Some(ReasoningEffort::High));
+
+    // Assigning an unknown profile id is a typed 409 and changes nothing.
+    let mut bad = RoleAssignments::default();
+    bad.by_role.insert(Role::Auditor, "ghost".to_string());
+    let err = client::set_role_assignments(&client, &base, &bad)
+        .await
+        .unwrap_err();
+    match err {
+        client::ClientError::Api { status, error } => {
+            assert_eq!(status, 409);
+            assert_eq!(error.code, "unknown_engine");
+        }
+        other => panic!("expected a typed 409, got {other:?}"),
+    }
+    let after = client::get_role_assignments(&client, &base).await.unwrap();
+    assert!(!after.by_role.contains_key(&Role::Auditor));
+    std::fs::remove_dir_all(&dir).ok();
+}

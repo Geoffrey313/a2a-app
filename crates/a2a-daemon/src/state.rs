@@ -6,11 +6,13 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use a2a_core::agents::EngineKind;
 use a2a_core::event_log::{EventStore, FileEventLog};
 use a2a_core::workflow::{Command, CommandError, Engine, Event};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
 use crate::dto::{SessionHandshake, StateView, PROTOCOL_VERSION};
 
@@ -41,11 +43,27 @@ struct Inner {
     store: Arc<dyn EventStore>,
     events_tx: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<Uuid, Session>>,
+    agents: AgentsStore,
 }
 
 impl AppState {
     /// Build state around a restored engine and its durable store.
+    ///
+    /// The agents configuration is kept in memory only; use
+    /// [`AppState::new_with_agents`] to attach a persistent agents store.
     pub fn new(engine: Engine, store: Arc<dyn EventStore>) -> Self {
+        let available = [EngineKind::Claude, EngineKind::Codex, EngineKind::Qwen]
+            .into_iter()
+            .collect();
+        Self::new_with_agents(engine, store, AgentsStore::in_memory(available))
+    }
+
+    /// Build state with an explicit agents store.
+    pub fn new_with_agents(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        agents: AgentsStore,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             inner: Arc::new(Inner {
@@ -53,8 +71,14 @@ impl AppState {
                 store,
                 events_tx,
                 sessions: Mutex::new(HashMap::new()),
+                agents,
             }),
         }
+    }
+
+    /// The editable engine profiles and role assignments.
+    pub fn agents(&self) -> &AgentsStore {
+        &self.inner.agents
     }
 
     /// Register a session and return the initial state snapshot.
@@ -149,5 +173,10 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let opened = FileEventLog::open(&config.data_dir)?;
     let engine = Engine::replay(&opened.events)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(AppState::new(engine, Arc::new(opened.log)))
+    let agents = AgentsStore::open(&config.data_dir)?;
+    Ok(AppState::new_with_agents(
+        engine,
+        Arc::new(opened.log),
+        agents,
+    ))
 }

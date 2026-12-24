@@ -24,3 +24,49 @@ export interface SessionHandshake {
   state: FlowState;
   cursor: number;
 }
+
+// --- Agent engines and model profiles ---
+
+export type EngineKind = 'claude' | 'codex' | 'qwen';
+export type ReasoningEffort = 'low' | 'medium' | 'high';
+
+export interface EngineType {
+  engine: EngineKind;
+  display_name: string;
+  example_models: string[];
+}
+
+export interface EngineProfile {
+  id: string;
+  name: string;
+  engine: EngineKind;
+  model: string;
+  reasoning_effort?: ReasoningEffort;
+  // The environment-variable name of the provider credential, never its value.
+  secret_env?: string;
+}
+
+// A profile as returned by the daemon: the secret is reported only as a
+// presence flag over its variable name; no value ever crosses the boundary.
+export type EngineProfileDto = EngineProfile & { secret_present: boolean };
+
+export type ProfileTestStatus = 'available' | 'unavailable' | 'missing_credential' | 'license_error';
+
+export interface ProfileTest {
+  status: ProfileTestStatus;
+  message: string;
+}
+
+export type Role = 'implementer' | 'auditor' | 'a1' | 'a2' | 'arbitrator';
+
+// The daemon serializes this as a bare map from role to profile id.
+export type RoleAssignments = Partial<Record<Role, string>>;
+
+// The mutable fields sent to create or replace a profile.
+export interface ProfileInput {
+  name: string;
+  engine: EngineKind;
+  model: string;
+  reasoning_effort?: ReasoningEffort;
+  secret_env?: string;
+}

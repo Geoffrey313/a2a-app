@@ -1,0 +1,75 @@
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  width: var(--sidebar-w);
+  height: 100%;
+  background: var(--sidebar);
+  border-right: 1px solid var(--edge);
+}
+
+.header {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--edge);
+}
+
+.scroll {
+  flex: 1;
+  overflow: auto;
+  padding: var(--space-2);
+}
+
+.group {
+  margin-bottom: var(--space-3);
+}
+
+.groupLabel {
+  padding: var(--space-1) var(--space-2);
+  color: var(--secondary);
+  font-size: var(--font-size-sm);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.item:hover {
+  background: var(--hover);
+}
+
+.active {
+  background: var(--selected);
+  color: var(--accent);
+  font-weight: var(--font-weight-medium);
+}
+
+.icon {
+  display: inline-flex;
+  flex: none;
+}
+
+.label {
+  flex: 1;
+}
+
+.count {
+  color: var(--secondary);
+  font-size: var(--font-size-sm);
+}
+
+.footer {
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--edge);
+}

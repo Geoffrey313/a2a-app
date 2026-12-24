@@ -3,14 +3,14 @@
 Desktop orchestration console for agentic development workflows, built as a
 compiled desktop application for macOS and Linux. This repository is the
 application bootstrap: a compilable monorepo with pinned toolchains and a
-verifiable CI pipeline. It contains no business functionality yet.
+verifiable CI pipeline. Features are added incrementally on this base.
 
 ## Repository layout
 
 | Path | Role |
 |------|------|
-| `crates/a2a-core` | Shared Rust library: application metadata. |
-| `crates/a2a-daemon` | `a2ad` binary: local daemon skeleton with a health endpoint. |
+| `crates/a2a-core` | Shared Rust library: application metadata, configuration registry, and the agent engine catalog, model profiles and role assignment logic. |
+| `crates/a2a-daemon` | `a2ad` binary: local daemon exposing the flow and agents HTTP API over loopback. |
 | `crates/a2a-cli` | `a2a` binary: command line interface skeleton. |
 | `apps/desktop` | React + Vite + TypeScript frontend. |
 | `apps/desktop/src-tauri` | Tauri 2 desktop shell (`a2a-desktop` binary). |
@@ -53,6 +53,26 @@ A2AD_ADDR=127.0.0.1:8787 cargo run --locked -p a2a-daemon
 curl http://127.0.0.1:8787/health
 ```
 
+### Agents API
+
+The daemon serves the agent configuration surface under `/api/v1`:
+
+| Method and path | Purpose |
+|------|------|
+| `GET /engine-types` | Built-in engine catalog with example models. |
+| `GET /engines` | List model profiles. |
+| `POST /engines` | Create a model profile. |
+| `PATCH /engines/{id}` | Update a model profile. |
+| `POST /engines/{id}/test` | Run an offline configuration test. |
+| `GET /role-assignments` | Read the role to profile map. |
+| `PUT /role-assignments` | Replace the role to profile map. |
+
+A model profile references a provider secret by environment-variable name only.
+The API never stores or returns a secret value; it reports only whether the
+named variable is present. The test endpoint returns one of four distinct
+statuses: `available`, `unavailable`, `missing_credential` or `license_error`,
+so an unreachable engine is never conflated with a license problem.
+
 ## Frontend: web development mode
 
 The frontend is developed and previewed in a browser before the desktop
@@ -74,6 +94,12 @@ machine with a display, forward the port over SSH and open the local URL:
 ssh -N -L 5173:127.0.0.1:5173 <remote-host>
 # then open http://localhost:5173 and confirm the "A2A Studio" window
 ```
+
+In the browser the Flow view needs the desktop runtime and shows an
+unavailability notice without it. The Agents view renders from built-in
+preview fixtures, so the engine catalog, model profiles and the distinct test
+states can be reviewed in both the light and dark themes. The theme toggle is
+in the top bar.
 
 ## Desktop build (unsigned)
 

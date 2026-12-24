@@ -1,5 +1,6 @@
 //! Typed wire contracts shared by the HTTP server and the loopback client.
 
+use a2a_core::agents::EngineProfile;
 use a2a_core::workflow::{Command, Event, FlowState};
 use serde::{Deserialize, Serialize};
 
@@ -39,4 +40,23 @@ pub struct EventsPage {
 pub struct ApiError {
     pub code: String,
     pub message: String,
+}
+
+/// An engine profile as returned to the UI.
+///
+/// The profile carries the credential's environment-variable name, never its
+/// value; `secret_present` reports only whether that variable is currently set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineProfileDto {
+    #[serde(flatten)]
+    pub profile: EngineProfile,
+    pub secret_present: bool,
+}
+
+/// The body of a profile test request. The license signal is simulated, so the
+/// caller may ask for the invalid-license outcome explicitly.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestProfileRequest {
+    #[serde(default)]
+    pub simulate_license_invalid: bool,
 }

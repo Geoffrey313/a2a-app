@@ -6,11 +6,16 @@
 
 use std::time::Duration;
 
+use a2a_core::agents::{EngineType, ProfileTest, RoleAssignments};
 use a2a_core::workflow::{Command, Event};
 use futures_util::StreamExt;
 use reqwest::Client;
 
-use crate::dto::{ApiError, CommandRequest, EventsPage, SessionHandshake, StateView};
+use crate::agents_store::ProfileInput;
+use crate::dto::{
+    ApiError, CommandRequest, EngineProfileDto, EventsPage, SessionHandshake, StateView,
+    TestProfileRequest,
+};
 
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -90,6 +95,99 @@ pub async fn events_since(
         .await?;
     let page: EventsPage = decode_json(resp).await?;
     Ok(page.events)
+}
+
+/// List the engine catalog (example models, decision D1).
+pub async fn list_engine_types(
+    client: &Client,
+    base: &str,
+) -> Result<Vec<EngineType>, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/engine-types"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// List the stored engine profiles.
+pub async fn list_engines(
+    client: &Client,
+    base: &str,
+) -> Result<Vec<EngineProfileDto>, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/engines")).send().await?;
+    decode_json(resp).await
+}
+
+/// Create an engine profile.
+pub async fn create_engine(
+    client: &Client,
+    base: &str,
+    input: &ProfileInput,
+) -> Result<EngineProfileDto, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/engines"))
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Replace the mutable fields of an engine profile.
+pub async fn update_engine(
+    client: &Client,
+    base: &str,
+    id: &str,
+    input: &ProfileInput,
+) -> Result<EngineProfileDto, ClientError> {
+    let resp = client
+        .patch(format!("{base}/api/v1/engines/{id}"))
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Evaluate an engine profile offline.
+pub async fn test_engine(
+    client: &Client,
+    base: &str,
+    id: &str,
+    simulate_license_invalid: bool,
+) -> Result<ProfileTest, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/engines/{id}/test"))
+        .json(&TestProfileRequest {
+            simulate_license_invalid,
+        })
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Read the role assignments.
+pub async fn get_role_assignments(
+    client: &Client,
+    base: &str,
+) -> Result<RoleAssignments, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/role-assignments"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Replace the role assignments.
+pub async fn set_role_assignments(
+    client: &Client,
+    base: &str,
+    assignments: &RoleAssignments,
+) -> Result<RoleAssignments, ClientError> {
+    let resp = client
+        .put(format!("{base}/api/v1/role-assignments"))
+        .json(assignments)
+        .send()
+        .await?;
+    decode_json(resp).await
 }
 
 /// Collect up to `count` events from the SSE stream opened at `cursor`, bounded

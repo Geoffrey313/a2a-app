@@ -1,0 +1,32 @@
+/* Single owner of the semantic tone mapping. Tones resolve to theme tokens,
+   so Badge and StatusIndicator never reference colors directly. No hex here. */
+
+[data-tone="neutral"] {
+  --tone-fg: var(--secondary);
+  --tone-bg: var(--sel);
+}
+
+[data-tone="accent"] {
+  --tone-fg: var(--accent);
+  --tone-bg: var(--accent-bg);
+}
+
+[data-tone="green"] {
+  --tone-fg: var(--green);
+  --tone-bg: var(--green-bg);
+}
+
+[data-tone="amber"] {
+  --tone-fg: var(--amber);
+  --tone-bg: var(--amber-bg);
+}
+
+[data-tone="red"] {
+  --tone-fg: var(--red);
+  --tone-bg: var(--red-bg);
+}
+
+[data-tone="violet"] {
+  --tone-fg: var(--violet);
+  --tone-bg: var(--violet-bg);
+}

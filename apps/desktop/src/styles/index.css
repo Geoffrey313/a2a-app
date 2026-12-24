@@ -1,0 +1,7 @@
+/* Single entry that assembles the global styles in a deliberate order:
+   agnostic scales, then typography, then Light, then Dark override, then base. */
+@import url("./tokens.css");
+@import url("./typography.css");
+@import url("./light.css");
+@import url("./dark.css");
+@import url("./global.css");
