@@ -32,17 +32,21 @@ verifiable CI pipeline. It contains no business functionality yet.
 
 ## Backend: build and test (Rust)
 
-Run from the repository root:
+These commands cover the headless crates (`a2a-core`, `a2a-daemon`,
+`a2a-cli`) and exclude the Tauri desktop crate, so they run without the
+WebKitGTK prerequisites. They are identical on macOS and Linux. Run from the
+repository root:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-cargo build --locked --workspace --release
+cargo clippy --locked --workspace --exclude a2a-desktop --all-targets -- -D warnings
+cargo test --locked --workspace --exclude a2a-desktop
+cargo build --locked --workspace --exclude a2a-desktop --release
 cargo run --locked -p a2a-cli -- --version
 ```
 
-The daemon listens on loopback; override the address with `A2AD_ADDR`:
+The daemon listens on a loopback interface only. `A2AD_ADDR` may change the
+port, but a non-loopback address is rejected at startup:
 
 ```sh
 A2AD_ADDR=127.0.0.1:8787 cargo run --locked -p a2a-daemon
@@ -81,8 +85,11 @@ pnpm tauri build --no-bundle -- --locked
 # binary at target/release/a2a-desktop (workspace target directory)
 ```
 
-Signed packaging (DMG, AppImage, .deb), notarization and the native window
-launch recipe are delivered in a later milestone.
+The command is the same on macOS and Linux; install the per-OS prerequisites
+above first (Linux needs the WebKitGTK packages, macOS uses the system WebKit).
+On macOS the unsigned build runs locally; the macOS CI leg, signed packaging
+(DMG, AppImage, .deb), notarization and the native window launch recipe are
+delivered in a later milestone.
 
 ## Continuous integration
 
