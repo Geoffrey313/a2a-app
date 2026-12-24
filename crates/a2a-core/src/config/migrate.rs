@@ -5,9 +5,11 @@
 //! reader, including the historical YAML 1.1 reader. Only the top-level schema
 //! version is added or updated. The top-level `version` key and the byte span
 //! of its value are located with the same scanner that serde_yaml uses
-//! (`unsafe-libyaml`), so escapes, Unicode-escaped keys, document markers and
-//! flow or block layout are resolved exactly as when the document is accepted.
-//! The caller re-parses the result and checks the version and the other fields
+//! (`unsafe-libyaml`), so escapes, Unicode-escaped keys, document markers,
+//! anchors, aliases and flow or block layout are resolved exactly as when the
+//! document is accepted. When the version value shares an anchor with another
+//! field, the new version is detached so the other field keeps its value. The
+//! caller re-parses the result and checks the version and the other fields
 //! before publishing, so a bad edit fails cleanly instead of being written.
 
 use std::collections::HashMap;
@@ -73,59 +75,121 @@ pub(crate) fn migrate_text(
     Ok((text.into_bytes(), steps))
 }
 
-/// Edit that sets the top-level `version` to 1 in the document text.
-enum VersionEdit {
-    /// Replace the value's byte range `[start, end)` with `1`.
-    Replace { start: usize, end: usize },
-    /// Insert `text` at byte offset `at`.
-    Insert { at: usize, text: String },
-}
-
 /// Set the top-level `version` to 1, preserving every other byte.
 fn set_version_to_one(text: &str) -> Result<String, ConfigError> {
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text),
     };
-    let edited = match locate_version_edit(body)? {
-        VersionEdit::Replace { start, end } => {
-            format!("{}1{}", &body[..start], &body[end..])
-        }
-        VersionEdit::Insert { at, text } => {
-            format!("{}{}{}", &body[..at], text, &body[at..])
-        }
-    };
-    Ok(format!("{bom}{edited}"))
+    Ok(format!("{bom}{}", plan_version_edit(body)?))
 }
 
 /// What the scanner is currently reading inside the top-level mapping.
-#[derive(PartialEq)]
 enum Await {
     None,
     Key,
     Value,
 }
 
-/// Decide how to set the top-level `version`, using the YAML scanner's marks.
+/// What was found about the top-level `version` entry while scanning.
+struct Scan {
+    /// Byte range of the value to overwrite with `1`.
+    version_span: Option<(usize, usize)>,
+    /// Anchor name defined on the version value, if any.
+    version_anchor: Option<String>,
+    /// All alias uses in the document: name and byte range.
+    alias_uses: Vec<(String, usize, usize)>,
+    /// `true` if the root is a block mapping.
+    root_is_block: bool,
+    /// `true` once a root collection has started.
+    root_started: bool,
+    /// Byte offset just after the flow root's opening brace.
+    flow_open_end: usize,
+    /// `true` if the flow root mapping is empty.
+    flow_empty: bool,
+    /// Start byte and column of the first top-level key token.
+    first_entry: Option<(usize, usize)>,
+}
+
+/// Produce the migrated body text with the top-level `version` set to 1.
 ///
-/// Returns a [`VersionEdit::Replace`] over the existing value's byte range, or
-/// a [`VersionEdit::Insert`] that adds the key. Errors if the document has no
-/// mapping root.
-fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
+/// Replaces the existing value's byte range, or inserts the key anchored on the
+/// start of the root mapping's first entry. When the version value defines an
+/// anchor that another field reuses, the anchor definition is moved to that
+/// field so only the version changes. Errors if the document has no mapping
+/// root.
+fn plan_version_edit(body: &str) -> Result<String, ConfigError> {
+    let scan = scan_document(body)?;
+
+    if let Some((vs, ve)) = scan.version_span {
+        if let Some(name) = scan.version_anchor {
+            if let Some(used) = scan.alias_uses.iter().find(|(n, _, _)| *n == name) {
+                let (astart, aend) = (used.1, used.2);
+                if ve <= astart {
+                    // Move the anchor definition to its first reuse so that use
+                    // keeps the value 0, and give version a detached 1.
+                    let anchor_def = &body[vs..ve];
+                    return Ok(format!(
+                        "{}1{}{}{}",
+                        &body[..vs],
+                        &body[ve..astart],
+                        anchor_def,
+                        &body[aend..]
+                    ));
+                }
+            }
+        }
+        return Ok(format!("{}1{}", &body[..vs], &body[ve..]));
+    }
+
+    if scan.root_is_block {
+        let (index, column) = scan.first_entry.ok_or_else(|| ConfigError::Migration {
+            reason: "block mapping has no entry to anchor the version".into(),
+        })?;
+        let line_start = index - column;
+        let indent = " ".repeat(column);
+        return Ok(format!(
+            "{}{indent}version: 1\n{}",
+            &body[..line_start],
+            &body[line_start..]
+        ));
+    }
+    if scan.root_started {
+        let insertion = if scan.flow_empty {
+            "version: 1"
+        } else {
+            "version: 1, "
+        };
+        return Ok(format!(
+            "{}{insertion}{}",
+            &body[..scan.flow_open_end],
+            &body[scan.flow_open_end..]
+        ));
+    }
+    Err(ConfigError::Migration {
+        reason: "document has no mapping root to version".into(),
+    })
+}
+
+/// Scan the document with the YAML scanner, collecting what is needed to set
+/// the top-level `version` with exact byte positions.
+fn scan_document(body: &str) -> Result<Scan, ConfigError> {
     let mut depth: i32 = 0;
-    let mut root_started = false;
-    let mut root_is_block = false;
-    let mut flow_open_end = 0usize;
-    let mut flow_just_opened = false;
-    let mut flow_empty = false;
     let mut awaiting = Await::None;
     let mut current_key: Option<String> = None;
-    let mut first_key: Option<(usize, usize)> = None;
-    let mut version_span: Option<(usize, usize)> = None;
-    // Anchor name -> its resolved scalar text, so an aliased key or value that
-    // the loader resolves can be matched and edited at its source position.
     let mut anchors: HashMap<String, String> = HashMap::new();
-    let mut pending_anchor: Option<String> = None;
+    let mut pending_anchor: Option<(String, usize)> = None;
+    let mut flow_just_opened = false;
+    let mut scan = Scan {
+        version_span: None,
+        version_anchor: None,
+        alias_uses: Vec::new(),
+        root_is_block: false,
+        root_started: false,
+        flow_open_end: 0,
+        flow_empty: false,
+        first_entry: None,
+    };
 
     // SAFETY: the parser is initialized, fed the input, scanned token by token
     // and every token and the parser are freed before returning. Union fields
@@ -161,11 +225,11 @@ fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
                 || ttype == YAML_BLOCK_SEQUENCE_START_TOKEN
                 || ttype == YAML_FLOW_SEQUENCE_START_TOKEN
             {
-                if !root_started && depth == 0 {
-                    root_started = true;
-                    root_is_block = ttype == YAML_BLOCK_MAPPING_START_TOKEN;
+                if !scan.root_started && depth == 0 {
+                    scan.root_started = true;
+                    scan.root_is_block = ttype == YAML_BLOCK_MAPPING_START_TOKEN;
                     if ttype == YAML_FLOW_MAPPING_START_TOKEN {
-                        flow_open_end = end;
+                        scan.flow_open_end = end;
                         flow_just_opened = true;
                     }
                 }
@@ -177,48 +241,59 @@ fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
                 || ttype == YAML_FLOW_SEQUENCE_END_TOKEN
             {
                 if flow_just_opened && ttype == YAML_FLOW_MAPPING_END_TOKEN {
-                    flow_empty = true;
+                    scan.flow_empty = true;
                 }
                 depth -= 1;
             } else if ttype == YAML_KEY_TOKEN && depth == 1 {
                 awaiting = Await::Key;
+                scan.first_entry.get_or_insert((start, column));
             } else if ttype == YAML_VALUE_TOKEN && depth == 1 {
                 awaiting = Await::Value;
             } else if ttype == YAML_ANCHOR_TOKEN {
-                pending_anchor = Some(cstr_to_string((*tp).data.anchor.value));
+                pending_anchor = Some((cstr_to_string((*tp).data.anchor.value), start));
             } else if ttype == YAML_SCALAR_TOKEN {
                 let scalar = (*tp).data.scalar;
                 let bytes = std::slice::from_raw_parts(scalar.value, scalar.length as usize);
                 let value = String::from_utf8_lossy(bytes).into_owned();
-                if let Some(name) = pending_anchor.take() {
-                    anchors.insert(name, value.clone());
+                let anchor = pending_anchor.take();
+                if let Some((name, _)) = &anchor {
+                    anchors.insert(name.clone(), value.clone());
                 }
                 if depth == 1 {
-                    record_entry(
-                        &awaiting,
-                        value,
-                        Some((start, column)),
-                        (start, end),
-                        &mut first_key,
-                        &mut current_key,
-                        &mut version_span,
-                    );
+                    match awaiting {
+                        Await::Key => current_key = Some(value),
+                        Await::Value => {
+                            if current_key.as_deref() == Some("version") {
+                                match &anchor {
+                                    Some((name, astart)) => {
+                                        scan.version_span = Some((*astart, end));
+                                        scan.version_anchor = Some(name.clone());
+                                    }
+                                    None => scan.version_span = Some((start, end)),
+                                }
+                            }
+                            current_key = None;
+                        }
+                        Await::None => {}
+                    }
                     awaiting = Await::None;
                 }
             } else if ttype == YAML_ALIAS_TOKEN {
                 let name = cstr_to_string((*tp).data.alias.value);
                 pending_anchor = None;
+                scan.alias_uses.push((name.clone(), start, end));
                 if depth == 1 {
-                    let resolved = anchors.get(&name).cloned().unwrap_or_default();
-                    record_entry(
-                        &awaiting,
-                        resolved,
-                        None,
-                        (start, end),
-                        &mut first_key,
-                        &mut current_key,
-                        &mut version_span,
-                    );
+                    match awaiting {
+                        Await::Key => current_key = anchors.get(&name).cloned(),
+                        Await::Value => {
+                            if current_key.as_deref() == Some("version") {
+                                scan.version_span = Some((start, end));
+                                scan.version_anchor = None;
+                            }
+                            current_key = None;
+                        }
+                        Await::None => {}
+                    }
                     awaiting = Await::None;
                 }
             }
@@ -236,63 +311,7 @@ fn locate_version_edit(body: &str) -> Result<VersionEdit, ConfigError> {
         }
     }
 
-    if let Some((start, end)) = version_span {
-        return Ok(VersionEdit::Replace { start, end });
-    }
-    if root_is_block {
-        let (index, column) = first_key.ok_or_else(|| ConfigError::Migration {
-            reason: "block mapping has no key to anchor the version".into(),
-        })?;
-        let line_start = index - column;
-        let indent = " ".repeat(column);
-        return Ok(VersionEdit::Insert {
-            at: line_start,
-            text: format!("{indent}version: 1\n"),
-        });
-    }
-    if root_started {
-        let insertion = if flow_empty {
-            "version: 1"
-        } else {
-            "version: 1, "
-        };
-        return Ok(VersionEdit::Insert {
-            at: flow_open_end,
-            text: insertion.to_string(),
-        });
-    }
-    Err(ConfigError::Migration {
-        reason: "document has no mapping root to version".into(),
-    })
-}
-
-/// Fold one top-level key or value (scalar or resolved alias) into the scan
-/// state: remember the first key's anchor for insertion, the current key, and
-/// the `version` value's byte range when that key is reached.
-fn record_entry(
-    awaiting: &Await,
-    resolved: String,
-    key_anchor: Option<(usize, usize)>,
-    value_span: (usize, usize),
-    first_key: &mut Option<(usize, usize)>,
-    current_key: &mut Option<String>,
-    version_span: &mut Option<(usize, usize)>,
-) {
-    match awaiting {
-        Await::Key => {
-            if let Some(pos) = key_anchor {
-                first_key.get_or_insert(pos);
-            }
-            *current_key = Some(resolved);
-        }
-        Await::Value => {
-            if current_key.as_deref() == Some("version") {
-                *version_span = Some(value_span);
-            }
-            *current_key = None;
-        }
-        Await::None => {}
-    }
+    Ok(scan)
 }
 
 /// Read a NUL-terminated anchor or alias name into an owned string.
@@ -383,7 +402,6 @@ mod tests {
 
     #[test]
     fn unicode_escaped_version_key_is_matched() {
-        // `\u0076` is `v`, so the decoded key is `version`.
         assert_eq!(
             migrate("{\"\\u0076ersion\": 0}\n"),
             "{\"\\u0076ersion\": 1}\n"
@@ -403,6 +421,23 @@ mod tests {
         assert_eq!(
             migrate("version_key: &schema_key version\n? *schema_key\n: 0\n"),
             "version_key: &schema_key version\n? *schema_key\n: 1\n"
+        );
+    }
+
+    #[test]
+    fn anchor_defined_on_version_and_reused_detaches_the_new_version() {
+        // version and other_setting share a node; only version becomes 1.
+        assert_eq!(
+            migrate("version: &legacy 0\nother_setting: *legacy\n"),
+            "version: 1\nother_setting: &legacy 0\n"
+        );
+    }
+
+    #[test]
+    fn explicit_multiline_first_key_inserts_before_the_entry() {
+        assert_eq!(
+            migrate("?\n  workspace\n:\n  root: /r\n"),
+            "version: 1\n?\n  workspace\n:\n  root: /r\n"
         );
     }
 

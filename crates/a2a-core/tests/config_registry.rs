@@ -396,3 +396,40 @@ fn ca02_version_key_via_alias_is_migrated() {
 
     migrate_and_assert_v1(&path);
 }
+
+#[test]
+fn ca02_anchor_on_version_reused_keeps_other_field() {
+    let dir = workdir("ca02_anchor_reused");
+    let path = dir.join("config.yaml");
+    // other_setting aliases the version node; migrating version must not change it.
+    fs::write(
+        &path,
+        format!("version: &legacy 0\nother_setting: *legacy\n{LEGACY_WORKSPACE}"),
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+    let on_disk = config::load(&path).unwrap();
+    assert_eq!(
+        on_disk
+            .document()
+            .get("other_setting")
+            .and_then(|v| v.as_u64()),
+        Some(0),
+        "the reused field must keep value 0"
+    );
+}
+
+#[test]
+fn ca02_explicit_multiline_first_key_is_migrated() {
+    let dir = workdir("ca02_explicit_multiline");
+    let path = dir.join("config.yaml");
+    // The sole top-level entry is written with an explicit, multi-line key.
+    fs::write(
+        &path,
+        b"?\n  workspace\n:\n  root: /ws\n  worktrees: /wt\n  a2a: /a2a\n  workflows: /wf\n",
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+}
