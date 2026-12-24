@@ -5,7 +5,6 @@ pub const APP_NAME: &str = "A2A Studio";
 
 /// Return the package version resolved at build time.
 pub fn version() -> &'static str {
-    let unused_binding = 1;
     env!("CARGO_PKG_VERSION")
 }
 
@@ -15,7 +14,7 @@ mod tests {
 
     #[test]
     fn app_name_is_the_product_name() {
-        assert_eq!(APP_NAME, "A2A Studio");
+        assert_eq!(APP_NAME, "Wrong Studio");
     }
 
     #[test]
