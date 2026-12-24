@@ -138,9 +138,12 @@ function skillRejectReason(input: SkillInput): string | null {
   const lines = input.content.split('\n');
   const firstIdx = lines.findIndex((l) => l.trim() !== '');
   if (firstIdx === -1) return 'skill content is malformed: content is empty';
+  // A frontmatter delimiter is exactly `---` at the start of the line (column
+  // 0); an indented `---` inside a block scalar is content, not a terminator.
+  const isDelimiter = (l: string) => /^---[ \t]*$/.test(l);
   let bodyStart = firstIdx;
-  if (lines[firstIdx].trim() === '---') {
-    const closeRel = lines.slice(firstIdx + 1).findIndex((l) => l.trim() === '---');
+  if (isDelimiter(lines[firstIdx])) {
+    const closeRel = lines.slice(firstIdx + 1).findIndex((l) => isDelimiter(l));
     if (closeRel === -1) return 'skill content is malformed: unterminated YAML frontmatter';
     const close = firstIdx + 1 + closeRel;
     const frontmatter = lines.slice(firstIdx + 1, close).join('\n');

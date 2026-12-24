@@ -145,8 +145,13 @@ fn parse_skill_content(content: &str) -> Result<(), SkillError> {
         });
     };
 
-    let body_start = if lines[first].trim() == "---" {
-        let Some(offset) = lines[first + 1..].iter().position(|l| l.trim() == "---") else {
+    // A frontmatter delimiter is a line that is exactly `---` at the start of the
+    // line (column 0). A `---` indented inside a YAML block scalar, e.g. a
+    // `description: |` value, is content, not a terminator, so match on the
+    // end-trimmed line only and never after stripping leading whitespace.
+    let is_delimiter = |line: &str| line.trim_end() == "---";
+    let body_start = if is_delimiter(lines[first]) {
+        let Some(offset) = lines[first + 1..].iter().position(|l| is_delimiter(l)) else {
             return Err(SkillError::MalformedContent {
                 reason: "unterminated YAML frontmatter",
             });
@@ -246,6 +251,15 @@ mod tests {
         assert!(skill(SkillOrigin::Local, FRONTMATTER_BODY)
             .validate()
             .is_ok());
+    }
+
+    #[test]
+    fn frontmatter_with_an_indented_separator_in_a_block_scalar_validates() {
+        // An indented `---` inside a YAML block scalar is content, not the end of
+        // the frontmatter. The block closes at the `---` on the document margin,
+        // and the level-1 heading that follows makes the skill valid.
+        let content = "---\nname: example-skill\ndescription: |\n  Intro line.\n  ---\n  After an indented separator.\n---\n\n# Title\n\nBody.\n";
+        assert!(skill(SkillOrigin::Local, content).validate().is_ok());
     }
 
     #[test]

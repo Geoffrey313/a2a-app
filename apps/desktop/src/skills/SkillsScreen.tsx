@@ -66,7 +66,11 @@ export function SkillsScreen() {
   // A load failure replaces the screen; action failures do not.
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [validation, setValidation] = useState<SkillValidation | null>(null);
+  // Validation is bound to the skill it describes, so a late response is never
+  // shown under a different selection.
+  const [validation, setValidation] = useState<{ id: string; result: SkillValidation } | null>(
+    null,
+  );
   const [dialogOpen, setDialogOpen] = useState(false);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
@@ -98,12 +102,14 @@ export function SkillsScreen() {
   // Load the selected skill's bounded detail. The detail carries the body; the
   // catalog never does.
   useEffect(() => {
-    if (!selectedId) {
-      setDetail(null);
-      return;
-    }
-    let active = true;
+    // Drop the previous skill's detail, results and errors as soon as the
+    // selection changes, so the inspector never shows a stale skill or offers
+    // its actions while the new detail loads.
     setValidation(null);
+    setActionError(null);
+    setDetail(null);
+    if (!selectedId) return;
+    let active = true;
     (async () => {
       try {
         const got = await getSkill(selectedId);
@@ -165,15 +171,18 @@ export function SkillsScreen() {
   const toggleRole = useCallback(
     async (role: Role) => {
       if (!detail || rolesBusy) return;
+      const targetId = detail.id;
       const next = detail.roles.includes(role)
         ? detail.roles.filter((r) => r !== role)
         : [...detail.roles, role];
       setRolesBusy(true);
       setActionError(null);
       try {
-        const updated = await setSkillRoles(detail.id, next);
-        setDetail((d) => (d ? { ...d, roles: updated.roles } : d));
+        const updated = await setSkillRoles(targetId, next);
+        // The summary of the affected skill updates regardless of selection; the
+        // inspector only when it still shows that skill.
         setSummaries((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        setDetail((d) => (d && d.id === targetId ? { ...d, roles: updated.roles } : d));
       } catch (e) {
         setActionError(e instanceof Error ? e.message : 'failed to update roles');
       } finally {
@@ -185,14 +194,17 @@ export function SkillsScreen() {
 
   const runValidate = useCallback(async () => {
     if (!detail) return;
+    const targetId = detail.id;
     setActionError(null);
     try {
-      const result = await validateSkill(detail.id);
-      setValidation(result);
-      setDetail((d) => (d ? { ...d, status: result.status } : d));
+      const result = await validateSkill(targetId);
       setSummaries((prev) =>
-        prev.map((s) => (s.id === detail.id ? { ...s, status: result.status } : s)),
+        prev.map((s) => (s.id === targetId ? { ...s, status: result.status } : s)),
       );
+      // Bind the message and the status update to the validated skill, so a late
+      // response never marks a different, now-selected skill as validated.
+      setValidation({ id: targetId, result });
+      setDetail((d) => (d && d.id === targetId ? { ...d, status: result.status } : d));
     } catch (e) {
       setActionError(e instanceof Error ? e.message : 'failed to validate skill');
     }
@@ -264,8 +276,9 @@ export function SkillsScreen() {
           </ul>
         </Card>
 
-        {detail && (
-          <InspectorPanel title={detail.name}>
+        {selectedId &&
+          (detail && detail.id === selectedId ? (
+            <InspectorPanel title={detail.name}>
             <div className={styles.detail}>
               <p className={styles.muted}>{detail.description}</p>
               <dl className={styles.meta}>
@@ -320,15 +333,19 @@ export function SkillsScreen() {
                 <Button variant="default" onClick={() => void runValidate()}>
                   Validate skill
                 </Button>
-                {validation && (
+                {validation && validation.id === detail.id && (
                   <span role="status" className={styles.muted}>
-                    {validation.message}
+                    {validation.result.message}
                   </span>
                 )}
               </div>
             </div>
           </InspectorPanel>
-        )}
+          ) : (
+            <InspectorPanel title="Loading…">
+              <p className={styles.muted}>Loading skill…</p>
+            </InspectorPanel>
+          ))}
       </div>
 
       <Dialog
