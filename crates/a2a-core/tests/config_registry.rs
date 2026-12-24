@@ -276,3 +276,37 @@ fn ca02_indented_root_is_migrated() {
 
     migrate_and_assert_v1(&path);
 }
+
+#[test]
+fn ca02_flow_with_plugin_version_updates_only_version() {
+    let dir = workdir("ca02_plugin_version");
+    let path = dir.join("config.yaml");
+    // `plugin_version` precedes `version`; only the exact `version` key may
+    // change, and the schema must actually reach 1.
+    fs::write(
+        &path,
+        br#"{"plugin_version": 0, "version": 0, "workspace": {"root": "/ws", "worktrees": "/wt", "a2a": "/a2a", "workflows": "/wf"}}
+"#,
+    )
+    .unwrap();
+
+    migrate_and_assert_v1(&path);
+    let on_disk = config::load(&path).unwrap();
+    assert_eq!(
+        on_disk
+            .document()
+            .get("plugin_version")
+            .and_then(|v| v.as_u64()),
+        Some(0),
+        "plugin_version must be left unchanged"
+    );
+}
+
+#[test]
+fn ca02_quoted_version_key_is_migrated() {
+    let dir = workdir("ca02_quoted_version");
+    let path = dir.join("config.yaml");
+    fs::write(&path, format!("\"version\": 0\n{LEGACY_WORKSPACE}")).unwrap();
+
+    migrate_and_assert_v1(&path);
+}

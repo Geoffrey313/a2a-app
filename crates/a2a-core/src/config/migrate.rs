@@ -2,11 +2,12 @@
 //!
 //! Migration is a structure-aware text edit, not a parse-and-reserialize, so
 //! every original scalar keeps its exact text and therefore its meaning to any
-//! reader, including the historical YAML 1.1 reader. Only the schema version
-//! is added or updated. The edit adapts to the document's shape: a block
-//! mapping (at any indent), a flow or JSON root, and leading comments or a
-//! document-start marker are each handled; an already present `version` key is
-//! updated in place instead of duplicated.
+//! reader, including the historical YAML 1.1 reader. Only the top-level schema
+//! version is added or updated. The top-level `version` key is located
+//! structurally (never by a raw substring search, so `plugin_version` and
+//! quoted keys are handled), in both block and flow or JSON documents. The
+//! caller re-parses the result and checks the version and the other fields
+//! before publishing, so a bad edit fails cleanly instead of being written.
 
 use std::path::PathBuf;
 
@@ -29,9 +30,9 @@ pub struct MigrationReport {
 /// Migrate the original YAML text from `from_version` up to the current one.
 ///
 /// `version_present` states whether the document already has a top-level
-/// `version` key (an explicit `version: 0`), so the edit replaces its value
-/// rather than inserting a duplicate. Returns the migrated bytes and the
-/// ordered step names, preserving every other byte.
+/// `version` key, so the edit replaces its value rather than inserting a
+/// duplicate. Returns the migrated bytes and the ordered step names, preserving
+/// every other byte.
 pub(crate) fn migrate_text(
     original: &[u8],
     from_version: u32,
@@ -103,6 +104,18 @@ fn indent_of(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
+/// Strip one layer of matching single or double quotes from a key token.
+fn unquote(token: &str) -> &str {
+    let t = token.trim();
+    let quoted = (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2);
+    if quoted {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
 /// Set `version` in a block-style root, matching the first key's indentation.
 fn block_set_version(root: &str, version_present: bool) -> Result<String, ConfigError> {
     let first = root.split_inclusive('\n').next().unwrap_or(root);
@@ -112,8 +125,8 @@ fn block_set_version(root: &str, version_present: bool) -> Result<String, Config
         let mut out = String::with_capacity(root.len() + 1);
         let mut replaced = false;
         for line in root.split_inclusive('\n') {
-            if !replaced && is_version_key_line(line, &indent) {
-                out.push_str(&rewritten_version_line(line, &indent));
+            if !replaced && block_top_level_key(line, &indent).as_deref() == Some("version") {
+                out.push_str(&block_rewrite_value(line));
                 replaced = true;
             } else {
                 out.push_str(line);
@@ -130,27 +143,29 @@ fn block_set_version(root: &str, version_present: bool) -> Result<String, Config
     }
 }
 
-/// Whether `line` is a top-level `version:` key at `indent`.
-fn is_version_key_line(line: &str, indent: &str) -> bool {
-    match line.strip_prefix(indent) {
-        Some(rest) if !rest.starts_with(char::is_whitespace) => rest
-            .strip_prefix("version")
-            .map(|r| r.trim_start().starts_with(':'))
-            .unwrap_or(false),
-        _ => false,
+/// The unquoted key of a top-level block line at `indent`, if it is one.
+fn block_top_level_key(line: &str, indent: &str) -> Option<String> {
+    let rest = line.strip_prefix(indent)?;
+    if rest.starts_with([' ', '\t']) {
+        return None;
     }
+    let content = rest.trim_end_matches('\n');
+    let colon = content.find(':')?;
+    Some(unquote(&content[..colon]).to_string())
 }
 
-/// Rebuild a `version:` line as `version: 1`, keeping any inline comment.
-fn rewritten_version_line(line: &str, indent: &str) -> String {
+/// Rewrite a top-level block line's value to 1, keeping its key and comment.
+fn block_rewrite_value(line: &str) -> String {
     let newline = if line.ends_with('\n') { "\n" } else { "" };
     let content = line.trim_end_matches('\n');
-    let comment = content
-        .split_once(':')
-        .and_then(|(_, after)| after.find('#').map(|h| &after[h..]));
+    let colon = content.find(':').expect("caller matched a key line");
+    let key = &content[..colon];
+    let comment = content[colon + 1..]
+        .find('#')
+        .map(|h| &content[colon + 1 + h..]);
     match comment {
-        Some(c) => format!("{indent}version: 1 {c}{newline}"),
-        None => format!("{indent}version: 1{newline}"),
+        Some(c) => format!("{key}: 1 {c}{newline}"),
+        None => format!("{key}: 1{newline}"),
     }
 }
 
@@ -160,20 +175,19 @@ fn flow_set_version(root: &str, version_present: bool) -> Result<String, ConfigE
         reason: "flow document has no opening brace".into(),
     })?;
     if version_present {
-        let value_start =
-            find_flow_version_value(&root[open..]).ok_or_else(|| ConfigError::Migration {
+        let (value_start, value_end) =
+            flow_version_value_span(root, open).ok_or_else(|| ConfigError::Migration {
                 reason: "version key present but not found in the flow mapping".into(),
             })?;
-        let abs = open + value_start;
-        let end = root[abs..]
-            .find([',', '}'])
-            .map(|i| abs + i)
-            .unwrap_or(root.len());
-        let mut out = String::with_capacity(root.len());
-        out.push_str(&root[..abs]);
-        out.push('1');
-        out.push_str(&root[end..]);
-        Ok(out)
+        let segment = &root[value_start..value_end];
+        let value = segment.trim();
+        let rewritten = segment.replacen(value, "1", 1);
+        Ok(format!(
+            "{}{}{}",
+            &root[..value_start],
+            rewritten,
+            &root[value_end..]
+        ))
     } else {
         let after = open + 1;
         let empty = root[after..].trim_start().starts_with('}');
@@ -182,15 +196,56 @@ fn flow_set_version(root: &str, version_present: bool) -> Result<String, ConfigE
     }
 }
 
-/// Byte offset, within a flow mapping slice starting at `{`, of the `version`
-/// value (just after `version` and its colon and surrounding spaces).
-fn find_flow_version_value(flow: &str) -> Option<usize> {
-    let key = flow.find("version")?;
-    let rest = &flow[key + "version".len()..];
-    let colon = rest.find(':')?;
-    let after_colon = key + "version".len() + colon + 1;
-    let spaces = flow[after_colon..].len() - flow[after_colon..].trim_start().len();
-    Some(after_colon + spaces)
+/// Byte range of the top-level `version` key's value inside a flow mapping.
+///
+/// Scans entries at the top level of the outer braces, tracking nested
+/// brackets and quotes, so a key such as `plugin_version` or a value comma is
+/// never mistaken for the `version` entry.
+fn flow_version_value_span(root: &str, open: usize) -> Option<(usize, usize)> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut seg_start = open + 1;
+    let mut value_start: Option<usize> = None;
+    let mut key: Option<String> = None;
+
+    for (b, c) in root.char_indices() {
+        if b <= open {
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' | '[' => depth += 1,
+            '}' | ']' if depth > 0 => depth -= 1,
+            '}' => {
+                if key.as_deref() == Some("version") {
+                    return value_start.map(|vs| (vs, b));
+                }
+                return None;
+            }
+            ':' if depth == 0 && value_start.is_none() => {
+                key = Some(unquote(&root[seg_start..b]).to_string());
+                value_start = Some(b + 1);
+            }
+            ',' if depth == 0 => {
+                if key.as_deref() == Some("version") {
+                    if let Some(vs) = value_start {
+                        return Some((vs, b));
+                    }
+                }
+                seg_start = b + 1;
+                value_start = None;
+                key = None;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -226,10 +281,34 @@ mod tests {
     }
 
     #[test]
+    fn quoted_block_version_key_is_replaced() {
+        assert_eq!(
+            migrate("\"version\": 0\nworkspace:\n  root: /r\n", true),
+            "\"version\": 1\nworkspace:\n  root: /r\n"
+        );
+    }
+
+    #[test]
+    fn plugin_version_is_not_mistaken_for_version_in_block() {
+        assert_eq!(
+            migrate("plugin_version: 0\nworkspace:\n  root: /r\n", false),
+            "version: 1\nplugin_version: 0\nworkspace:\n  root: /r\n"
+        );
+    }
+
+    #[test]
     fn flow_root_inserts_version_inside_braces() {
         assert_eq!(
             migrate("{\"workspace\": {\"root\": \"/r\"}}\n", false),
             "{version: 1, \"workspace\": {\"root\": \"/r\"}}\n"
+        );
+    }
+
+    #[test]
+    fn flow_replaces_the_exact_version_not_a_prefix_match() {
+        assert_eq!(
+            migrate("{\"plugin_version\": 0, \"version\": 0}\n", true),
+            "{\"plugin_version\": 0, \"version\": 1}\n"
         );
     }
 

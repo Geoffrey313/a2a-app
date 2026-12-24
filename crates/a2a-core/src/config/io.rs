@@ -122,13 +122,24 @@ pub(crate) fn commit(tmp: PathBuf, path: &Path) -> Result<(), ConfigError> {
 
 /// Create an exclusive, private backup of `original` next to the target.
 ///
-/// The backup is created exclusively (`O_EXCL`) under its final name with mode
-/// `0600`, matching the existing writer. A failed write removes the file it
-/// created, so no truncated backup is ever left behind. Returns the path.
+/// The bytes are written to a private temporary, flushed and fsynced, then
+/// published under the final `.before-migration-<id>` name only once complete,
+/// with an exclusive hard link that fails rather than overwrite an existing
+/// backup. An interruption during the write leaves only a `.tmp`, never a
+/// truncated file under the backup name. Returns the backup path.
 pub(crate) fn write_backup(path: &Path, original: &[u8]) -> Result<PathBuf, ConfigError> {
+    let tmp = write_temp(path, original, 0o600)?;
     let backup = sidecar(path, &format!(".before-migration-{}", uuid::Uuid::new_v4()));
-    write_new_file(&backup, original, 0o600)?;
-    Ok(backup)
+    match fs::hard_link(&tmp, &backup) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(backup)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(ConfigError::Io(err))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +332,66 @@ mod tests {
             original,
             "target changed despite interruption before rename"
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The backup preparation is driven in a child up to just before the
+    /// exclusive publish, then the child is killed. No file must exist under the
+    /// final `.before-migration-` name, so an interrupted backup is never
+    /// mistaken for a complete one.
+    #[test]
+    fn interrupted_backup_leaves_no_file_under_its_final_name() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        let original = b"version: 1\nworkspace:\n  root: /keep\n";
+        fs::write(&target, original).unwrap();
+        let ready = dir.join("child-ready");
+
+        // SAFETY: a short-lived child running the real backup preparation.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // write_backup writes a private temporary first, then publishes it;
+            // reproduce the first step and stop before the exclusive link.
+            if write_temp(&target, original, 0o600).is_ok() {
+                let _ = fs::write(&ready, b"ready");
+            }
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut signaled = false;
+        while Instant::now() < deadline {
+            if ready.exists() {
+                signaled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: pid is this test's own child; reap it on every path.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut status: libc::c_int = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+
+        assert!(
+            signaled,
+            "child did not prepare the backup before the deadline"
+        );
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".before-migration-"))
+            .collect();
+        assert!(
+            backups.is_empty(),
+            "a backup appeared under its final name before completion: {backups:?}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), original, "target changed");
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -102,6 +102,7 @@ pub fn load_or_migrate(path: &Path) -> Result<Loaded, ConfigError> {
     let (migrated_bytes, steps) = migrate::migrate_text(&original, version, version_present)?;
     let migrated = parse(&migrated_bytes)?;
     validate(&migrated)?;
+    verify_migration(&cfg, &migrated)?;
     let backup_path = persist_migration(path, &original, &migrated_bytes)?;
     Ok(Loaded {
         config: migrated,
@@ -113,6 +114,32 @@ pub fn load_or_migrate(path: &Path) -> Result<Loaded, ConfigError> {
             preserved_keys,
         }),
     })
+}
+
+/// Check a migration result before it is published.
+///
+/// The migrated document must reach the expected version and leave every other
+/// top-level field untouched. This guards against an edit that targets the
+/// wrong key (for example `plugin_version`) or leaves the schema unchanged.
+fn verify_migration(
+    original: &WorkspaceConfig,
+    migrated: &WorkspaceConfig,
+) -> Result<(), ConfigError> {
+    if migrated.version()? != CURRENT_SCHEMA_VERSION {
+        return Err(ConfigError::Migration {
+            reason: "migration did not set the expected schema version".into(),
+        });
+    }
+    let mut before = original.document().clone();
+    let mut after = migrated.document().clone();
+    before.remove("version");
+    after.remove("version");
+    if before != after {
+        return Err(ConfigError::Migration {
+            reason: "migration changed a field other than version".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Atomically write a configuration, preserving the target file mode.
