@@ -5,6 +5,7 @@ pub const APP_NAME: &str = "A2A Studio";
 
 /// Return the package version resolved at build time.
 pub fn version() -> &'static str {
+    let unused_binding = 1;
     env!("CARGO_PKG_VERSION")
 }
 
