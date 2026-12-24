@@ -46,6 +46,13 @@ beforeEach(() => {
         profiles = [...profiles, created as EngineProfileDto];
         return Promise.resolve(created);
       }
+      case 'update_engine': {
+        const id = args?.id as string;
+        profiles = profiles.map((p) =>
+          p.id === id ? ({ ...p, ...(args?.input as object) } as EngineProfileDto) : p,
+        );
+        return Promise.resolve(profiles.find((p) => p.id === id));
+      }
       case 'test_engine': {
         const status =
           args?.id === 'c'
@@ -147,5 +154,140 @@ describe('AgentsScreen', () => {
         assignments: { implementer: 'x' },
       }),
     );
+  });
+
+  it('keeps an earlier assignment when a second is made before the first resolves', async () => {
+    const user = userEvent.setup();
+    const roleCalls: Array<Record<string, string>> = [];
+    const resolvers: Array<() => void> = [];
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'set_role_assignments': {
+          const a = args?.assignments as Record<string, string>;
+          roleCalls.push(a);
+          return new Promise((res) => resolvers.push(() => res(a)));
+        }
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Codex profile')).toBeInTheDocument());
+
+    await user.selectOptions(screen.getByLabelText('implementer'), 'x');
+    await user.selectOptions(screen.getByLabelText('auditor'), 'x');
+
+    // The first write is in flight and the second is queued behind it.
+    await waitFor(() => expect(roleCalls).toHaveLength(1));
+    expect(roleCalls[0]).toEqual({ implementer: 'x' });
+
+    // Releasing the first lets the queued write go, and it must still carry
+    // the earlier assignment rather than overwrite it.
+    resolvers[0]();
+    await waitFor(() => expect(roleCalls).toHaveLength(2));
+    expect(roleCalls[1]).toEqual({ implementer: 'x', auditor: 'x' });
+    resolvers[1]();
+  });
+
+  it('keeps the dialog, its fields and the screen when saving is rejected', async () => {
+    const user = userEvent.setup();
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'create_engine':
+          return Promise.reject(new Error('invalid_engine: name must not be empty'));
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Claude profile')).toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: 'New profile' }));
+    await user.type(screen.getByLabelText('Model'), 'some-model');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/name must not be empty/i));
+    // Fields are preserved, the dialog stays open, and the main screen remains.
+    expect(screen.getByLabelText('Model')).toHaveValue('some-model');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument();
+    expect(screen.getByText('Engine catalog')).toBeInTheDocument();
+  });
+
+  it('clears a test result after the profile is edited', async () => {
+    const user = userEvent.setup();
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Codex profile')).toBeInTheDocument());
+
+    await user.click(screen.getByLabelText(/Simulate license error/i));
+    await user.click(within(row('Codex profile')).getByRole('button', { name: 'Test' }));
+    await waitFor(() =>
+      expect(within(row('Codex profile')).getByText('License error')).toBeInTheDocument(),
+    );
+
+    await user.click(within(row('Codex profile')).getByRole('button', { name: 'Edit' }));
+    await user.selectOptions(screen.getByLabelText('Engine'), 'claude');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(within(row('Codex profile')).queryByText('License error')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('drops a test response that arrives after the profile was edited', async () => {
+    const user = userEvent.setup();
+    const testResolvers: Array<(status: string) => void> = [];
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_engine_types':
+          return Promise.resolve(TYPES);
+        case 'list_engines':
+          return Promise.resolve(profiles);
+        case 'get_role_assignments':
+          return Promise.resolve(roles);
+        case 'update_engine': {
+          const id = args?.id as string;
+          profiles = profiles.map((p) =>
+            p.id === id ? ({ ...p, ...(args?.input as object) } as EngineProfileDto) : p,
+          );
+          return Promise.resolve(profiles.find((p) => p.id === id));
+        }
+        case 'test_engine':
+          return new Promise((res) =>
+            testResolvers.push((status) => res({ status, message: status })),
+          );
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    renderScreen();
+    await waitFor(() => expect(within(table()).getByText('Codex profile')).toBeInTheDocument());
+
+    // Start a test whose response is still in flight.
+    await user.click(within(row('Codex profile')).getByRole('button', { name: 'Test' }));
+
+    // Edit and save the profile, superseding the in-flight test.
+    await user.click(within(row('Codex profile')).getByRole('button', { name: 'Edit' }));
+    await user.selectOptions(screen.getByLabelText('Engine'), 'claude');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(h.invoke).toHaveBeenCalledWith('update_engine', expect.anything()),
+    );
+
+    // The stale response for the previous configuration must be ignored.
+    testResolvers[0]('license_error');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(within(row('Codex profile')).queryByText('License error')).not.toBeInTheDocument();
   });
 });

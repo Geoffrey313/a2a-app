@@ -580,6 +580,60 @@ async fn unavailable_is_distinct_from_license_error() {
 }
 
 #[tokio::test]
+async fn test_endpoint_defaults_on_empty_body_but_rejects_a_malformed_one() {
+    let dir = tempdir();
+    let agents = AgentsStore::in_memory([EngineKind::Codex].into_iter().collect());
+    let store = Arc::new(FileEventLog::open(&dir).unwrap().log);
+    let state = AppState::new_with_agents(Engine::new(), store, agents);
+    let (base, _server) = serve(state).await;
+    let client = Client::new();
+
+    let codex = client::create_engine(&client, &base, &profile_input("x", EngineKind::Codex, None))
+        .await
+        .unwrap();
+    let url = format!("{base}/api/v1/engines/{}/test", codex.profile.id);
+
+    // A bare request with no body runs with default parameters.
+    let bare = client.post(&url).send().await.unwrap();
+    assert_eq!(bare.status(), 200);
+    assert!(bare
+        .text()
+        .await
+        .unwrap()
+        .contains("\"status\":\"available\""));
+
+    // A valid body is honored.
+    let valid = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(r#"{"simulate_license_invalid":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), 200);
+    assert!(valid
+        .text()
+        .await
+        .unwrap()
+        .contains("\"status\":\"license_error\""));
+
+    // A body that is present but malformed is a typed contract error, not a
+    // silent default that would report the engine as available.
+    let malformed = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(r#"{"simulate_license_invalid":"nope"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 422);
+    let body = malformed.text().await.unwrap();
+    assert!(body.contains("\"code\":\"invalid_body\""), "got {body}");
+    assert!(!body.contains("\"status\":\"available\""));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
 async fn role_assignment_resolves_engine_model_and_effort() {
     let dir = tempdir();
     let (base, _server) = serve(state_in(&dir)).await;

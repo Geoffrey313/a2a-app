@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -283,11 +284,24 @@ async fn patch_engine(
 async fn post_engine_test(
     State(app): State<AppState>,
     Path(id): Path<String>,
-    body: Result<Json<TestProfileRequest>, JsonRejection>,
+    body: Bytes,
 ) -> Response {
-    // The body is optional; a missing or empty body means a valid simulated
-    // license, so a bare test request still runs.
-    let req = json_or_error(body).unwrap_or_default();
+    // A bare request with no body runs with default parameters. A body that is
+    // present but malformed is a contract error, not a silent default.
+    let req = if body.is_empty() {
+        TestProfileRequest::default()
+    } else {
+        match serde_json::from_slice::<TestProfileRequest>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_body",
+                    &e.to_string(),
+                );
+            }
+        }
+    };
     match app.agents().test_profile(&id, req.simulate_license_invalid) {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
         Err(e) => store_error(e),

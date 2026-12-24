@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Card, DataTable, Dialog, Input, Select, StatusIndicator } from '../primitives';
 import type { DataTableColumn, Status } from '../primitives';
 import {
@@ -53,17 +53,35 @@ export function AgentsScreen() {
   const [roles, setRoles] = useState<RoleAssignments>({});
   const [results, setResults] = useState<Record<string, ProfileTest>>({});
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // A load failure replaces the screen; action failures do not.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [simulateLicense, setSimulateLicense] = useState(false);
 
+  // Optimistic, cumulative copy of the role map: the base every change builds
+  // on, so two quick selections never overwrite one another.
+  const assignmentsRef = useRef<RoleAssignments>({});
+  // Role writes run one after another; only the last one's echo is applied.
+  const assignChainRef = useRef<Promise<void>>(Promise.resolve());
+  const assignSeqRef = useRef(0);
+  // Per-profile generation: a test response is dropped if the profile was
+  // edited while the test was in flight.
+  const testGenRef = useRef<Record<string, number>>({});
+
+  const applyRoles = useCallback((assignments: RoleAssignments) => {
+    assignmentsRef.current = assignments;
+    setRoles(assignments);
+  }, []);
+
   const reloadProfiles = useCallback(async () => {
     const [list, assignments] = await Promise.all([listEngines(), getRoleAssignments()]);
     setProfiles(list);
-    setRoles(assignments);
-  }, []);
+    applyRoles(assignments);
+  }, [applyRoles]);
 
   useEffect(() => {
     let active = true;
@@ -77,9 +95,9 @@ export function AgentsScreen() {
         if (!active) return;
         setEngineTypes(types);
         setProfiles(list);
-        setRoles(assignments);
+        applyRoles(assignments);
       } catch (e) {
-        if (active) setError(e instanceof Error ? e.message : 'failed to load agents');
+        if (active) setLoadError(e instanceof Error ? e.message : 'failed to load agents');
       } finally {
         if (active) setLoading(false);
       }
@@ -87,7 +105,7 @@ export function AgentsScreen() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [applyRoles]);
 
   const engineOptions = useMemo(
     () => engineTypes.map((t) => ({ value: t.engine, label: t.display_name })),
@@ -101,6 +119,7 @@ export function AgentsScreen() {
   const openCreate = () => {
     setEditingId(null);
     setForm(EMPTY_FORM);
+    setFormError(null);
     setDialogOpen(true);
   };
 
@@ -113,6 +132,7 @@ export function AgentsScreen() {
       effort: p.reasoning_effort ?? '',
       secretEnv: p.secret_env ?? '',
     });
+    setFormError(null);
     setDialogOpen(true);
   };
 
@@ -124,47 +144,75 @@ export function AgentsScreen() {
       reasoning_effort: form.effort === '' ? undefined : form.effort,
       secret_env: form.secretEnv.trim() === '' ? undefined : form.secretEnv.trim(),
     };
+    setFormError(null);
     try {
       if (editingId) {
         await updateEngine(editingId, input);
+        // The profile changed, so any earlier test result no longer describes
+        // it. Bump its generation so a test still in flight is also dropped.
+        testGenRef.current[editingId] = (testGenRef.current[editingId] ?? 0) + 1;
+        const invalidatedId = editingId;
+        setResults((prev) => {
+          const next = { ...prev };
+          delete next[invalidatedId];
+          return next;
+        });
       } else {
         await createEngine(input);
       }
       await reloadProfiles();
       setDialogOpen(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'failed to save profile');
+      // Keep the dialog open with the entered fields so the user can retry.
+      setFormError(e instanceof Error ? e.message : 'failed to save profile');
     }
   }, [editingId, form, reloadProfiles]);
 
   const runTest = useCallback(
     async (p: EngineProfileDto) => {
+      const gen = testGenRef.current[p.id] ?? 0;
+      setActionError(null);
       try {
         const result = await testEngine(p.id, simulateLicense);
+        // Drop the response if the profile was edited while the test ran.
+        if ((testGenRef.current[p.id] ?? 0) !== gen) return;
         setResults((prev) => ({ ...prev, [p.id]: result }));
       } catch (e) {
-        setError(e instanceof Error ? e.message : 'failed to test profile');
+        setActionError(e instanceof Error ? e.message : 'failed to test profile');
       }
     },
     [simulateLicense],
   );
 
   const assignRole = useCallback(
-    async (role: Role, profileId: string) => {
-      const next: RoleAssignments = { ...roles };
+    (role: Role, profileId: string) => {
+      const next: RoleAssignments = { ...assignmentsRef.current };
       if (profileId === '') {
         delete next[role];
       } else {
         next[role] = profileId;
       }
-      try {
-        const stored = await setRoleAssignments(next);
-        setRoles(stored);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'failed to assign role');
-      }
+      // Apply optimistically and make this the base for any concurrent change.
+      assignmentsRef.current = next;
+      setRoles(next);
+      setActionError(null);
+      const seq = (assignSeqRef.current += 1);
+      assignChainRef.current = assignChainRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            const stored = await setRoleAssignments({ ...next });
+            // Only the most recent write reconciles with the server echo;
+            // an earlier echo must not regress a later optimistic change.
+            if (seq === assignSeqRef.current) {
+              applyRoles(stored);
+            }
+          } catch (e) {
+            setActionError(e instanceof Error ? e.message : 'failed to assign role');
+          }
+        });
     },
-    [roles],
+    [applyRoles],
   );
 
   const columns: Array<DataTableColumn<EngineProfileDto>> = [
@@ -204,11 +252,11 @@ export function AgentsScreen() {
     },
   ];
 
-  if (error) {
+  if (loadError) {
     return (
       <div className={styles.screen}>
         <p role="alert" className={styles.error}>
-          {error}
+          {loadError}
         </p>
       </div>
     );
@@ -216,6 +264,11 @@ export function AgentsScreen() {
 
   return (
     <div className={styles.screen}>
+      {actionError && (
+        <p role="alert" className={styles.error}>
+          {actionError}
+        </p>
+      )}
       <section aria-label="Engine catalog">
         <h2 className={styles.heading}>Engine catalog</h2>
         <div className={styles.catalog}>
@@ -266,7 +319,7 @@ export function AgentsScreen() {
               label={role}
               options={profileOptions}
               value={roles[role] ?? ''}
-              onChange={(e) => void assignRole(role, e.target.value)}
+              onChange={(e) => assignRole(role, e.target.value)}
             />
           ))}
         </div>
@@ -274,11 +327,19 @@ export function AgentsScreen() {
 
       <Dialog
         open={dialogOpen}
-        onClose={() => setDialogOpen(false)}
+        onClose={() => {
+          setFormError(null);
+          setDialogOpen(false);
+        }}
         title={editingId ? 'Edit profile' : 'New profile'}
         confirm={{ label: 'Save', onConfirm: () => void save() }}
       >
         <div className={styles.form}>
+          {formError && (
+            <p role="alert" className={styles.error}>
+              {formError}
+            </p>
+          )}
           <Input
             label="Name"
             value={form.name}
