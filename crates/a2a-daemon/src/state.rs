@@ -30,7 +30,7 @@ use crate::dto::{
     AttachedSpec, HostView, SessionHandshake, SessionLogView, StateView, PROTOCOL_VERSION,
 };
 use crate::herdr::{
-    executor_installed, run_bounded, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
+    executor_installed, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
 };
 use crate::hosts_store::{self, HostsStore};
 use crate::sessions_store::{self, SessionsStore};
@@ -765,17 +765,41 @@ enum Resolved {
     TimedOut,
 }
 
-/// The number of system-resolver worker threads currently outstanding, and the
-/// cap on them. `std` cannot cancel a blocking `getaddrinfo`, so a slow resolver
-/// would otherwise accumulate threads without bound. Capping the count, and
-/// releasing each permit when its worker finishes, bounds the retained work; the
-/// caller's wait is bounded separately by the deadline.
+/// The number of resolutions currently being waited on, and the cap on them.
+/// `std` cannot cancel a blocking `getaddrinfo`, so a slow resolver thread may
+/// outlive its caller. The permit that gates a resolution is held by the caller
+/// and released the moment the caller stops waiting (result or deadline), never
+/// for the lifetime of a stuck resolver thread. So a stuck resolution never
+/// keeps a later probe from getting a permit, and the number of concurrently
+/// awaited resolutions stays bounded.
 static ACTIVE_RESOLVERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_ACTIVE_RESOLVERS: usize = 8;
 
-/// A reservation for one resolver worker, released when the worker thread exits
-/// (including on unwind), even if the caller already stopped waiting.
+/// A resolution permit, released when the caller returns from the wait, whether
+/// it got a result or hit the deadline.
 struct ResolverPermit;
+
+impl ResolverPermit {
+    /// Reserve a permit if the cap is not reached.
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut cur = ACTIVE_RESOLVERS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_ACTIVE_RESOLVERS {
+                return None;
+            }
+            match ACTIVE_RESOLVERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(ResolverPermit),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
 
 impl Drop for ResolverPermit {
     fn drop(&mut self) {
@@ -783,55 +807,48 @@ impl Drop for ResolverPermit {
     }
 }
 
-/// Reserve a resolver permit if the cap is not reached.
-fn acquire_resolver_permit() -> bool {
-    use std::sync::atomic::Ordering;
-    let mut cur = ACTIVE_RESOLVERS.load(Ordering::Acquire);
-    loop {
-        if cur >= MAX_ACTIVE_RESOLVERS {
-            return false;
-        }
-        match ACTIVE_RESOLVERS.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
 /// Resolve the first address for `address`, waiting at most `budget`.
 ///
 /// A literal `ip:port` is parsed directly, with no name resolution and no worker
 /// thread, so the common configured address is fully bounded. A hostname needs
-/// the blocking system resolver, which `std` cannot cancel: it runs under a
-/// permit so the number of outstanding resolver threads is bounded, each permit
-/// released when its worker ends, and the caller waits at most `budget`. A
-/// timeout or an exhausted cap is reported as not answering rather than as an
-/// unresolved address.
+/// the blocking system resolver; it runs under a permit that is released at the
+/// deadline, so a stuck resolver never blocks a later probe, and the caller
+/// waits at most `budget`. A timeout or an exhausted cap is reported as not
+/// answering rather than as an unresolved address.
 fn resolve_bounded(address: &str, budget: Duration) -> Resolved {
-    use std::net::SocketAddr;
+    use std::net::{SocketAddr, ToSocketAddrs};
     if budget.is_zero() {
         return Resolved::TimedOut;
     }
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Resolved::Addr(addr);
     }
-    if !acquire_resolver_permit() {
-        return Resolved::TimedOut;
-    }
     let address = address.to_string();
-    match run_bounded(budget, move || {
-        let _permit = ResolverPermit;
-        use std::net::ToSocketAddrs;
-        Ok(address.to_socket_addrs().ok().and_then(|mut a| a.next()))
-    }) {
+    resolve_with(budget, move || {
+        address.to_socket_addrs().ok().and_then(|mut a| a.next())
+    })
+}
+
+/// Wait at most `budget` for `resolver`, under a permit released on return. The
+/// resolver runs on a detached thread so a blocking system call cannot hold the
+/// caller or the permit past the deadline; the thread's own completion touches
+/// no shared resource.
+fn resolve_with<F>(budget: Duration, resolver: F) -> Resolved
+where
+    F: FnOnce() -> Option<std::net::SocketAddr> + Send + 'static,
+{
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let Some(_permit) = ResolverPermit::acquire() else {
+        return Resolved::TimedOut;
+    };
+    let (tx, rx) = sync_channel::<Option<std::net::SocketAddr>>(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(resolver());
+    });
+    match rx.recv_timeout(budget) {
         Ok(Some(addr)) => Resolved::Addr(addr),
         Ok(None) => Resolved::None,
-        Err(_) => Resolved::TimedOut,
+        Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => Resolved::TimedOut,
     }
 }
 
@@ -1135,9 +1152,14 @@ mod tests {
         assert!(tested.health_checked_at_ms.is_some());
     }
 
+    // Serialize the tests that assert on the process-wide resolver counter, so a
+    // concurrent resolver test cannot perturb the count they observe.
+    static RESOLVER_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_literal_address_resolves_without_a_resolver_thread() {
         use std::sync::atomic::Ordering;
+        let _gate = RESOLVER_GATE.lock().unwrap_or_else(|e| e.into_inner());
         let before = ACTIVE_RESOLVERS.load(Ordering::SeqCst);
         // A literal ip:port takes the fast path: resolved directly, no worker.
         match resolve_bounded("127.0.0.1:8787", Duration::from_secs(1)) {
@@ -1161,10 +1183,29 @@ mod tests {
     #[test]
     fn a_hostname_resolution_releases_its_permit() {
         use std::sync::atomic::Ordering;
+        let _gate = RESOLVER_GATE.lock().unwrap_or_else(|e| e.into_inner());
         let before = ACTIVE_RESOLVERS.load(Ordering::SeqCst);
-        // localhost resolves quickly; whatever the outcome, the permit taken for
-        // the resolver worker is released once the worker finishes.
+        // localhost resolves quickly; whatever the outcome, the permit is released
+        // once the wait returns.
         let _ = resolve_bounded("localhost:8787", Duration::from_secs(2));
+        assert_eq!(ACTIVE_RESOLVERS.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn a_slow_resolution_returns_and_releases_its_permit_at_the_deadline() {
+        use std::sync::atomic::Ordering;
+        let _gate = RESOLVER_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = ACTIVE_RESOLVERS.load(Ordering::SeqCst);
+        let started = Instant::now();
+        // The resolver blocks far past the budget, standing in for a stuck system
+        // resolver. The wait must return at the deadline, not after the resolver,
+        // and the permit must already be free so a later probe is not blocked.
+        let outcome = resolve_with(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(3));
+            "127.0.0.1:8787".parse().ok()
+        });
+        assert!(matches!(outcome, Resolved::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(ACTIVE_RESOLVERS.load(Ordering::SeqCst), before);
     }
 

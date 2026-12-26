@@ -340,12 +340,12 @@ fn redact_line(line: &str, carry_in: Carry, out: &mut String) -> Carry {
 fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
     match carry {
         Carry::RedactUntilQuote(q) => match find_closing_quote(token, q) {
-            // The closing quote ends the value; keep it and the text after it.
-            // Characters before it are the tail of the secret and are suppressed.
+            // The closing quote ends the value. Characters before it are the tail
+            // of the secret and are suppressed; the remainder is re-processed so a
+            // further field in the same fragment is not copied out raw.
             Some(idx) => {
                 out.push(q);
-                out.push_str(&token[idx + q.len_utf8()..]);
-                Carry::None
+                redact_tail(&token[idx + q.len_utf8()..], out)
             }
             // Still inside the value: the whole token is suppressed.
             None => Carry::RedactUntilQuote(q),
@@ -381,28 +381,42 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
         out.push_str(token);
         return Carry::RedactNext;
     }
-    // key=value or key:value where the key hints at a secret. An empty value
-    // means the value is the next token.
-    for sep in ['=', ':'] {
-        if let Some(idx) = token.find(sep) {
-            let (k, v) = token.split_at(idx);
-            let value = &v[1..];
-            if hints_secret(k) {
-                if value.is_empty() {
-                    out.push_str(token);
-                    return Carry::RedactNext;
-                }
-                // A quoted value may hold spaces and span tokens.
-                if let Some(q) = opening_quote(value) {
-                    let prefix = format!("{k}{sep}");
-                    return begin_quoted_redaction(value, q, &prefix, out);
-                }
-                out.push_str(k);
-                out.push(sep);
-                out.push_str(REDACTED);
-                return Carry::None;
+    // A fragment may pack several `key:value` or `key=value` pairs with no
+    // whitespace between them, as a compact JSON log does. Work from the first
+    // separator and, after masking or passing a field, re-process the remainder
+    // so a later sensitive field is never copied out verbatim.
+    if let Some((idx, sep)) = first_separator(token) {
+        let k = &token[..idx];
+        let value = &token[idx + 1..];
+        if hints_secret(k) {
+            // An empty value means the value is the next token.
+            if value.is_empty() {
+                out.push_str(token);
+                return Carry::RedactNext;
             }
+            // A quoted value may hold spaces and span tokens or lines.
+            if let Some(q) = opening_quote(value) {
+                let prefix = format!("{k}{sep}");
+                return begin_quoted_redaction(value, q, &prefix, out);
+            }
+            // A bare value is masked up to the next structural delimiter; the
+            // remainder (further fields of the same record) is re-processed.
+            out.push_str(k);
+            out.push(sep);
+            let end = bare_value_end(value);
+            out.push_str(REDACTED);
+            return redact_tail(&value[end..], out);
         }
+        // The key is not sensitive. A URL value keeps its own userinfo handling;
+        // otherwise emit the key and separator and re-process the value, so a
+        // later sensitive field in the same fragment is still masked.
+        if let Some(redacted) = redact_url_userinfo(token) {
+            out.push_str(&redacted);
+            return Carry::None;
+        }
+        out.push_str(k);
+        out.push(sep);
+        return redact_tail(value, out);
     }
     // A bare secret-hint key word expects a separator then its value.
     if hints_secret_word(token) {
@@ -421,6 +435,35 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
     }
     out.push_str(token);
     Carry::None
+}
+
+/// Re-process the remainder of a fragment left after a field has been handled,
+/// so later fields pass through the same redaction rather than being copied raw.
+/// The tail is strictly shorter than the input, so the recursion terminates.
+fn redact_tail(tail: &str, out: &mut String) -> Carry {
+    if tail.is_empty() {
+        Carry::None
+    } else {
+        redact_token(tail, out)
+    }
+}
+
+/// The byte index and kind of the earliest `=` or `:` separator in `token`.
+fn first_separator(token: &str) -> Option<(usize, char)> {
+    let eq = token.find('=');
+    let colon = token.find(':');
+    match (eq, colon) {
+        (Some(a), Some(b)) => Some(if a < b { (a, '=') } else { (b, ':') }),
+        (Some(a), None) => Some((a, '=')),
+        (None, Some(b)) => Some((b, ':')),
+        (None, None) => None,
+    }
+}
+
+/// The byte index where a bare (unquoted) value ends: the first structural
+/// delimiter that separates it from the next field, or the end of the fragment.
+fn bare_value_end(value: &str) -> usize {
+    value.find([',', '}', ']', ')', ';']).unwrap_or(value.len())
 }
 
 /// The opening quote of `value` if it starts with one, else `None`.
@@ -443,8 +486,8 @@ fn begin_quoted_redaction(value: &str, q: char, prefix: &str, out: &mut String) 
     match find_closing_quote(after, q) {
         Some(idx) => {
             out.push(q);
-            out.push_str(&after[idx + q.len_utf8()..]);
-            Carry::None
+            // Re-process the remainder: a compact record may pack more fields.
+            redact_tail(&after[idx + q.len_utf8()..], out)
         }
         None => Carry::RedactUntilQuote(q),
     }
@@ -712,6 +755,32 @@ mod tests {
         let after = redact_secrets(r#"token="a\"b" name=plain"#);
         assert!(after.contains("token=\"«redacted»\""));
         assert!(after.contains("name=plain"));
+    }
+
+    #[test]
+    fn redaction_masks_every_sensitive_field_in_a_compact_record() {
+        // A compact JSON log packs several fields with no whitespace. Every
+        // sensitive field must be masked, not only the first, and the structure
+        // and non-sensitive values must be kept.
+        let compact = redact_secrets(r#"{"api_key":"abc","token":"def"}"#);
+        assert!(compact.contains("\"api_key\":\"«redacted»\""));
+        assert!(compact.contains("\"token\":\"«redacted»\""));
+        assert!(!compact.contains("abc"));
+        assert!(!compact.contains("def"));
+
+        // A non-sensitive field before a sensitive one keeps its value, and the
+        // sensitive field that follows in the same fragment is still masked.
+        let mixed = redact_secrets(r#"{"a":"x","password":"hunter2"}"#);
+        assert!(mixed.contains("\"a\":\"x\""));
+        assert!(mixed.contains("\"password\":\"«redacted»\""));
+        assert!(!mixed.contains("hunter2"));
+
+        // A bare sensitive value stops at the field delimiter; the following
+        // field is preserved and re-processed.
+        let bare = redact_secrets("api_key=abc,color=blue");
+        assert!(bare.contains("api_key=«redacted»"));
+        assert!(bare.contains("color=blue"));
+        assert!(!bare.contains("abc"));
     }
 
     #[test]

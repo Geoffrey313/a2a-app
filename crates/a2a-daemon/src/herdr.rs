@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -303,19 +303,11 @@ fn read_line_bounded(
         if Instant::now() >= deadline {
             return Err(HerdrError::Transport("timed out".to_string()));
         }
+        // Re-arm once per system read, at the buffer-refill boundary, then handle
+        // whatever bytes are already buffered as a block rather than per byte.
         arm(reader.get_ref(), deadline)?;
-        let mut byte = [0u8; 1];
-        match reader.read(&mut byte) {
-            Ok(0) => return Err(HerdrError::Transport("connection closed".to_string())),
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                buf.push(byte[0]);
-                if buf.len() as u64 > MAX_RESPONSE_BYTES {
-                    return Err(HerdrError::Protocol("response too large".to_string()));
-                }
-            }
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -325,6 +317,20 @@ fn read_line_bounded(
                 return Err(HerdrError::Transport("timed out".to_string()));
             }
             Err(e) => return Err(HerdrError::Transport(e.to_string())),
+        };
+        if available.is_empty() {
+            return Err(HerdrError::Transport("connection closed".to_string()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let taken = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(taken);
+        if buf.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(HerdrError::Protocol("response too large".to_string()));
         }
     }
     String::from_utf8(buf).map_err(|e| HerdrError::Protocol(e.to_string()))
@@ -559,7 +565,7 @@ impl HerdrControl for MemoryHerdr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     use std::os::unix::net::UnixListener;
     use std::thread;
 
