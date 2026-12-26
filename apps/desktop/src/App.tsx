@@ -41,6 +41,16 @@ export default function App() {
   // list until dismissed.
   const [launchIntent, setLaunchIntent] = useState<LaunchIntent | null>(null);
   const projects = useProjects(ipcGateway);
+  const reloadProjects = projects.reload;
+
+  // Reload the project list each time the Projects view opens, so a list that
+  // failed to load (for example a daemon started after the app) recovers on the
+  // next visit instead of staying stuck on the first error.
+  useEffect(() => {
+    if (view === 'projects') {
+      void reloadProjects();
+    }
+  }, [view, reloadProjects]);
 
   // A session dedicated to the local specification source, opened lazily the
   // first time the Providers view is shown. Attachment is session-scoped on the
@@ -106,7 +116,18 @@ export default function App() {
               onLaunch={projects.launch}
               onAddWorktree={projects.addWorktree}
               onRemoveWorktree={projects.removeWorktree}
-              onDelete={projects.remove}
+              onDelete={async (id) => {
+                try {
+                  await projects.remove(id);
+                  // Drop a prepared launch intent that pointed at the removed
+                  // project, so the New Flow entry does not keep a dangling id.
+                  setLaunchIntent((cur) => (cur && cur.project_id === id ? null : cur));
+                } catch {
+                  // The failure is already surfaced through projects.error; a
+                  // refused delete (for example a still-attached worktree) must
+                  // not surface as an unhandled rejection from the click.
+                }
+              }}
               onLaunchIntent={setLaunchIntent}
             />
             <NewFlowEntry intent={launchIntent} onDismiss={() => setLaunchIntent(null)} />

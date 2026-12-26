@@ -185,4 +185,121 @@ describe('App', () => {
     await waitFor(() => expect(h.listener.current).not.toBeNull());
     await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'));
   });
+
+  const DEMO_PROJECT = {
+    id: 'p1',
+    name: 'Repo One',
+    repository: '/repos/one',
+    base_branch: 'main',
+    scope: { allowed_providers: [] as string[] },
+    bindings: [] as unknown[],
+    worktrees: [] as unknown[],
+    created_at_ms: 0,
+    updated_at_ms: 0,
+  };
+
+  it('reloads the project list when Projects is reopened after a failed load', async () => {
+    let daemonUp = false;
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          return Promise.resolve([]);
+        case 'list_projects':
+          return daemonUp
+            ? Promise.resolve([DEMO_PROJECT])
+            : Promise.reject({ kind: 'transport', message: 'daemon unavailable' });
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    render(<App />);
+    // The initial load (on mount) failed; opening Projects shows the error and
+    // lists no project.
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    await screen.findByRole('alert');
+    expect(screen.queryByText('Repo One')).not.toBeInTheDocument();
+
+    // The daemon comes up; leaving and reopening Projects retries and recovers,
+    // rather than staying stuck on the first error.
+    daemonUp = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Flow' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    await screen.findByText('Repo One');
+  });
+
+  it('clears the prepared New Flow entry when its project is deleted', async () => {
+    let projects: unknown[] = [DEMO_PROJECT];
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          return Promise.resolve([]);
+        case 'list_projects':
+          return Promise.resolve(projects);
+        case 'validate_project':
+          return Promise.resolve(null);
+        case 'project_launch_intent':
+          return Promise.resolve({ project_id: 'p1', repository: '/repos/one', base_branch: 'main' });
+        case 'delete_project':
+          projects = [];
+          return Promise.resolve(null);
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    fireEvent.click(await screen.findByText('Repo One'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Validate and launch' }));
+    await screen.findByRole('region', { name: 'New flow entry' });
+
+    // Deleting the launched project empties the list and must also drop the
+    // prepared New Flow entry so it does not keep a dangling project id.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: 'New flow entry' })).not.toBeInTheDocument(),
+    );
+  });
+
+  it('keeps the app running when a project delete is refused', async () => {
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          return Promise.resolve([]);
+        case 'list_projects':
+          return Promise.resolve([DEMO_PROJECT]);
+        case 'delete_project':
+          return Promise.reject({
+            kind: 'api',
+            status: 409,
+            code: 'worktree_attached',
+            message: 'a worktree is still attached',
+          });
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    fireEvent.click(await screen.findByText('Repo One'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    // The refusal is surfaced as an error, and the project stays listed; the
+    // rejected delete does not crash the view.
+    await screen.findByText(/worktree_attached/);
+    expect(screen.getAllByText('Repo One').length).toBeGreaterThan(0);
+  });
 });

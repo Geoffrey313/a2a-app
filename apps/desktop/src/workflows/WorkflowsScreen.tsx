@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Card, Dialog, Input, Select, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
 import {
@@ -132,12 +132,21 @@ export function WorkflowsScreen() {
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [validation, setValidation] = useState<ValidationOutcome | null>(null);
 
+  // The most recently requested selection. A detail load that resolves after a
+  // newer selection was made is discarded, so a slow response for a previous
+  // template cannot overwrite the one the user now has selected.
+  const latestSelection = useRef<string | null>(null);
+
   const selectWorkflow = useCallback(async (id: string) => {
+    latestSelection.current = id;
     setValidation(null);
     setActionError(null);
     try {
-      setDetail(await getWorkflow(id));
+      const loaded = await getWorkflow(id);
+      if (latestSelection.current !== id) return;
+      setDetail(loaded);
     } catch (e) {
+      if (latestSelection.current !== id) return;
       setActionError(messageOf(e, 'failed to load the workflow'));
     }
   }, []);

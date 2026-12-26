@@ -1,12 +1,15 @@
-// Executable browser recipe for the Providers (local specification) view.
+// Executable browser recipe for the Providers (local specification) and
+// Projects views.
 //
 // It serves the production bundle in apps/desktop/dist, stubs the Tauri IPC
-// boundary in the page (so the real React view runs with no native shell), and
-// drives the actual UI through the approved parcours: resolve a disposable
-// Markdown fixture, attach it, and trigger the explicit not-found error, with
-// screenshots and assertions in Light and Dark. A final pass shows an existing
-// attachment surfaced on load. The stub honours the real IPC command contracts;
-// the binding to the real daemon is covered by the native Tauri IPC test.
+// boundary in the page (so the real React views run with no native shell), and
+// drives the actual UI through the approved parcours: for Providers, resolve a
+// disposable Markdown fixture, attach it, and trigger the explicit not-found
+// error; for Projects, show the seeded list, select a project and relay a
+// validated launch into the New Flow entry. Screenshots and assertions run in
+// Light and Dark. A final pass shows an existing attachment surfaced on load.
+// The stub honours the real IPC command contracts; the binding to the real
+// daemon is covered by the native Tauri IPC tests.
 //
 // Prerequisites: `pnpm run build` (produces dist/) and a Chromium for
 // Playwright (`pnpm exec playwright install chromium`).
@@ -117,6 +120,22 @@ function tauriStub(fixture) {
           return attached;
         case 'get_attached_spec':
           return { attached };
+        case 'list_projects':
+          return fixture.projects ?? [];
+        case 'get_project':
+          return (fixture.projects ?? []).find((p) => p.id === args.id) ?? null;
+        case 'validate_project':
+          return null;
+        case 'project_launch_intent': {
+          const project = (fixture.projects ?? []).find((p) => p.id === args.id);
+          return project
+            ? {
+                project_id: project.id,
+                repository: project.repository,
+                base_branch: project.base_branch,
+              }
+            : null;
+        }
         default:
           return null;
       }
@@ -149,6 +168,7 @@ async function main() {
     '- Source: a local Markdown file on disk.\n' +
     '- Preview is bounded to the first lines.\n';
   await writeFile(fixturePath, content, 'utf8');
+  const projectName = 'Demo Review Project';
   const fixture = {
     source: fixturePath,
     title: 'Example Local Specification',
@@ -156,6 +176,19 @@ async function main() {
     line_count: content.replace(/\n$/, '').split('\n').length,
     byte_len: Buffer.byteLength(content, 'utf8'),
     truncated: false,
+    projects: [
+      {
+        id: 'demo',
+        name: projectName,
+        repository: '/repos/demo',
+        base_branch: 'main',
+        scope: { allowed_providers: ['git-local'] },
+        bindings: [{ provider_id: 'git-local', kind: 'git' }],
+        worktrees: [],
+        created_at_ms: 0,
+        updated_at_ms: 0,
+      },
+    ],
   };
 
   const server = await serve();
@@ -211,6 +244,29 @@ async function main() {
     await expectText(seededPage.getByTestId('spec-attached'), 'Example Local Specification');
     await capture(seededPage, 'providers-attachment-on-load-light.png');
     await seeded.close();
+
+    // Projects parcours: the seeded list renders, a selected project shows its
+    // detail, and "Validate and launch" relays a prepared New Flow entry.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Projects' }).click();
+      await expectText(page.getByRole('heading', { name: 'Projects', level: 1 }), 'Projects');
+      await page.getByText(projectName).first().waitFor();
+      await capture(page, `projects-list-${colorScheme}.png`);
+
+      await page.getByText(projectName).first().click();
+      await expectText(page.getByRole('heading', { name: projectName }), projectName);
+      await page.getByRole('button', { name: 'Validate and launch' }).click();
+      await expectText(page.getByRole('region', { name: 'New flow entry' }), '/repos/demo');
+      await capture(page, `projects-launch-${colorScheme}.png`);
+      await context.close();
+    }
 
     console.log('recipe ok');
   } finally {

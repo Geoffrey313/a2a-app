@@ -257,6 +257,54 @@ describe('WorkflowsScreen', () => {
     expect(templates[1].versions).toHaveLength(1);
   });
 
+  it('ignores a slow detail load for a superseded selection', async () => {
+    templates.push({
+      id: 't2',
+      versions: [{ revision: 1, manifest: demoManifest('Demo B'), files: demoFiles(), sha: 'b-r1' }],
+    });
+    const pending: Record<string, () => void> = {};
+    let detailCalls = 0;
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'list_workflows') return Promise.resolve(templates.map(summaryOf));
+      if (cmd === 'get_workflow') {
+        const id = String(args?.id);
+        const t = templates.find((x) => x.id === id);
+        if (!t) return Promise.reject('unknown_workflow');
+        detailCalls += 1;
+        // The mount auto-select resolves at once; later loads are held so the
+        // test controls their resolution order.
+        if (detailCalls === 1) return Promise.resolve(detailOf(t));
+        return new Promise((resolve) => {
+          pending[id] = () => resolve(detailOf(t));
+        });
+      }
+      return Promise.reject(`no handler for ${cmd}`);
+    });
+
+    renderScreen();
+    const inspector = await screen.findByLabelText('Workflow detail');
+    await within(inspector).findByRole('heading', { name: 'Demo review', level: 3 });
+
+    // Select A then B; both detail loads are held.
+    await userEvent.click(screen.getByRole('button', { name: 'Select Demo review' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Select Demo B' }));
+    await waitFor(() => expect(pending.t1).toBeDefined());
+    await waitFor(() => expect(pending.t2).toBeDefined());
+
+    // B resolves first and is shown.
+    pending.t2();
+    await within(inspector).findByRole('heading', { name: 'Demo B', level: 3 });
+
+    // A resolves late: the superseded response must not replace B.
+    pending.t1();
+    await waitFor(() =>
+      expect(within(inspector).getByRole('heading', { name: 'Demo B', level: 3 })).toBeInTheDocument(),
+    );
+    expect(
+      within(inspector).queryByRole('heading', { name: 'Demo review', level: 3 }),
+    ).not.toBeInTheDocument();
+  });
+
   it('edits the auto-writeback default and stores it in a new version', async () => {
     renderScreen();
     await screen.findByLabelText('Workflow detail');
