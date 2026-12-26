@@ -1067,6 +1067,14 @@ states:
         .unwrap();
         assert_eq!(moved.state, TicketState::InProgress);
 
+        // get_ticket crosses the registered handler and reads the mutation back.
+        let fetched: Ticket = serde_json::from_value(body_json(
+            invoke(&webview, "get_ticket", json!({ "id": created.id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(fetched.id, created.id);
+        assert_eq!(fetched.state, TicketState::InProgress);
+
         let all: Vec<Ticket> = serde_json::from_value(body_json(
             invoke(&webview, "list_tickets", json!({ "runId": null })).unwrap(),
         ))

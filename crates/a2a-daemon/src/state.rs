@@ -223,14 +223,32 @@ impl AppState {
         self.inner.tickets.get(id)
     }
 
-    /// Create a ticket (mutation).
+    /// Create a ticket (mutation). The optional flow link is validated against
+    /// the flow identity this daemon serves before the store is touched.
     pub fn create_ticket(&self, input: TicketInput) -> Result<Ticket, TicketStoreError> {
+        Self::ensure_known_flow(input.run_id.as_deref())?;
         self.inner.tickets.create(input, now_ms())
     }
 
-    /// Update a ticket (mutation).
+    /// Update a ticket (mutation). A supplied flow link is validated against the
+    /// served flow identity; a blank value still detaches the ticket.
     pub fn update_ticket(&self, id: &str, patch: TicketPatch) -> Result<Ticket, TicketStoreError> {
+        Self::ensure_known_flow(patch.run_id.as_deref())?;
         self.inner.tickets.update(id, patch, now_ms())
+    }
+
+    /// Accept only a flow link this daemon serves. An absent or blank value is a
+    /// detach and is allowed; any other value must equal the served flow id.
+    fn ensure_known_flow(run_id: Option<&str>) -> Result<(), TicketStoreError> {
+        if let Some(flow) = run_id {
+            let trimmed = flow.trim();
+            if !trimmed.is_empty() && trimmed != LOCAL_FLOW_ID {
+                return Err(TicketStoreError::UnknownFlow {
+                    flow: trimmed.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Delete a ticket (mutation).

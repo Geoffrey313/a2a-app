@@ -28,20 +28,15 @@ pub const MAX_ACCEPTANCE_BYTES: usize = 4 * 1024;
 /// These are tracking states for local decomposition, not execution-scheduling
 /// states. They are deliberately separate from `crate::workflow::FlowState` so
 /// the two can never be conflated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketState {
+    #[default]
     Todo,
     InProgress,
     Blocked,
     Done,
     Cancelled,
-}
-
-impl Default for TicketState {
-    fn default() -> Self {
-        Self::Todo
-    }
 }
 
 /// A local ticket with its lifecycle state, dependencies and optional flow link.

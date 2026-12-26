@@ -1328,3 +1328,66 @@ async fn ca020_l3_ticket_attaches_to_the_flow_and_survives_reload() {
     assert_eq!(reloaded[0].run_id.as_deref(), Some(flow_id.as_str()));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// C020-01: a flow id the daemon does not serve is refused on create and on
+// update, and a refused update keeps the existing attachment.
+#[tokio::test]
+async fn ca020_flow_attachment_is_restricted_to_the_served_flow() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let flow_id = client::get_state(&client, &base).await.unwrap().flow_id;
+
+    // Creating a ticket attached to an unknown flow is a 409 unknown_flow.
+    let resp = client
+        .post(format!("{base}/api/v1/tickets"))
+        .json(&ticket_input("x", vec![], Some("unknown-flow")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 409);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("\"code\":\"unknown_flow\""));
+    // Nothing was stored.
+    assert!(client::list_tickets(&client, &base, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A ticket attached to the served flow, then an update to an unknown flow.
+    let t = client::create_ticket(&client, &base, &ticket_input("y", vec![], Some(&flow_id)))
+        .await
+        .unwrap();
+    let resp = client
+        .patch(format!("{base}/api/v1/tickets/{}", t.id))
+        .json(&TicketPatch {
+            run_id: Some("unknown-flow".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 409);
+    // The refused update left the existing attachment intact.
+    let read = client::get_ticket(&client, &base, &t.id).await.unwrap();
+    assert_eq!(read.run_id.as_deref(), Some(flow_id.as_str()));
+
+    // A blank run_id still detaches the ticket from its flow.
+    let detached = client::update_ticket(
+        &client,
+        &base,
+        &t.id,
+        &TicketPatch {
+            run_id: Some("   ".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(detached.run_id.is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}

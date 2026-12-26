@@ -1093,6 +1093,11 @@ fn ticket_store_error(e: TicketStoreError) -> Response {
             "ticket_referenced",
             &format!("ticket is still a dependency of '{by}'"),
         ),
+        TicketStoreError::UnknownFlow { flow } => error(
+            StatusCode::CONFLICT,
+            "unknown_flow",
+            &format!("no flow has the id '{flow}'"),
+        ),
         TicketStoreError::Io(err) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "persist_failed",

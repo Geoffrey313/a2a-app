@@ -679,6 +679,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     case 'create_ticket': {
       const input = args?.input as TicketInput;
       const runId = input.run_id && input.run_id.trim() !== '' ? input.run_id : null;
+      if (runId && runId !== PREVIEW_FLOW_ID) return Promise.reject(new Error('unknown_flow'));
       const created: Ticket = {
         id: `preview-${Math.random().toString(36).slice(2, 8)}`,
         title: input.title,
@@ -708,6 +709,9 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
           : patch.run_id && patch.run_id.trim() !== ''
             ? patch.run_id
             : null;
+      if (nextRunId && nextRunId !== PREVIEW_FLOW_ID) {
+        return Promise.reject(new Error('unknown_flow'));
+      }
       const updated: Ticket = {
         ...current,
         title: patch.title ?? current.title,

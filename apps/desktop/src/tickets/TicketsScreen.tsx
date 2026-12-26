@@ -24,6 +24,10 @@ const STATE_OPTIONS = (Object.keys(STATE_UI) as TicketState[]).map((s) => ({
   label: STATE_UI[s].label,
 }));
 
+// Which tickets the catalog, graph and table show: every ticket, or only those
+// attached to the current flow.
+type Scope = 'all' | 'flow';
+
 interface FormState {
   title: string;
   acceptance: string;
@@ -59,7 +63,11 @@ function dependencyLevels(tickets: Ticket[]): Map<string, number> {
 }
 
 export function TicketsScreen() {
-  const [tickets, setTickets] = useState<Ticket[]>([]);
+  // `catalog` is every ticket, the source for dependency choices and name
+  // resolution. `rows` is the scoped view the catalog/graph/table render.
+  const [catalog, setCatalog] = useState<Ticket[]>([]);
+  const [rows, setRows] = useState<Ticket[]>([]);
+  const [scope, setScope] = useState<Scope>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [flowId, setFlowId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -70,141 +78,183 @@ export function TicketsScreen() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
-  const savingRef = useRef(false);
   const [busy, setBusy] = useState(false);
+
+  // Mutations of a ticket run one at a time on this chain, so a slower response
+  // can never arrive after a later one and overwrite a confirmed state.
+  const mutationChain = useRef<Promise<unknown>>(Promise.resolve());
+  const catalogRef = useRef<Ticket[]>([]);
+  const scopeRef = useRef<Scope>('all');
+  const flowIdRef = useRef<string | null>(null);
+
+  // Load the catalog and, in flow scope, the flow's own tickets by asking the
+  // daemon for that subset (a real consultation by flow, not a local filter).
+  const reload = useCallback(async (scopeArg: Scope) => {
+    const full = await listTickets();
+    catalogRef.current = full;
+    setCatalog(full);
+    if (scopeArg === 'flow' && flowIdRef.current) {
+      setRows(await listTickets(flowIdRef.current));
+    } else {
+      setRows(full);
+    }
+  }, []);
+
+  const enqueue = useCallback((task: () => Promise<void>) => {
+    const next = mutationChain.current.then(() => task());
+    mutationChain.current = next.catch(() => undefined);
+    return next;
+  }, []);
 
   useEffect(() => {
     let active = true;
-    (async () => {
+    enqueue(async () => {
       try {
-        const list = await listTickets();
-        if (!active) return;
-        setTickets(list);
-        setSelectedId((current) => current ?? list[0]?.id ?? null);
-        // The flow identity is a convenience for attachment; a daemon that
-        // cannot report it (e.g. a bare browser preview) just disables attach.
+        // The flow identity is a convenience for attachment and the flow scope;
+        // a daemon that cannot report it (a bare browser preview) disables both.
         try {
           const view = await getState();
-          if (active) setFlowId(view.flow_id);
+          if (active) {
+            flowIdRef.current = view.flow_id;
+            setFlowId(view.flow_id);
+          }
         } catch {
-          /* attach stays disabled */
+          /* attach and flow scope stay unavailable */
         }
+        await reload('all');
+        if (active) setSelectedId((cur) => cur ?? catalogRef.current[0]?.id ?? null);
       } catch (e) {
         if (active) setLoadError(describeError(e));
       } finally {
         if (active) setLoading(false);
       }
-    })();
+    });
     return () => {
       active = false;
     };
-  }, []);
+  }, [enqueue, reload]);
 
   const selected = useMemo(
-    () => tickets.find((t) => t.id === selectedId) ?? null,
-    [tickets, selectedId],
+    () => catalog.find((t) => t.id === selectedId) ?? null,
+    [catalog, selectedId],
   );
-  const levels = useMemo(() => dependencyLevels(tickets), [tickets]);
+  const levels = useMemo(() => dependencyLevels(rows), [rows]);
   const titleOf = useCallback(
-    (id: string) => tickets.find((t) => t.id === id)?.title ?? id,
-    [tickets],
+    (id: string) => catalog.find((t) => t.id === id)?.title ?? id,
+    [catalog],
   );
 
   // The prerequisite columns of the dependency graph, lowest level first.
   const columns = useMemo(() => {
-    const maxLevel = tickets.reduce((m, t) => Math.max(m, levels.get(t.id) ?? 0), 0);
+    const maxLevel = rows.reduce((m, t) => Math.max(m, levels.get(t.id) ?? 0), 0);
     return Array.from({ length: maxLevel + 1 }, (_, lvl) =>
-      tickets.filter((t) => (levels.get(t.id) ?? 0) === lvl),
+      rows.filter((t) => (levels.get(t.id) ?? 0) === lvl),
     );
-  }, [tickets, levels]);
+  }, [rows, levels]);
 
-  const replace = (updated: Ticket) =>
-    setTickets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+  const changeScope = useCallback(
+    (next: Scope) => {
+      scopeRef.current = next;
+      setScope(next);
+      void enqueue(() => reload(next));
+    },
+    [enqueue, reload],
+  );
 
-  const create = useCallback(async () => {
-    if (savingRef.current) return;
-    savingRef.current = true;
-    setBusy(true);
-    try {
-      const input: TicketInput = {
-        title: form.title,
-        acceptance: form.acceptance,
-        deps: form.deps,
-        run_id: form.attach ? flowId : null,
-      };
-      setFormError(null);
-      let created: Ticket;
-      try {
-        created = await createTicket(input);
-      } catch (e) {
-        setFormError(describeError(e));
-        return;
-      }
-      setTickets((prev) => [...prev, created]);
-      setSelectedId(created.id);
-      setDialogOpen(false);
-    } finally {
-      savingRef.current = false;
-      setBusy(false);
-    }
-  }, [form, flowId]);
-
-  const changeState = useCallback(async (id: string, state: TicketState) => {
-    setActionError(null);
-    try {
-      replace(await updateTicket(id, { state }));
-    } catch (e) {
-      setActionError({ id, message: describeError(e) });
-    }
-  }, []);
-
-  const toggleDep = useCallback(
-    async (id: string, dep: string) => {
-      const current = tickets.find((t) => t.id === id);
-      if (!current || busy) return;
-      const next = current.deps.includes(dep)
-        ? current.deps.filter((d) => d !== dep)
-        : [...current.deps, dep];
+  const create = useCallback(() => {
+    void enqueue(async () => {
       setBusy(true);
-      setActionError(null);
       try {
-        replace(await updateTicket(id, { deps: next }));
-      } catch (e) {
-        // A refused edit (e.g. a cycle) keeps the stored dependencies; surface
-        // the daemon's reason against this ticket.
-        setActionError({
-          id,
-          message: describeError(e),
-        });
+        const input: TicketInput = {
+          title: form.title,
+          acceptance: form.acceptance,
+          deps: form.deps,
+          run_id: form.attach ? flowIdRef.current : null,
+        };
+        setFormError(null);
+        let created: Ticket;
+        try {
+          created = await createTicket(input);
+        } catch (e) {
+          setFormError(describeError(e));
+          return;
+        }
+        setSelectedId(created.id);
+        setDialogOpen(false);
+        await reload(scopeRef.current);
       } finally {
         setBusy(false);
       }
+    });
+  }, [enqueue, reload, form]);
+
+  const changeState = useCallback(
+    (id: string, state: TicketState) => {
+      void enqueue(async () => {
+        setActionError(null);
+        try {
+          await updateTicket(id, { state });
+          await reload(scopeRef.current);
+        } catch (e) {
+          setActionError({ id, message: describeError(e) });
+        }
+      });
     },
-    [tickets, busy],
+    [enqueue, reload],
+  );
+
+  const toggleDep = useCallback(
+    (id: string, dep: string) => {
+      void enqueue(async () => {
+        const current = catalogRef.current.find((t) => t.id === id);
+        if (!current) return;
+        const next = current.deps.includes(dep)
+          ? current.deps.filter((d) => d !== dep)
+          : [...current.deps, dep];
+        setActionError(null);
+        try {
+          await updateTicket(id, { deps: next });
+          await reload(scopeRef.current);
+        } catch (e) {
+          // A refused edit (e.g. a cycle) keeps the stored dependencies; surface
+          // the daemon's reason against this ticket.
+          setActionError({ id, message: describeError(e) });
+        }
+      });
+    },
+    [enqueue, reload],
   );
 
   const toggleAttach = useCallback(
-    async (id: string, attach: boolean) => {
-      setActionError(null);
-      try {
-        replace(await updateTicket(id, { run_id: attach ? flowId : '' }));
-      } catch (e) {
-        setActionError({ id, message: describeError(e) });
-      }
+    (id: string, attach: boolean) => {
+      void enqueue(async () => {
+        setActionError(null);
+        try {
+          await updateTicket(id, { run_id: attach ? flowIdRef.current : '' });
+          await reload(scopeRef.current);
+        } catch (e) {
+          setActionError({ id, message: describeError(e) });
+        }
+      });
     },
-    [flowId],
+    [enqueue, reload],
   );
 
-  const remove = useCallback(async (id: string) => {
-    setActionError(null);
-    try {
-      await deleteTicket(id);
-      setTickets((prev) => prev.filter((t) => t.id !== id));
-      setSelectedId((cur) => (cur === id ? null : cur));
-    } catch (e) {
-      setActionError({ id, message: describeError(e) });
-    }
-  }, []);
+  const remove = useCallback(
+    (id: string) => {
+      void enqueue(async () => {
+        setActionError(null);
+        try {
+          await deleteTicket(id);
+          setSelectedId((cur) => (cur === id ? null : cur));
+          await reload(scopeRef.current);
+        } catch (e) {
+          setActionError({ id, message: describeError(e) });
+        }
+      });
+    },
+    [enqueue, reload],
+  );
 
   if (loadError) {
     return (
@@ -221,6 +271,8 @@ export function TicketsScreen() {
     setFormError(null);
     setDialogOpen(true);
   };
+
+  const otherTickets = catalog.filter((t) => t.id !== selected?.id);
 
   return (
     <div className={styles.screen}>
@@ -244,11 +296,24 @@ export function TicketsScreen() {
 
       <div className={styles.layout}>
         <Card header="Catalog" loading={loading}>
+          {flowId && (
+            <Select
+              label="Show"
+              value={scope}
+              options={[
+                { value: 'all', label: 'All tickets' },
+                { value: 'flow', label: `Attached to flow ${flowId}` },
+              ]}
+              onChange={(e) => changeScope(e.target.value as Scope)}
+            />
+          )}
           <ul className={styles.list} aria-label="Tickets catalog">
-            {tickets.length === 0 ? (
-              <li className={styles.muted}>No tickets yet.</li>
+            {rows.length === 0 ? (
+              <li className={styles.muted}>
+                {scope === 'flow' ? 'No tickets attached to this flow.' : 'No tickets yet.'}
+              </li>
             ) : (
-              tickets.map((t) => (
+              rows.map((t) => (
                 <li key={t.id}>
                   <button
                     type="button"
@@ -271,7 +336,7 @@ export function TicketsScreen() {
         <div className={styles.main}>
           <section aria-label="Dependency graph" className={styles.graph}>
             <h3 className={styles.subheading}>Dependency graph</h3>
-            {tickets.length === 0 ? (
+            {rows.length === 0 ? (
               <p className={styles.muted}>No tickets to graph.</p>
             ) : (
               <div className={styles.dag}>
@@ -311,7 +376,7 @@ export function TicketsScreen() {
               },
               { key: 'proof', header: 'Proof', render: (t) => t.acceptance || '—' },
             ]}
-            rows={tickets}
+            rows={rows}
             getRowId={(t) => t.id}
             loading={loading}
             emptyText="No tickets yet."
@@ -328,7 +393,7 @@ export function TicketsScreen() {
                       label="State"
                       value={selected.state}
                       options={STATE_OPTIONS}
-                      onChange={(e) => void changeState(selected.id, e.target.value as TicketState)}
+                      onChange={(e) => changeState(selected.id, e.target.value as TicketState)}
                     />
                   </dd>
                   <dt>Criterion</dt>
@@ -341,7 +406,7 @@ export function TicketsScreen() {
                         <input
                           type="checkbox"
                           checked={selected.run_id === flowId}
-                          onChange={(e) => void toggleAttach(selected.id, e.target.checked)}
+                          onChange={(e) => toggleAttach(selected.id, e.target.checked)}
                         />
                         Attach to flow {flowId}
                       </label>
@@ -351,27 +416,24 @@ export function TicketsScreen() {
 
                 <fieldset className={styles.deps}>
                   <legend className={styles.legend}>Dependencies</legend>
-                  {tickets.filter((t) => t.id !== selected.id).length === 0 ? (
+                  {otherTickets.length === 0 ? (
                     <p className={styles.muted}>No other tickets to depend on.</p>
                   ) : (
-                    tickets
-                      .filter((t) => t.id !== selected.id)
-                      .map((t) => (
-                        <label key={t.id} className={styles.depRow}>
-                          <input
-                            type="checkbox"
-                            checked={selected.deps.includes(t.id)}
-                            disabled={busy}
-                            onChange={() => void toggleDep(selected.id, t.id)}
-                          />
-                          {t.title}
-                        </label>
-                      ))
+                    otherTickets.map((t) => (
+                      <label key={t.id} className={styles.depRow}>
+                        <input
+                          type="checkbox"
+                          checked={selected.deps.includes(t.id)}
+                          onChange={() => toggleDep(selected.id, t.id)}
+                        />
+                        {t.title}
+                      </label>
+                    ))
                   )}
                 </fieldset>
 
                 <div className={styles.actions}>
-                  <Button variant="danger" onClick={() => void remove(selected.id)}>
+                  <Button variant="danger" onClick={() => remove(selected.id)}>
                     Delete ticket
                   </Button>
                 </div>
@@ -397,10 +459,10 @@ export function TicketsScreen() {
             value={form.acceptance}
             onChange={(e) => setForm((f) => ({ ...f, acceptance: e.target.value }))}
           />
-          {tickets.length > 0 && (
+          {catalog.length > 0 && (
             <fieldset className={styles.deps}>
               <legend className={styles.legend}>Depends on</legend>
-              {tickets.map((t) => (
+              {catalog.map((t) => (
                 <label key={t.id} className={styles.depRow}>
                   <input
                     type="checkbox"
@@ -438,7 +500,7 @@ export function TicketsScreen() {
             <Button variant="default" onClick={() => setDialogOpen(false)}>
               Cancel
             </Button>
-            <Button variant="primary" disabled={busy} onClick={() => void create()}>
+            <Button variant="primary" disabled={busy} onClick={() => create()}>
               Create
             </Button>
           </div>

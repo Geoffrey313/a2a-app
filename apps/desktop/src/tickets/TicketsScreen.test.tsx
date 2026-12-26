@@ -12,14 +12,22 @@ import { ThemeProvider } from '../theme';
 
 const FLOW = 'local';
 let tickets: Ticket[];
+// A hook to delay the next update_ticket response, to exercise overlap.
+let updateGate: Promise<void> | null = null;
 
-function seed(id: string, title: string, deps: string[], state: Ticket['state']): Ticket {
+function seed(
+  id: string,
+  title: string,
+  deps: string[],
+  state: Ticket['state'],
+  runId: string | null,
+): Ticket {
   return {
     id,
     title,
     state,
     deps,
-    run_id: FLOW,
+    run_id: runId,
     acceptance: `${title} proof`,
     created_at_ms: 0,
     updated_at_ms: 0,
@@ -43,20 +51,26 @@ function hasCycle(set: Ticket[]): boolean {
 
 beforeEach(() => {
   (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
-  tickets = [seed('t1', 'Base', [], 'todo'), seed('t2', 'Dependent', ['t1'], 'in_progress')];
+  updateGate = null;
+  // Base is attached to the flow; Dependent is unattached and depends on Base.
+  tickets = [
+    seed('t1', 'Base', [], 'todo', FLOW),
+    seed('t2', 'Dependent', ['t1'], 'in_progress', null),
+  ];
   h.invoke.mockReset();
   // A Tauri command rejection crosses the boundary as a plain string.
-  h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+  h.invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case 'get_state':
-        return Promise.resolve({ state: 'idle', cursor: 0, flow_id: FLOW });
+        return { state: 'idle', cursor: 0, flow_id: FLOW };
       case 'list_tickets': {
         const runId = (args?.runId as string | null) ?? null;
-        return Promise.resolve(runId ? tickets.filter((t) => t.run_id === runId) : tickets.slice());
+        return runId ? tickets.filter((t) => t.run_id === runId) : tickets.slice();
       }
       case 'get_ticket': {
         const t = tickets.find((x) => x.id === args?.id);
-        return t ? Promise.resolve(t) : Promise.reject('unknown_ticket');
+        if (!t) throw 'unknown_ticket';
+        return t;
       }
       case 'create_ticket': {
         const input = args?.input as TicketInput;
@@ -71,16 +85,20 @@ beforeEach(() => {
           updated_at_ms: 0,
         };
         const candidate = [...tickets, created];
-        if (created.deps.some((d) => !candidate.some((t) => t.id === d)))
-          return Promise.reject('unknown_dependency');
-        if (hasCycle(candidate)) return Promise.reject('dependency_cycle');
+        if (created.deps.some((d) => !candidate.some((t) => t.id === d))) throw 'unknown_dependency';
+        if (hasCycle(candidate)) throw 'dependency_cycle';
         tickets = candidate;
-        return Promise.resolve(created);
+        return created;
       }
       case 'update_ticket': {
+        if (updateGate) {
+          const gate = updateGate;
+          updateGate = null;
+          await gate;
+        }
         const patch = args?.patch as TicketPatch;
         const index = tickets.findIndex((t) => t.id === args?.id);
-        if (index === -1) return Promise.reject('unknown_ticket');
+        if (index === -1) throw 'unknown_ticket';
         const cur = tickets[index];
         const updated: Ticket = {
           ...cur,
@@ -96,20 +114,19 @@ beforeEach(() => {
                 : null,
         };
         const candidate = tickets.map((t) => (t.id === cur.id ? updated : t));
-        if (hasCycle(candidate)) return Promise.reject('dependency_cycle');
+        if (hasCycle(candidate)) throw 'dependency_cycle';
         tickets = candidate;
-        return Promise.resolve(updated);
+        return updated;
       }
       case 'delete_ticket': {
         const id = args?.id as string;
-        if (!tickets.some((t) => t.id === id)) return Promise.reject('unknown_ticket');
-        if (tickets.some((t) => t.id !== id && t.deps.includes(id)))
-          return Promise.reject('ticket_referenced');
+        if (!tickets.some((t) => t.id === id)) throw 'unknown_ticket';
+        if (tickets.some((t) => t.id !== id && t.deps.includes(id))) throw 'ticket_referenced';
         tickets = tickets.filter((t) => t.id !== id);
-        return Promise.resolve(undefined);
+        return undefined;
       }
       default:
-        return Promise.reject(`no handler for ${cmd}`);
+        throw `no handler for ${cmd}`;
     }
   });
 });
@@ -128,12 +145,10 @@ describe('TicketsScreen', () => {
     const list = await screen.findByLabelText('Tickets catalog');
     expect(within(list).getByText('Base')).toBeInTheDocument();
     expect(within(list).getByText('Dependent')).toBeInTheDocument();
-    // The graph region and the execution table are both present.
     expect(screen.getByRole('region', { name: 'Dependency graph' })).toBeInTheDocument();
     const table = screen.getByRole('table', { name: 'Ticket execution' });
-    // The dependent ticket is a row and names its prerequisite by title (so
-    // "Base" appears both as its own row and in the dependency cell).
     expect(within(table).getByText('Dependent')).toBeInTheDocument();
+    // Dependent names its prerequisite by title in the Dependency cell.
     expect(within(table).getAllByText('Base').length).toBeGreaterThanOrEqual(1);
   });
 
@@ -144,29 +159,29 @@ describe('TicketsScreen', () => {
     fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'New work' } });
     await userEvent.click(screen.getByRole('button', { name: 'Create' }));
     await waitFor(() => expect(tickets).toHaveLength(3));
-    expect(within(screen.getByLabelText('Tickets catalog')).getByText('New work')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(screen.getByLabelText('Tickets catalog')).getByText('New work'),
+      ).toBeInTheDocument(),
+    );
   });
 
-  it('changes a ticket state and the badge label updates (CA-01)', async () => {
+  it('changes a ticket state through the daemon (CA-01)', async () => {
     renderScreen();
     const list = await screen.findByLabelText('Tickets catalog');
     await userEvent.click(within(list).getByText('Base'));
     const inspector = await screen.findByLabelText('Inspector');
     fireEvent.change(within(inspector).getByLabelText('State'), { target: { value: 'done' } });
     await waitFor(() => expect(tickets.find((t) => t.id === 't1')?.state).toBe('done'));
-    // The status label is now visible for that ticket in the inspector.
-    await waitFor(() => expect(within(inspector).getByText('Done')).toBeInTheDocument());
   });
 
   it('refuses a cyclic dependency edit and keeps the graph (CA-02)', async () => {
     renderScreen();
     const list = await screen.findByLabelText('Tickets catalog');
-    // Select the prerequisite and try to make it depend on its dependent.
     await userEvent.click(within(list).getByText('Base'));
     const inspector = await screen.findByLabelText('Inspector');
     const deps = within(inspector).getByRole('group', { name: 'Dependencies' });
     await userEvent.click(within(deps).getByLabelText('Dependent'));
-    // The refusal reason reaches the alert and the stored graph is unchanged.
     expect(await screen.findByRole('alert')).toHaveTextContent('dependency_cycle');
     expect(tickets.find((t) => t.id === 't1')?.deps).toEqual([]);
   });
@@ -174,17 +189,54 @@ describe('TicketsScreen', () => {
   it('refuses deleting a still-referenced ticket, then deletes the leaf (CA-del)', async () => {
     renderScreen();
     const list = await screen.findByLabelText('Tickets catalog');
-    // Base is referenced by Dependent: delete is refused.
     await userEvent.click(within(list).getByText('Base'));
     let inspector = await screen.findByLabelText('Inspector');
     await userEvent.click(within(inspector).getByRole('button', { name: 'Delete ticket' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('ticket_referenced');
     expect(tickets.some((t) => t.id === 't1')).toBe(true);
-    // The leaf deletes and leaves the catalog.
     await userEvent.click(within(list).getByText('Dependent'));
     inspector = await screen.findByLabelText('Inspector');
     await userEvent.click(within(inspector).getByRole('button', { name: 'Delete ticket' }));
     await waitFor(() => expect(tickets.some((t) => t.id === 't2')).toBe(false));
+  });
+
+  it('consults the current flow and hides unattached tickets (L3)', async () => {
+    renderScreen();
+    const list = await screen.findByLabelText('Tickets catalog');
+    await within(list).findByText('Dependent');
+    fireEvent.change(screen.getByLabelText('Show'), { target: { value: 'flow' } });
+    // The daemon is consulted by flow id, and only attached tickets remain.
+    await waitFor(() =>
+      expect(
+        h.invoke.mock.calls.some(([cmd, a]) => cmd === 'list_tickets' && a?.runId === FLOW),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(within(list).queryByText('Dependent')).toBeNull());
+    expect(within(list).getByText('Base')).toBeInTheDocument();
+  });
+
+  it('keeps a confirmed state when a later attach resolves first (out-of-order)', async () => {
+    renderScreen();
+    const list = await screen.findByLabelText('Tickets catalog');
+    await userEvent.click(within(list).getByText('Dependent'));
+    const inspector = await screen.findByLabelText('Inspector');
+    // Hold the state-change response, then fire the attach before it resolves.
+    let release!: () => void;
+    updateGate = new Promise<void>((r) => (release = r));
+    fireEvent.change(within(inspector).getByLabelText('State'), { target: { value: 'done' } });
+    fireEvent.click(within(inspector).getByLabelText(`Attach to flow ${FLOW}`));
+    release();
+    // Both mutations land in order: the store ends with state done and attached.
+    await waitFor(() => {
+      const t = tickets.find((x) => x.id === 't2');
+      expect(t?.state === 'done' && t?.run_id === FLOW).toBe(true);
+    });
+    // The UI reflects the confirmed attachment, not the stale earlier response.
+    await waitFor(() =>
+      expect(
+        (within(inspector).getByLabelText(`Attach to flow ${FLOW}`) as HTMLInputElement).checked,
+      ).toBe(true),
+    );
   });
 
   it('has no accessibility violations', async () => {

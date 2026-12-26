@@ -65,6 +65,9 @@ pub enum StoreError {
     Invalid(TicketError),
     /// The ticket is still a dependency of another ticket and was not deleted.
     Referenced { by: String },
+    /// The `run_id` names a flow the daemon does not serve; the mutation is
+    /// refused so a ticket is never attached to a non-existent flow.
+    UnknownFlow { flow: String },
     /// The candidate state could not be persisted; memory is unchanged.
     Io(io::Error),
 }
