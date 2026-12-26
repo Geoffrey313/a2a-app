@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, BookOpen, Cpu, FileText, FolderGit2, Workflow } from 'lucide-react';
+import { Activity, BookOpen, Cpu, FileText, FolderGit2, TicketCheck, Workflow } from 'lucide-react';
 import { APP_NAME } from './appInfo';
 import { AppShell, Sidebar, TopBar, InspectorPanel } from './shell';
 import type { SidebarGroup } from './shell';
@@ -8,6 +8,7 @@ import { FlowView } from './flow/FlowView';
 import { AgentsScreen } from './agents/AgentsScreen';
 import { SkillsScreen } from './skills/SkillsScreen';
 import { WorkflowsScreen } from './workflows/WorkflowsScreen';
+import { TicketsScreen } from './tickets/TicketsScreen';
 import { ProjectsView } from './projects/ProjectsView';
 import { NewFlowEntry } from './projects/NewFlowEntry';
 import { useProjects } from './projects/useProjects';
@@ -17,7 +18,7 @@ import { SpecSourcePanel, SpecInspectorBody } from './Providers';
 import { useSpecSource } from './useSpecSource';
 import { openSession } from './api/ipc';
 
-type View = 'flow' | 'agents' | 'skills' | 'projects' | 'providers' | 'workflows';
+type View = 'flow' | 'agents' | 'skills' | 'projects' | 'providers' | 'workflows' | 'tickets';
 
 const NAV: SidebarGroup[] = [
   {
@@ -27,6 +28,7 @@ const NAV: SidebarGroup[] = [
       { id: 'agents', label: 'Agents', icon: <Cpu size={15} /> },
       { id: 'skills', label: 'Skills', icon: <BookOpen size={15} /> },
       { id: 'workflows', label: 'Workflows', icon: <Workflow size={15} /> },
+      { id: 'tickets', label: 'Tickets', icon: <TicketCheck size={15} /> },
       { id: 'projects', label: 'Projects', icon: <FolderGit2 size={15} /> },
       { id: 'providers', label: 'Providers', icon: <FileText size={15} /> },
     ],
@@ -110,6 +112,7 @@ export default function App() {
         {view === 'agents' && <AgentsScreen />}
         {view === 'skills' && <SkillsScreen />}
         {view === 'workflows' && <WorkflowsScreen />}
+        {view === 'tickets' && <TicketsScreen />}
         {view === 'projects' && (
           <>
             <ProjectsView

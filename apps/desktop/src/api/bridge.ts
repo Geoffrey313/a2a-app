@@ -18,6 +18,10 @@ import type {
   SkillInput,
   SkillSummary,
   SkillValidation,
+  StateView,
+  Ticket,
+  TicketInput,
+  TicketPatch,
   ValidationOutcome,
   WorkflowBodyRequest,
   WorkflowDetail,
@@ -97,6 +101,7 @@ export function resetDevFixtures(): void {
   ];
   fixtureRoles = { implementer: 'preview-codex' };
   fixtureWorkflows = freshWorkflowFixtures();
+  fixtureTickets = freshTicketFixtures();
 }
 
 /** Evaluate a fixture profile with the same precedence as the daemon. */
@@ -267,6 +272,56 @@ function freshWorkflowFixtures(): FixtureTemplate[] {
 }
 
 let fixtureWorkflows: FixtureTemplate[] = freshWorkflowFixtures();
+
+// --- Local ticket tracker preview fixtures ---
+
+// Stable identity of the single flow the preview reports, mirroring the daemon.
+const PREVIEW_FLOW_ID = 'local';
+
+function freshTicketFixtures(): Ticket[] {
+  return [
+    {
+      id: 'preview-t1',
+      title: 'Local ticket store',
+      state: 'done',
+      deps: [],
+      run_id: PREVIEW_FLOW_ID,
+      acceptance: 'A ticket is created and reopened.',
+      created_at_ms: 0,
+      updated_at_ms: 0,
+    },
+    {
+      id: 'preview-t2',
+      title: 'Dependency graph',
+      state: 'in_progress',
+      deps: ['preview-t1'],
+      run_id: PREVIEW_FLOW_ID,
+      acceptance: 'A cyclic dependency is refused.',
+      created_at_ms: 0,
+      updated_at_ms: 0,
+    },
+  ];
+}
+
+let fixtureTickets: Ticket[] = freshTicketFixtures();
+
+// Preview-side cycle detection, mirroring the daemon so a refused edit shows
+// the same reason. Returns the offending ticket id, or null when acyclic.
+function previewCycle(tickets: Ticket[]): boolean {
+  const byId = new Map(tickets.map((t) => [t.id, t]));
+  const mark = new Map<string, number>(); // 1 = on path, 2 = done
+  const visit = (id: string): boolean => {
+    if (mark.get(id) === 1) return true;
+    if (mark.get(id) === 2) return false;
+    mark.set(id, 1);
+    for (const dep of byId.get(id)?.deps ?? []) {
+      if (visit(dep)) return true;
+    }
+    mark.set(id, 2);
+    return false;
+  };
+  return tickets.some((t) => visit(t.id));
+}
 
 function paramDefault(manifest: WorkflowManifest, key: string): string | undefined {
   const value = manifest.parameters?.[key]?.default;
@@ -604,6 +659,84 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         ? { valid: false, message: problem }
         : { valid: true };
       return Promise.resolve(outcome as unknown as T);
+    }
+    case 'get_state':
+      return Promise.resolve({
+        state: 'idle',
+        cursor: 0,
+        flow_id: PREVIEW_FLOW_ID,
+      } as StateView as unknown as T);
+    case 'list_tickets': {
+      const runId = (args?.runId as string | null) ?? null;
+      const rows = runId ? fixtureTickets.filter((t) => t.run_id === runId) : fixtureTickets;
+      return Promise.resolve(rows.slice() as unknown as T);
+    }
+    case 'get_ticket': {
+      const t = fixtureTickets.find((x) => x.id === (args?.id as string));
+      if (!t) return Promise.reject(new Error('unknown_ticket'));
+      return Promise.resolve(t as unknown as T);
+    }
+    case 'create_ticket': {
+      const input = args?.input as TicketInput;
+      const runId = input.run_id && input.run_id.trim() !== '' ? input.run_id.trim() : null;
+      if (runId && runId !== PREVIEW_FLOW_ID) return Promise.reject(new Error('unknown_flow'));
+      const created: Ticket = {
+        id: `preview-${Math.random().toString(36).slice(2, 8)}`,
+        title: input.title,
+        state: input.state ?? 'todo',
+        deps: input.deps ?? [],
+        run_id: runId,
+        acceptance: input.acceptance ?? '',
+        created_at_ms: 0,
+        updated_at_ms: 0,
+      };
+      const candidate = [...fixtureTickets, created];
+      const unknown = created.deps.find((d) => !candidate.some((t) => t.id === d));
+      if (unknown) return Promise.reject(new Error('unknown_dependency'));
+      if (previewCycle(candidate)) return Promise.reject(new Error('dependency_cycle'));
+      fixtureTickets = candidate;
+      return Promise.resolve(created as unknown as T);
+    }
+    case 'update_ticket': {
+      const id = args?.id as string;
+      const patch = args?.patch as TicketPatch;
+      const index = fixtureTickets.findIndex((t) => t.id === id);
+      if (index === -1) return Promise.reject(new Error('unknown_ticket'));
+      const current = fixtureTickets[index];
+      const nextRunId =
+        patch.run_id === undefined
+          ? current.run_id
+          : patch.run_id && patch.run_id.trim() !== ''
+            ? patch.run_id.trim()
+            : null;
+      if (nextRunId && nextRunId !== PREVIEW_FLOW_ID) {
+        return Promise.reject(new Error('unknown_flow'));
+      }
+      const updated: Ticket = {
+        ...current,
+        title: patch.title ?? current.title,
+        state: patch.state ?? current.state,
+        deps: patch.deps ?? current.deps,
+        acceptance: patch.acceptance ?? current.acceptance,
+        run_id: nextRunId,
+      };
+      const candidate = fixtureTickets.map((t) => (t.id === id ? updated : t));
+      const unknown = updated.deps.find((d) => !candidate.some((t) => t.id === d));
+      if (unknown) return Promise.reject(new Error('unknown_dependency'));
+      if (previewCycle(candidate)) return Promise.reject(new Error('dependency_cycle'));
+      fixtureTickets = candidate;
+      return Promise.resolve(updated as unknown as T);
+    }
+    case 'delete_ticket': {
+      const id = args?.id as string;
+      if (!fixtureTickets.some((t) => t.id === id)) {
+        return Promise.reject(new Error('unknown_ticket'));
+      }
+      if (fixtureTickets.some((t) => t.id !== id && t.deps.includes(id))) {
+        return Promise.reject(new Error('ticket_referenced'));
+      }
+      fixtureTickets = fixtureTickets.filter((t) => t.id !== id);
+      return Promise.resolve(undefined as unknown as T);
     }
     default:
       return Promise.reject(new Error(`no preview fixture for command ${cmd}`));

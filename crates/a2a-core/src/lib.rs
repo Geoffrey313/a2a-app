@@ -7,6 +7,7 @@ pub mod projects;
 pub mod skills;
 pub mod spec;
 pub mod templates;
+pub mod tickets;
 pub mod workflow;
 
 /// Display name of the application, used by the CLI and the daemon.

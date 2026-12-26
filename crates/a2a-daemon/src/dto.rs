@@ -27,6 +27,8 @@ pub struct SessionHandshake {
 pub struct StateView {
     pub state: FlowState,
     pub cursor: u64,
+    /// Stable identity of the flow a ticket can be attached to and listed by.
+    pub flow_id: String,
 }
 
 /// A command submission body.

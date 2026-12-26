@@ -19,6 +19,7 @@ use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
 use a2a_core::skills::SkillValidation;
+use a2a_core::tickets::Ticket;
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
@@ -28,6 +29,7 @@ use a2a_daemon::dto::{
     WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
 };
 use a2a_daemon::skills_store::SkillInput;
+use a2a_daemon::tickets_store::{TicketInput, TicketPatch};
 use reqwest::Client;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -446,6 +448,51 @@ async fn add_workflow_version(
 }
 
 #[tauri::command]
+async fn list_tickets(
+    state: State<'_, DesktopState>,
+    run_id: Option<String>,
+) -> Result<Vec<Ticket>, String> {
+    client::list_tickets(&state.client, &state.base, run_id.as_deref())
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_ticket(state: State<'_, DesktopState>, id: String) -> Result<Ticket, String> {
+    client::get_ticket(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn create_ticket(
+    state: State<'_, DesktopState>,
+    input: TicketInput,
+) -> Result<Ticket, String> {
+    client::create_ticket(&state.client, &state.base, &input)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn update_ticket(
+    state: State<'_, DesktopState>,
+    id: String,
+    patch: TicketPatch,
+) -> Result<Ticket, String> {
+    client::update_ticket(&state.client, &state.base, &id, &patch)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn delete_ticket(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
+    client::delete_ticket(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
 async fn validate_workflow(
     state: State<'_, DesktopState>,
     id: String,
@@ -513,7 +560,12 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             validate_project,
             project_launch_intent,
             add_worktree,
-            remove_worktree
+            remove_worktree,
+            list_tickets,
+            get_ticket,
+            create_ticket,
+            update_ticket,
+            delete_ticket
         ])
 }
 
@@ -958,5 +1010,93 @@ states:
         ))
         .unwrap();
         assert_eq!(read_back.revision, 2);
+    }
+
+    // The ticket IPC commands reach the daemon across the real wire: create,
+    // state change, dependency read, list, a refused cycle and delete all drive
+    // the router and its store through the registered commands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipc_ticket_commands_crud_through_the_daemon() {
+        use a2a_core::tickets::{Ticket, TicketState};
+
+        let base = spawn_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        // create reaches the store and assigns an id, defaulting to Todo.
+        let created: Ticket = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "create_ticket",
+                json!({ "input": { "title": "base" } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(created.state, TicketState::Todo);
+
+        // a dependent ticket records and exposes its prerequisite.
+        let dep: Ticket = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "create_ticket",
+                json!({ "input": { "title": "dependent", "deps": [created.id] } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(dep.deps, vec![created.id.clone()]);
+
+        // a state change crosses the boundary and is read back.
+        let moved: Ticket = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "update_ticket",
+                json!({ "id": created.id, "patch": { "state": "in_progress" } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(moved.state, TicketState::InProgress);
+
+        // get_ticket crosses the registered handler and reads the mutation back.
+        let fetched: Ticket = serde_json::from_value(body_json(
+            invoke(&webview, "get_ticket", json!({ "id": created.id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(fetched.id, created.id);
+        assert_eq!(fetched.state, TicketState::InProgress);
+
+        let all: Vec<Ticket> = serde_json::from_value(body_json(
+            invoke(&webview, "list_tickets", json!({ "runId": null })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(all.len(), 2);
+
+        // a cyclic update is refused through the IPC error channel.
+        let refusal = invoke(
+            &webview,
+            "update_ticket",
+            json!({ "id": created.id, "patch": { "deps": [dep.id] } }),
+        )
+        .unwrap_err();
+        assert!(refusal.to_string().contains("dependency_cycle"));
+
+        // delete the leaf, then the base; the store ends empty.
+        invoke(&webview, "delete_ticket", json!({ "id": dep.id })).unwrap();
+        invoke(&webview, "delete_ticket", json!({ "id": created.id })).unwrap();
+        let empty: Vec<Ticket> = serde_json::from_value(body_json(
+            invoke(&webview, "list_tickets", json!({ "runId": null })).unwrap(),
+        ))
+        .unwrap();
+        assert!(empty.is_empty());
     }
 }

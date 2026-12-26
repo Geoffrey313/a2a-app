@@ -16,7 +16,7 @@
 //
 // Output directory: $US006_EVIDENCE_DIR, else apps/desktop/e2e/.evidence.
 
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -81,6 +81,24 @@ function tauriStub(fixture) {
     : null;
   let nextId = 0;
   const callbacks = {};
+  // Local ticket tracker state, mirroring the daemon: a stable flow id, cycle
+  // refusal and refusal to delete a still-referenced ticket.
+  const LOCAL_FLOW = 'local';
+  let tickets = (fixture.tickets ?? []).map((t) => ({ ...t }));
+  const hasCycle = (set) => {
+    const byId = new Map(set.map((t) => [t.id, t]));
+    const mark = new Map();
+    const visit = (id) => {
+      if (mark.get(id) === 1) return true;
+      if (mark.get(id) === 2) return false;
+      mark.set(id, 1);
+      for (const d of byId.get(id)?.deps ?? []) if (visit(d)) return true;
+      mark.set(id, 2);
+      return false;
+    };
+    return set.some((t) => visit(t.id));
+  };
+  const normRun = (v) => (v && String(v).trim() !== '' ? String(v).trim() : null);
   window.__TAURI_INTERNALS__ = {
     transformCallback(cb) {
       const id = (nextId += 1);
@@ -96,7 +114,66 @@ function tauriStub(fixture) {
         case 'open_session':
           return { session_id: 'preview', protocol_version: 1, state: 'idle', cursor: 0 };
         case 'get_state':
-          return { state: 'idle', cursor: 0 };
+          return { state: 'idle', cursor: 0, flow_id: LOCAL_FLOW };
+        case 'list_tickets': {
+          const runId = args.runId ?? null;
+          return runId ? tickets.filter((t) => t.run_id === runId) : tickets.slice();
+        }
+        case 'get_ticket': {
+          const t = tickets.find((x) => x.id === args.id);
+          if (!t) throw 'unknown_ticket: no such ticket';
+          return t;
+        }
+        case 'create_ticket': {
+          const input = args.input ?? {};
+          const created = {
+            id: `t-${(nextId += 1)}`,
+            title: input.title,
+            state: input.state ?? 'todo',
+            deps: input.deps ?? [],
+            run_id: normRun(input.run_id),
+            acceptance: input.acceptance ?? '',
+            created_at_ms: 0,
+            updated_at_ms: 0,
+          };
+          if (created.run_id && created.run_id !== LOCAL_FLOW)
+            throw 'unknown_flow: no flow has that id';
+          const candidate = [...tickets, created];
+          if (created.deps.some((d) => !candidate.some((t) => t.id === d)))
+            throw 'unknown_dependency: a dependency does not exist';
+          if (hasCycle(candidate)) throw 'dependency_cycle: dependencies form a cycle';
+          tickets = candidate;
+          return created;
+        }
+        case 'update_ticket': {
+          const patch = args.patch ?? {};
+          const index = tickets.findIndex((t) => t.id === args.id);
+          if (index === -1) throw 'unknown_ticket: no such ticket';
+          const cur = tickets[index];
+          const updated = {
+            ...cur,
+            title: patch.title ?? cur.title,
+            state: patch.state ?? cur.state,
+            deps: patch.deps ?? cur.deps,
+            acceptance: patch.acceptance ?? cur.acceptance,
+            run_id: patch.run_id === undefined ? cur.run_id : normRun(patch.run_id),
+          };
+          if (updated.run_id && updated.run_id !== LOCAL_FLOW)
+            throw 'unknown_flow: no flow has that id';
+          const candidate = tickets.map((t) => (t.id === cur.id ? updated : t));
+          if (updated.deps.some((d) => !candidate.some((t) => t.id === d)))
+            throw 'unknown_dependency: a dependency does not exist';
+          if (hasCycle(candidate)) throw 'dependency_cycle: dependencies form a cycle';
+          tickets = candidate;
+          return updated;
+        }
+        case 'delete_ticket': {
+          if (!tickets.some((t) => t.id === args.id)) throw 'unknown_ticket: no such ticket';
+          if (tickets.some((t) => t.id !== args.id && t.deps.includes(args.id)))
+            throw 'ticket_referenced: another ticket depends on it';
+          tickets = tickets.filter((t) => t.id !== args.id);
+          return null;
+        }
         case 'events_since':
           return [];
         case 'resolve_spec':
@@ -176,6 +253,38 @@ async function main() {
     line_count: content.replace(/\n$/, '').split('\n').length,
     byte_len: Buffer.byteLength(content, 'utf8'),
     truncated: false,
+    tickets: [
+      {
+        id: 'seed-1',
+        title: 'Local ticket store',
+        state: 'done',
+        deps: [],
+        run_id: 'local',
+        acceptance: 'A ticket is created and reopened.',
+        created_at_ms: 0,
+        updated_at_ms: 0,
+      },
+      {
+        id: 'seed-2',
+        title: 'Dependency graph',
+        state: 'in_progress',
+        deps: ['seed-1'],
+        run_id: 'local',
+        acceptance: 'A cyclic dependency is refused.',
+        created_at_ms: 0,
+        updated_at_ms: 0,
+      },
+      {
+        id: 'seed-3',
+        title: 'Unattached note',
+        state: 'todo',
+        deps: [],
+        run_id: null,
+        acceptance: 'Not attached to the flow.',
+        created_at_ms: 0,
+        updated_at_ms: 0,
+      },
+    ],
     projects: [
       {
         id: 'demo',
@@ -265,6 +374,78 @@ async function main() {
       await page.getByRole('button', { name: 'Validate and launch' }).click();
       await expectText(page.getByRole('region', { name: 'New flow entry' }), '/repos/demo');
       await capture(page, `projects-launch-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // Tickets parcours: the seeded catalog, dependency graph and execution
+    // table render; a ticket is created and changes state with its real badge
+    // asserted (CA-01); the dependency cell and detail criterion are read; a
+    // cyclic edit is refused (CA-02); a referenced delete is refused and a leaf
+    // deletes (CA-del); the flow scope consults the daemon and hides unattached
+    // tickets (L3).
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Tickets' }).click();
+      const catalog = page.getByRole('list', { name: 'Tickets catalog' });
+      const table = page.getByRole('table', { name: 'Ticket execution' });
+      await expectText(catalog, 'Local ticket store');
+      // The dependency cell of the dependent row names its prerequisite.
+      await expect(table.getByRole('row', { name: /Dependency graph/ })).toContainText(
+        'Local ticket store',
+      );
+      await capture(page, `tickets-overview-${colorScheme}.png`);
+
+      // CA-01: create a ticket from the screen.
+      await page.getByRole('button', { name: 'New ticket' }).click();
+      await page.getByLabel('Title').fill('Execution screen');
+      await page.getByRole('button', { name: 'Create' }).click();
+      await expectText(catalog, 'Execution screen');
+
+      // CA-01 + detail: select a ticket, read its criterion, change its state
+      // and assert the real badge in the catalog (not the select option).
+      const baseItem = catalog.getByRole('button', { name: /Local ticket store/ });
+      await baseItem.click();
+      const inspector = page.getByLabel('Inspector', { exact: true });
+      await expect(inspector).toContainText('A ticket is created and reopened.');
+      await inspector.getByLabel('State').selectOption('cancelled');
+      await expect(baseItem).toContainText('Cancelled');
+      await capture(page, `tickets-detail-${colorScheme}.png`);
+
+      // CA-02: making the prerequisite depend on its dependent is refused.
+      await inspector
+        .getByRole('group', { name: 'Dependencies' })
+        .getByText('Dependency graph')
+        .click();
+      await expectText(page.getByRole('alert'), 'dependency_cycle');
+      await capture(page, `tickets-cycle-refused-${colorScheme}.png`);
+
+      // CA-del: deleting a still-referenced ticket is refused.
+      await page
+        .getByLabel('Inspector', { exact: true })
+        .getByRole('button', { name: 'Delete ticket' })
+        .click();
+      await expectText(page.getByRole('alert'), 'ticket_referenced');
+      await expect(baseItem).toBeVisible();
+
+      // CA-del: a leaf ticket deletes and leaves the catalog.
+      await catalog.getByText('Execution screen').click();
+      await page
+        .getByLabel('Inspector', { exact: true })
+        .getByRole('button', { name: 'Delete ticket' })
+        .click();
+      await expect(catalog.getByText('Execution screen')).toHaveCount(0);
+
+      // L3: the flow scope consults the daemon and hides unattached tickets.
+      await page.getByLabel('Show').selectOption('flow');
+      await expect(catalog.getByText('Unattached note')).toHaveCount(0);
+      await expect(catalog.getByRole('button', { name: /Local ticket store/ })).toBeVisible();
+      await capture(page, `tickets-flow-${colorScheme}.png`);
       await context.close();
     }
 
