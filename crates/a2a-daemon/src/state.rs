@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
 use crate::dto::{AttachedSpec, SessionHandshake, StateView, PROTOCOL_VERSION};
+use crate::skills_store::SkillsStore;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -52,28 +53,68 @@ struct Inner {
     provider: LocalSpecProvider,
     attached: Mutex<Option<AttachedSpec>>,
     projects: Mutex<ProjectRegistry>,
+    skills: SkillsStore,
 }
 
 impl AppState {
-    /// Build state around a restored engine, its durable store and the project
-    /// registry.
-    ///
-    /// The agents configuration is kept in memory only; use
-    /// [`AppState::new_with_agents`] to attach a persistent agents store.
-    pub fn new(engine: Engine, store: Arc<dyn EventStore>, projects: ProjectRegistry) -> Self {
+    /// Build state around a restored engine and its durable store, with
+    /// in-memory agents, an empty project registry and an in-memory skills
+    /// store. Use the other constructors to inject prepared or persistent
+    /// stores.
+    pub fn new(engine: Engine, store: Arc<dyn EventStore>) -> Self {
         let available = [EngineKind::Claude, EngineKind::Codex, EngineKind::Qwen]
             .into_iter()
             .collect();
-        Self::build(engine, store, AgentsStore::in_memory(available), projects)
+        Self::build(
+            engine,
+            store,
+            AgentsStore::in_memory(available),
+            ProjectRegistry::in_memory(),
+            SkillsStore::in_memory(),
+        )
     }
 
-    /// Build state with an explicit agents store and an empty project registry.
+    /// Build state with an explicit agents store.
     pub fn new_with_agents(
         engine: Engine,
         store: Arc<dyn EventStore>,
         agents: AgentsStore,
     ) -> Self {
-        Self::build(engine, store, agents, ProjectRegistry::in_memory())
+        Self::build(
+            engine,
+            store,
+            agents,
+            ProjectRegistry::in_memory(),
+            SkillsStore::in_memory(),
+        )
+    }
+
+    /// Build state with explicit agents and skills stores.
+    pub fn new_with_stores(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        agents: AgentsStore,
+        skills: SkillsStore,
+    ) -> Self {
+        Self::build(engine, store, agents, ProjectRegistry::in_memory(), skills)
+    }
+
+    /// Build state with an explicit project registry.
+    pub fn new_with_projects(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        projects: ProjectRegistry,
+    ) -> Self {
+        let available = [EngineKind::Claude, EngineKind::Codex, EngineKind::Qwen]
+            .into_iter()
+            .collect();
+        Self::build(
+            engine,
+            store,
+            AgentsStore::in_memory(available),
+            projects,
+            SkillsStore::in_memory(),
+        )
     }
 
     /// Assemble the shared state from its fully resolved parts.
@@ -82,6 +123,7 @@ impl AppState {
         store: Arc<dyn EventStore>,
         agents: AgentsStore,
         projects: ProjectRegistry,
+        skills: SkillsStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -94,6 +136,7 @@ impl AppState {
                 provider: LocalSpecProvider::new(),
                 attached: Mutex::new(None),
                 projects: Mutex::new(projects),
+                skills,
             }),
         }
     }
@@ -146,6 +189,11 @@ impl AppState {
             .lock()
             .expect("attached mutex poisoned")
             .clone()
+    }
+
+    /// The skills catalog and role bindings.
+    pub fn skills(&self) -> &SkillsStore {
+        &self.inner.skills
     }
 
     /// Register a session and return the initial state snapshot.
@@ -315,10 +363,12 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     };
     let projects = ProjectRegistry::load(ProjectStore::new(&config.data_dir), host)
         .map_err(|e| io::Error::other(e.to_string()))?;
+    let skills = SkillsStore::open(&config.data_dir)?;
     Ok(AppState::build(
         engine,
         Arc::new(opened.log),
         agents,
         projects,
+        skills,
     ))
 }

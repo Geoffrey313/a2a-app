@@ -1,7 +1,8 @@
 //! Typed wire contracts shared by the HTTP server and the loopback client.
 
-use a2a_core::agents::EngineProfile;
+use a2a_core::agents::{EngineKind, EngineProfile, Role};
 use a2a_core::projects::WorktreeOwner;
+use a2a_core::skills::{Skill, SkillProvenance, ValidationStatus};
 use a2a_core::spec::SpecPreview;
 use a2a_core::workflow::{Command, Event, FlowState};
 use serde::{Deserialize, Serialize};
@@ -97,4 +98,54 @@ pub struct AttachedSpecView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeRemoveRequest {
     pub owner: WorktreeOwner,
+}
+
+/// A skill as listed in the catalog: metadata only, never the body.
+///
+/// The body is omitted so a catalog read stays bounded; the full SKILL.md text
+/// is returned only by the bounded detail read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub provenance: SkillProvenance,
+    pub description: String,
+    pub content_hash: String,
+    pub engines: Vec<EngineKind>,
+    pub roles: Vec<Role>,
+    pub status: ValidationStatus,
+}
+
+impl From<&Skill> for SkillSummary {
+    fn from(skill: &Skill) -> Self {
+        SkillSummary {
+            id: skill.id.clone(),
+            name: skill.name.clone(),
+            version: skill.version.clone(),
+            provenance: skill.provenance.clone(),
+            description: skill.description.clone(),
+            content_hash: skill.content_hash.clone(),
+            engines: skill.engines.clone(),
+            roles: skill.roles.iter().copied().collect(),
+            status: skill.status,
+        }
+    }
+}
+
+/// A skill's bounded detail read: its metadata plus the SKILL.md body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillDetail {
+    #[serde(flatten)]
+    pub summary: SkillSummary,
+    pub content: String,
+}
+
+impl From<&Skill> for SkillDetail {
+    fn from(skill: &Skill) -> Self {
+        SkillDetail {
+            summary: SkillSummary::from(skill),
+            content: skill.content.clone(),
+        }
+    }
 }

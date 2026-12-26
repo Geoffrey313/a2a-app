@@ -1,16 +1,17 @@
 import { useEffect, useState } from 'react';
-import { Activity, Cpu, FileText } from 'lucide-react';
+import { Activity, BookOpen, Cpu, FileText } from 'lucide-react';
 import { APP_NAME } from './appInfo';
 import { AppShell, Sidebar, TopBar, InspectorPanel } from './shell';
 import type { SidebarGroup } from './shell';
 import { ThemeProvider } from './theme';
 import { FlowView } from './flow/FlowView';
 import { AgentsScreen } from './agents/AgentsScreen';
+import { SkillsScreen } from './skills/SkillsScreen';
 import { SpecSourcePanel, SpecInspectorBody } from './Providers';
 import { useSpecSource } from './useSpecSource';
 import { openSession } from './api/ipc';
 
-type View = 'flow' | 'agents' | 'providers';
+type View = 'flow' | 'agents' | 'skills' | 'providers';
 
 const NAV: SidebarGroup[] = [
   {
@@ -18,6 +19,7 @@ const NAV: SidebarGroup[] = [
     items: [
       { id: 'flow', label: 'Flow', icon: <Activity size={15} /> },
       { id: 'agents', label: 'Agents', icon: <Cpu size={15} /> },
+      { id: 'skills', label: 'Skills', icon: <BookOpen size={15} /> },
       { id: 'providers', label: 'Providers', icon: <FileText size={15} /> },
     ],
   },
@@ -75,6 +77,7 @@ export default function App() {
       >
         {view === 'flow' && <FlowView />}
         {view === 'agents' && <AgentsScreen />}
+        {view === 'skills' && <SkillsScreen />}
         {view === 'providers' && (
           <section aria-label="Providers" className="view">
             <SpecSourcePanel spec={spec} />

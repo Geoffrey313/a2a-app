@@ -12,13 +12,18 @@
 //! the validated loopback base is the only destination reached: a redirect to
 //! another origin is surfaced as a non-success status, never followed.
 
-use a2a_core::agents::{EngineType, ProfileTest, RoleAssignments};
+use std::collections::BTreeSet;
+
+use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
+use a2a_core::skills::SkillValidation;
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
 use a2a_daemon::dto::{
-    AttachedSpec, AttachedSpecView, EngineProfileDto, ResolvedSpec, SessionHandshake, StateView,
+    AttachedSpec, AttachedSpecView, EngineProfileDto, ResolvedSpec, SessionHandshake, SkillDetail,
+    SkillSummary, StateView,
 };
+use a2a_daemon::skills_store::SkillInput;
 use reqwest::Client;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -202,6 +207,51 @@ async fn set_role_assignments(
         .map_err(to_message)
 }
 
+#[tauri::command]
+async fn list_skills(state: State<'_, DesktopState>) -> Result<Vec<SkillSummary>, String> {
+    client::list_skills(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_skill(state: State<'_, DesktopState>, id: String) -> Result<SkillDetail, String> {
+    client::get_skill(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn import_skill(
+    state: State<'_, DesktopState>,
+    input: SkillInput,
+) -> Result<SkillSummary, String> {
+    client::import_skill(&state.client, &state.base, &input)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn set_skill_roles(
+    state: State<'_, DesktopState>,
+    id: String,
+    roles: BTreeSet<Role>,
+) -> Result<SkillSummary, String> {
+    client::set_skill_roles(&state.client, &state.base, &id, &roles)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn validate_skill(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<SkillValidation, String> {
+    client::validate_skill(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
 /// Relay live daemon events to the WebView, reconnecting from the last
 /// delivered seq. Runs for the lifetime of the shell.
 async fn relay<R: tauri::Runtime>(app: AppHandle<R>, client: Client, base: String) {
@@ -238,7 +288,12 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             update_engine,
             test_engine,
             get_role_assignments,
-            set_role_assignments
+            set_role_assignments,
+            list_skills,
+            get_skill,
+            import_skill,
+            set_skill_roles,
+            validate_skill
         ])
 }
 
@@ -543,5 +598,65 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(stored.by_role.len(), 1);
+    }
+
+    // The skills IPC commands reach the daemon across the real boundary: import
+    // a skill, bind it to a role, validate it, then read catalog and detail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn skills_ipc_commands_drive_the_daemon() {
+        let base = spawn_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let created: serde_json::Value = body_json(
+            invoke(
+                &webview,
+                "import_skill",
+                json!({ "input": {
+                    "name": "review-spec",
+                    "version": "2.0",
+                    "provenance": { "origin": "local", "reference": "SKILL.md" },
+                    "description": "review against the spec",
+                    "content": "# Review\n\nFollow the pinned specification.\n"
+                }}),
+            )
+            .unwrap(),
+        );
+        assert_eq!(created["status"], "pending");
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let bound: serde_json::Value = body_json(
+            invoke(
+                &webview,
+                "set_skill_roles",
+                json!({ "id": id, "roles": ["implementer"] }),
+            )
+            .unwrap(),
+        );
+        assert_eq!(bound["roles"], json!(["implementer"]));
+
+        let verdict: serde_json::Value =
+            body_json(invoke(&webview, "validate_skill", json!({ "id": id })).unwrap());
+        assert_eq!(verdict["status"], "validated");
+
+        let listed: Vec<serde_json::Value> =
+            body_json(invoke(&webview, "list_skills", json!({})).unwrap())
+                .as_array()
+                .unwrap()
+                .clone();
+        assert!(listed.iter().any(|s| s["id"] == json!(id)));
+
+        // The bounded detail read returns the body.
+        let detail: serde_json::Value =
+            body_json(invoke(&webview, "get_skill", json!({ "id": id })).unwrap());
+        assert!(detail["content"].as_str().unwrap().contains("# Review"));
     }
 }

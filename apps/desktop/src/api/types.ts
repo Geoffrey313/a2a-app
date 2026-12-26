@@ -97,3 +97,51 @@ export interface AttachedSpec {
 export interface AttachedSpecView {
   attached: AttachedSpec | null;
 }
+
+// --- Skills catalog ---
+
+export type SkillOrigin = 'local' | 'remote';
+
+export interface SkillProvenance {
+  origin: SkillOrigin;
+  // A manifest path for a local skill or a locator for a remote one, never
+  // resolved over the network in this delivery.
+  reference: string;
+}
+
+export type ValidationStatus = 'pending' | 'validated';
+
+// A skill as listed in the catalog: metadata only, never the SKILL.md body.
+export interface SkillSummary {
+  id: string;
+  name: string;
+  version: string;
+  provenance: SkillProvenance;
+  description: string;
+  content_hash: string;
+  engines: EngineKind[];
+  roles: Role[];
+  status: ValidationStatus;
+}
+
+// A skill's bounded detail read: its metadata plus the SKILL.md body.
+export interface SkillDetail extends SkillSummary {
+  content: string;
+}
+
+// The outcome of verifying a skill's presence and fingerprint.
+export interface SkillValidation {
+  status: ValidationStatus;
+  message: string;
+}
+
+// The fields sent to import a skill.
+export interface SkillInput {
+  name: string;
+  version: string;
+  provenance: SkillProvenance;
+  description: string;
+  content: string;
+  engines?: EngineKind[];
+  roles?: Role[];
+}

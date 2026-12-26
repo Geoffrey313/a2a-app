@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::stream;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -25,8 +25,9 @@ use a2a_core::workflow::{CommandError, Event};
 use crate::agents_store::{ProfileInput, StoreError};
 use crate::dto::{
     ApiError, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage, ResolvedSpec,
-    SpecResolveRequest, TestProfileRequest, WorktreeRemoveRequest,
+    SkillDetail, SkillSummary, SpecResolveRequest, TestProfileRequest, WorktreeRemoveRequest,
 };
+use crate::skills_store::{RolesInput, SkillInput, StoreError as SkillStoreError};
 use crate::state::{AppState, SubmitError};
 
 const SESSION_HEADER: &str = "x-a2a-session";
@@ -78,6 +79,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/projects/{id}/worktrees/{name}",
             delete(remove_worktree),
         )
+        .route("/api/v1/skills", get(get_skills).post(post_skill))
+        .route("/api/v1/skills/{id}", get(get_skill))
+        .route("/api/v1/skills/{id}/validate", post(post_skill_validate))
+        .route("/api/v1/skills/{id}/roles", put(put_skill_roles))
         .with_state(state)
 }
 
@@ -663,6 +668,84 @@ fn to_dto(profile: EngineProfile) -> EngineProfileDto {
     EngineProfileDto {
         profile,
         secret_present,
+    }
+}
+
+async fn get_skills(State(app): State<AppState>) -> Response {
+    let dtos: Vec<SkillSummary> = app
+        .skills()
+        .skills()
+        .iter()
+        .map(SkillSummary::from)
+        .collect();
+    (StatusCode::OK, Json(dtos)).into_response()
+}
+
+async fn post_skill(
+    State(app): State<AppState>,
+    body: Result<Json<SkillInput>, JsonRejection>,
+) -> Response {
+    let input = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.skills().import_skill(input) {
+        Ok(skill) => (StatusCode::OK, Json(SkillSummary::from(&skill))).into_response(),
+        Err(e) => skill_store_error(e),
+    }
+}
+
+async fn get_skill(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.skills().get(&id) {
+        Some(skill) => (StatusCode::OK, Json(SkillDetail::from(&skill))).into_response(),
+        None => error(
+            StatusCode::NOT_FOUND,
+            "unknown_skill",
+            "no skill has that id",
+        ),
+    }
+}
+
+async fn post_skill_validate(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.skills().validate_skill(&id) {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(e) => skill_store_error(e),
+    }
+}
+
+async fn put_skill_roles(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<RolesInput>, JsonRejection>,
+) -> Response {
+    let input = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.skills().set_roles(&id, input.roles) {
+        Ok(skill) => (StatusCode::OK, Json(SkillSummary::from(&skill))).into_response(),
+        Err(e) => skill_store_error(e),
+    }
+}
+
+/// Map a skills-store failure to the typed HTTP error contract.
+fn skill_store_error(e: SkillStoreError) -> Response {
+    match e {
+        SkillStoreError::UnknownSkill => error(
+            StatusCode::NOT_FOUND,
+            "unknown_skill",
+            "no skill has that id",
+        ),
+        SkillStoreError::Invalid(err) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_skill",
+            &err.to_string(),
+        ),
+        SkillStoreError::Io(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
     }
 }
 

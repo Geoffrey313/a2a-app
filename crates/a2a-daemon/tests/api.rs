@@ -214,7 +214,7 @@ async fn c005_03_sse_read_failure_does_not_skip_a_confirmed_event() {
         inner: FileEventLog::open(&dir).unwrap().log,
         fail_reads: AtomicBool::new(false),
     });
-    let state = AppState::new(Engine::new(), store.clone(), projects_in(&dir));
+    let state = AppState::new_with_projects(Engine::new(), store.clone(), projects_in(&dir));
     let (base, _server) = serve(state).await;
     let client = Client::new();
     let handshake = client::open_session(&client, &base).await.unwrap();
@@ -284,7 +284,7 @@ async fn p005_03_failed_persist_is_503_and_next_command_succeeds() {
         inner: FileEventLog::open(&dir).unwrap().log,
         fail_next: AtomicBool::new(true),
     };
-    let state = AppState::new(Engine::new(), Arc::new(store), projects_in(&dir));
+    let state = AppState::new_with_projects(Engine::new(), Arc::new(store), projects_in(&dir));
     let (base, _server) = serve(state).await;
     let client = Client::new();
     let handshake = client::open_session(&client, &base).await.unwrap();
@@ -698,5 +698,178 @@ async fn role_assignment_resolves_engine_model_and_effort() {
     }
     let after = client::get_role_assignments(&client, &base).await.unwrap();
     assert!(!after.by_role.contains_key(&Role::Auditor));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// --- Skills catalog, bounded detail, import validation and role availability ---
+
+use a2a_core::skills::{SkillOrigin, SkillProvenance, ValidationStatus, MAX_CONTENT_BYTES};
+use a2a_daemon::skills_store::SkillInput;
+use std::collections::BTreeSet;
+
+const SKILL_BODY: &str = "# Title\n\nFollow the pinned workflow.\n";
+
+fn skill_input(name: &str, origin: SkillOrigin, content: &str) -> SkillInput {
+    SkillInput {
+        name: name.to_string(),
+        version: "1.0".to_string(),
+        provenance: SkillProvenance {
+            origin,
+            reference: "SKILL.md".to_string(),
+        },
+        description: "a reusable skill".to_string(),
+        content: content.to_string(),
+        engines: Vec::new(),
+        roles: BTreeSet::new(),
+    }
+}
+
+// CA-01: an invalid import is rejected with a reason and never stored.
+#[tokio::test]
+async fn ca009_01_invalid_skill_import_is_rejected_with_a_reason() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    // A body without a heading is a 422 invalid_skill carrying the reason.
+    let resp = client
+        .post(format!("{base}/api/v1/skills"))
+        .json(&skill_input("bad", SkillOrigin::Local, "no heading here\n"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 422);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("\"code\":\"invalid_skill\""));
+    assert!(body.contains("malformed"));
+
+    // An oversize body is rejected too, naming the byte limit.
+    let big = format!("# T\n{}", "x".repeat(MAX_CONTENT_BYTES));
+    let resp = client
+        .post(format!("{base}/api/v1/skills"))
+        .json(&skill_input("big", SkillOrigin::Local, &big))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 422);
+    assert!(resp.text().await.unwrap().contains("exceeds the maximum"));
+
+    // Nothing was stored.
+    assert!(client::list_skills(&client, &base)
+        .await
+        .unwrap()
+        .is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// CA-02: a validated skill bound to a role is available for that role only.
+#[tokio::test]
+async fn ca009_02_a_skill_is_available_only_for_its_bound_role() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let created = client::import_skill(
+        &client,
+        &base,
+        &skill_input("review", SkillOrigin::Local, SKILL_BODY),
+    )
+    .await
+    .unwrap();
+    // Provenance, version and fingerprint are visible in the catalog metadata.
+    assert_eq!(created.version, "1.0");
+    assert_eq!(created.provenance.origin, SkillOrigin::Local);
+    assert!(!created.content_hash.is_empty());
+    assert_eq!(created.status, ValidationStatus::Pending);
+
+    // Bind to implementer, then validate the local copy.
+    let mut roles = BTreeSet::new();
+    roles.insert(Role::Implementer);
+    let bound = client::set_skill_roles(&client, &base, &created.id, &roles)
+        .await
+        .unwrap();
+    assert_eq!(bound.roles, vec![Role::Implementer]);
+    let verdict = client::validate_skill(&client, &base, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(verdict.status, ValidationStatus::Validated);
+
+    // The catalog now shows the skill validated and bound to implementer only:
+    // available for implementer, not for auditor.
+    let listed = client::list_skills(&client, &base).await.unwrap();
+    let s = listed.iter().find(|s| s.id == created.id).unwrap();
+    let available_for =
+        |role: Role| s.status == ValidationStatus::Validated && s.roles.contains(&role);
+    assert!(available_for(Role::Implementer));
+    assert!(!available_for(Role::Auditor));
+
+    // The bounded detail read returns the body; an unknown id is 404.
+    let detail = client::get_skill(&client, &base, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(detail.content, SKILL_BODY);
+    let resp = client
+        .get(format!("{base}/api/v1/skills/does-not-exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// A remote reference cannot be verified offline and stays pending, so it is
+// never available even when bound to a role.
+#[tokio::test]
+async fn ca009_remote_reference_stays_pending_and_unavailable() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let created = client::import_skill(
+        &client,
+        &base,
+        &skill_input("remote", SkillOrigin::Remote, SKILL_BODY),
+    )
+    .await
+    .unwrap();
+    let mut roles = BTreeSet::new();
+    roles.insert(Role::Implementer);
+    client::set_skill_roles(&client, &base, &created.id, &roles)
+        .await
+        .unwrap();
+    let verdict = client::validate_skill(&client, &base, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(verdict.status, ValidationStatus::Pending);
+    assert!(verdict.message.contains("remote"));
+
+    let listed = client::list_skills(&client, &base).await.unwrap();
+    let s = listed.iter().find(|s| s.id == created.id).unwrap();
+    assert_eq!(s.status, ValidationStatus::Pending);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// The imported catalog survives a daemon restart over the same data directory.
+#[tokio::test]
+async fn ca009_skills_are_restored_after_restart() {
+    let dir = tempdir();
+    let client = Client::new();
+    let (base, server) = serve(state_in(&dir)).await;
+    let id = client::import_skill(
+        &client,
+        &base,
+        &skill_input("kept", SkillOrigin::Local, SKILL_BODY),
+    )
+    .await
+    .unwrap()
+    .id;
+    // Stop the first daemon and wait for it to drop, releasing the journal lock.
+    server.abort();
+    let _ = server.await;
+
+    // A fresh daemon over the same directory restores the catalog.
+    let (base2, _server2) = serve(state_in(&dir)).await;
+    let listed = client::list_skills(&client, &base2).await.unwrap();
+    assert!(listed.iter().any(|s| s.id == id));
     std::fs::remove_dir_all(&dir).ok();
 }

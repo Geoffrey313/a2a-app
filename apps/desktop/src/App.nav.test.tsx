@@ -29,6 +29,8 @@ beforeEach(() => {
         return Promise.resolve([]);
       case 'get_role_assignments':
         return Promise.resolve({});
+      case 'list_skills':
+        return Promise.resolve([]);
       default:
         return Promise.reject(new Error(`unexpected command ${cmd}`));
     }
@@ -52,4 +54,17 @@ it('shows Flow by default and switches to the Agents screen', async () => {
 
   await user.click(screen.getByRole('button', { name: /Flow/ }));
   await waitFor(() => expect(screen.getByTestId('flow-state')).toBeInTheDocument());
+});
+
+it('switches to the Skills screen', async () => {
+  const user = userEvent.setup();
+  render(<App />);
+
+  await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('idle'));
+
+  await user.click(screen.getByRole('button', { name: /Skills/ }));
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Skills' })).toBeInTheDocument(),
+  );
+  expect(screen.queryByTestId('flow-state')).not.toBeInTheDocument();
 });
