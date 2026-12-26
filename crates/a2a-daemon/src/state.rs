@@ -77,6 +77,10 @@ pub enum ExecError {
     LogsUnsupported,
     /// The execution core could not be reached for a live read.
     CoreUnavailable(String),
+    /// The probe could not run locally (the resolver was saturated); no host
+    /// observation was made and the last known state is unchanged. Transient:
+    /// the operator may retry.
+    ProbeUnavailable,
     /// The candidate state could not be persisted; memory is unchanged.
     Persist(io::Error),
 }
@@ -520,6 +524,12 @@ impl AppState {
         let outcome = tokio::task::spawn_blocking(move || probe_host(&host, herdr.as_ref()))
             .await
             .map_err(|e| ExecError::CoreUnavailable(e.to_string()))?;
+        // A locally refused probe made no observation of the host: keep the last
+        // known state untouched and report a transient condition, so saturation is
+        // never recorded as a reachability result.
+        if matches!(outcome, ProbeOutcome::ProbeUnavailable) {
+            return Err(ExecError::ProbeUnavailable);
+        }
         let version = match &outcome {
             ProbeOutcome::Reachable { version } => version.clone(),
             _ => None,
@@ -738,6 +748,9 @@ fn probe_remote(address: &str) -> ProbeOutcome {
         Resolved::Addr(addr) => addr,
         Resolved::None => return ProbeOutcome::NoVerificationPath,
         Resolved::TimedOut => return ProbeOutcome::ExecutorStopped,
+        // The local resolver was saturated, so no connection was attempted: this
+        // is not an observation of the host and must not overwrite its state.
+        Resolved::Saturated => return ProbeOutcome::ProbeUnavailable,
     };
     let remaining = remaining_until(deadline);
     if remaining.is_zero() {
@@ -763,7 +776,17 @@ enum Resolved {
     Addr(std::net::SocketAddr),
     None,
     TimedOut,
+    /// The local resolver was saturated: no permit became free within the bounded
+    /// acquire wait, so no resolution was attempted. This is a local refusal, not
+    /// an observation of the host.
+    Saturated,
 }
+
+/// How long a resolution waits for a free resolver permit before reporting the
+/// resolver saturated. A short bounded retry absorbs a transient burst without
+/// turning a local shortage into a host observation.
+const RESOLVER_ACQUIRE_WAIT: Duration = Duration::from_millis(250);
+const RESOLVER_ACQUIRE_STEP: Duration = Duration::from_millis(10);
 
 /// The number of resolver worker threads currently outstanding, and the cap on
 /// them. `std` cannot cancel a blocking `getaddrinfo`, so a slow resolver thread
@@ -833,14 +856,18 @@ fn resolve_bounded(address: &str, budget: Duration) -> Resolved {
 /// Wait at most `budget` for `resolver`. The resolver runs on a worker thread
 /// that holds a permit for its whole life, so the caller returns at the deadline
 /// even if the resolver is stuck, while the retained worker count stays within
-/// the cap. If the cap is already reached, the resolution is refused at once.
+/// the cap. If the cap is reached, a short bounded retry waits for a permit to
+/// free; if none frees within that wait, the resolver is reported saturated (a
+/// local refusal), not timed out.
 fn resolve_with<F>(budget: Duration, resolver: F) -> Resolved
 where
     F: FnOnce() -> Option<std::net::SocketAddr> + Send + 'static,
 {
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-    let Some(permit) = ResolverPermit::acquire() else {
-        return Resolved::TimedOut;
+    let deadline = Instant::now() + budget;
+    let permit = match acquire_resolver_permit_bounded(deadline) {
+        Some(permit) => permit,
+        None => return Resolved::Saturated,
     };
     let (tx, rx) = sync_channel::<Option<std::net::SocketAddr>>(1);
     std::thread::spawn(move || {
@@ -849,10 +876,27 @@ where
         let _permit = permit;
         let _ = tx.send(resolver());
     });
-    match rx.recv_timeout(budget) {
+    // Whatever the bounded acquire used is already spent; wait only what is left.
+    match rx.recv_timeout(remaining_until(deadline)) {
         Ok(Some(addr)) => Resolved::Addr(addr),
         Ok(None) => Resolved::None,
         Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => Resolved::TimedOut,
+    }
+}
+
+/// Acquire a resolver permit, retrying for a short bounded window (capped by the
+/// resolution deadline) so a transient saturation does not refuse at once.
+/// Returns `None` if no permit frees within that window.
+fn acquire_resolver_permit_bounded(deadline: Instant) -> Option<ResolverPermit> {
+    let wait_until = (Instant::now() + RESOLVER_ACQUIRE_WAIT).min(deadline);
+    loop {
+        if let Some(permit) = ResolverPermit::acquire() {
+            return Some(permit);
+        }
+        if Instant::now() >= wait_until {
+            return None;
+        }
+        std::thread::sleep(RESOLVER_ACQUIRE_STEP.min(remaining_until(wait_until)));
     }
 }
 
@@ -1230,14 +1274,15 @@ mod tests {
             before + MAX_ACTIVE_RESOLVERS
         );
 
-        // With the cap full of stuck workers, a further resolution is refused at
-        // once rather than spawning another thread: the retained work is bounded.
+        // With the cap full of stuck workers, a further resolution waits a short
+        // bounded window for a permit, then reports Saturated: a local refusal,
+        // distinct from a timed-out resolution, and no new thread is spawned.
         let started = Instant::now();
         assert!(matches!(
             resolve_with(budget, || "127.0.0.1:8787".parse().ok()),
-            Resolved::TimedOut
+            Resolved::Saturated
         ));
-        assert!(started.elapsed() < budget);
+        assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(
             ACTIVE_RESOLVERS.load(Ordering::SeqCst),
             before + MAX_ACTIVE_RESOLVERS
@@ -1252,6 +1297,101 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while ACTIVE_RESOLVERS.load(Ordering::SeqCst) != before {
             assert!(Instant::now() < deadline, "resolver permits did not drain");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn remote_host_input() -> HostInput {
+        HostInput {
+            name: "Remote".to_string(),
+            kind: HostKind::Remote,
+            executor: Executor::RemoteDaemon,
+            address: "saturated.invalid:9999".to_string(),
+            os: Some("Linux".to_string()),
+            worktrees_root: "/ws/wt".to_string(),
+            concurrency_limit: 4,
+            a2a_scope: Some("A2A-US-011".to_string()),
+        }
+    }
+
+    // Held across the single `await` below. The test runs on tokio's default
+    // current-thread runtime, so the guard never moves between threads; the lock
+    // only serializes the process-wide resolver counter against the other
+    // resolver tests.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_locally_refused_probe_keeps_the_last_known_observation() {
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let _gate = RESOLVER_GATE.lock().unwrap_or_else(|e| e.into_inner());
+
+        let hosts = HostsStore::in_memory();
+        let id = hosts.create(remote_host_input()).unwrap().id;
+        // A prior observation to protect: a locally refused probe must not change
+        // the recorded health or its timestamp.
+        let prior_ts = 1_700_000_000_000u64;
+        hosts
+            .record_probe(
+                &id,
+                HostHealth::Connected,
+                Some("1.2.3".to_string()),
+                prior_ts,
+            )
+            .unwrap();
+
+        // Saturate the resolver with blocked workers that hold every permit, so
+        // the cap stays full for the probe below.
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let before = ACTIVE_RESOLVERS.load(Ordering::SeqCst);
+        for _ in 0..MAX_ACTIVE_RESOLVERS {
+            let gate = release.clone();
+            std::thread::spawn(move || {
+                let _ = resolve_with(Duration::from_secs(10), move || {
+                    let (lock, cv) = &*gate;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                    None
+                });
+            });
+        }
+        let fill_deadline = Instant::now() + Duration::from_secs(5);
+        while ACTIVE_RESOLVERS.load(Ordering::SeqCst) != before + MAX_ACTIVE_RESOLVERS {
+            assert!(Instant::now() < fill_deadline, "resolver cap did not fill");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let state = AppState::with_execution(
+            Engine::default(),
+            Arc::new(EventLogStub),
+            hosts,
+            SessionsStore::in_memory(),
+            Arc::new(MemoryHerdr::reachable("0.1.23", vec![])),
+        );
+
+        // The probe is refused locally: a transient error, and the stored
+        // observation is left exactly as it was.
+        let err = state.test_host(&id).await.unwrap_err();
+        assert!(matches!(err, ExecError::ProbeUnavailable));
+        let kept = state.get_host_view(&id).unwrap().host;
+        assert_eq!(kept.health, HostHealth::Connected);
+        assert_eq!(kept.health_checked_at_ms, Some(prior_ts));
+        assert_eq!(kept.executor_version.as_deref(), Some("1.2.3"));
+
+        // Release the workers so the permits drain for later tests.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while ACTIVE_RESOLVERS.load(Ordering::SeqCst) != before {
+            assert!(
+                Instant::now() < drain_deadline,
+                "resolver permits did not drain"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }

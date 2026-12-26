@@ -1129,6 +1129,11 @@ fn exec_error(e: ExecError) -> Response {
         ExecError::CoreUnavailable(msg) => {
             error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", &msg)
         }
+        ExecError::ProbeUnavailable => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "probe_unavailable",
+            "the host could not be tested right now; the last known state is kept, please retry",
+        ),
         ExecError::Persist(err) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "persist_failed",

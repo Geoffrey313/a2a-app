@@ -161,16 +161,24 @@ pub enum ProbeOutcome {
     NotInstalled,
     /// No verification path is available for this host.
     NoVerificationPath,
+    /// The probe could not be carried out locally (the resolver was saturated).
+    /// No connection was attempted, so this is not an observation of the host and
+    /// the caller must preserve the last known state rather than record it.
+    ProbeUnavailable,
 }
 
 /// Map a transport probe outcome to a health state. The licensing of an engine
-/// is deliberately not an input and not an output here.
+/// is deliberately not an input and not an output here. `ProbeUnavailable` has
+/// no health of its own: it means no observation was made, so the caller keeps
+/// the last known state instead of recording this; it maps to `Unknown` only as
+/// a total-match fallback and is never persisted.
 pub fn health_from_probe(outcome: &ProbeOutcome) -> HostHealth {
     match outcome {
         ProbeOutcome::Reachable { .. } => HostHealth::Connected,
         ProbeOutcome::ExecutorStopped => HostHealth::Unreachable,
         ProbeOutcome::NotInstalled => HostHealth::Offline,
         ProbeOutcome::NoVerificationPath => HostHealth::Untested,
+        ProbeOutcome::ProbeUnavailable => HostHealth::Unknown,
     }
 }
 

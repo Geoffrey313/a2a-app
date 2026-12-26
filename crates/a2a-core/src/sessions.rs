@@ -448,7 +448,9 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
         return match find_closing_quote(after, q) {
             Some(idx) => {
                 out.push(q);
-                out.push_str(&after[..idx]);
+                // The content checks apply inside the quotes too: a quoted URL or
+                // opaque credential under an ordinary key is still a credential.
+                emit_quoted_content(&after[..idx], out);
                 out.push(q);
                 redact_tail(&after[idx + q.len_utf8()..], out)
             }
@@ -471,6 +473,21 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
         out.push_str(field);
     }
     redact_tail(&value[end..], out)
+}
+
+/// Emit the content of a quoted value, applying the content checks that do not
+/// depend on the field name: a credential-bearing URL keeps its scheme, host and
+/// path but loses its userinfo, an opaque credential is masked whole, and any
+/// other content is kept verbatim.
+fn emit_quoted_content(inner: &str, out: &mut String) {
+    if let Some((redacted, consumed)) = redact_url_prefix(inner) {
+        out.push_str(&redacted);
+        out.push_str(&inner[consumed..]);
+    } else if is_opaque_secret(inner) {
+        out.push_str(REDACTED);
+    } else {
+        out.push_str(inner);
+    }
 }
 
 /// Re-process the remainder of a fragment left after a field has been handled,
@@ -854,6 +871,22 @@ mod tests {
         // not mistaken for a `key=value` pair and copied out.
         let padded = redact_secrets("YWxpY2U6c3VwZXJzZWNyZXRfcGFkZGVkX3Rva2Vu==");
         assert_eq!(padded, "«redacted»");
+
+        // A quoted URL under an ordinary (non-sensitive) key keeps its host and
+        // path but loses its userinfo, even though the key is not a secret hint.
+        let quoted_url = redact_secrets(
+            r#"{"endpoint":"https://alice:s3cr3tTokenValue@git.example.com/repo","token":"def456"}"#,
+        );
+        assert!(quoted_url.contains("\"https://«redacted»@git.example.com/repo\""));
+        assert!(quoted_url.contains("\"token\":\"«redacted»\""));
+        assert!(!quoted_url.contains("s3cr3tTokenValue"));
+        assert!(!quoted_url.contains("def456"));
+
+        // A quoted opaque credential under an ordinary key is masked by its
+        // format, not its field name.
+        let quoted_opaque = redact_secrets(r#"{"blob":"sk-abcdef0123456789ABCDEF0123"}"#);
+        assert!(quoted_opaque.contains("\"blob\":\"«redacted»\""));
+        assert!(!quoted_opaque.contains("sk-abcdef0123456789ABCDEF0123"));
     }
 
     #[test]
