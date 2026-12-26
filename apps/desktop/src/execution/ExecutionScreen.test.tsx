@@ -147,6 +147,32 @@ it('lists the sessions of the selected host and reads a redacted log', async () 
   expect(within(inspector).getByText('/ws/wt/a2a-us-011')).toBeInTheDocument();
 });
 
+it('shows the last known inventory freshness distinctly from the health-check time', async () => {
+  // A host with a stale, retained capacity: inventoried earlier, health probed
+  // later. The inspector must show the inventory time as last known, not hide it
+  // behind the health-check time.
+  const inventoried = new Date('2026-12-26T10:00:00').getTime();
+  const probed = new Date('2026-12-26T16:00:00').getTime();
+  hosts[0] = {
+    ...hosts[0],
+    stale: true,
+    observed_at_ms: inventoried,
+    health_checked_at_ms: probed,
+  };
+  renderScreen();
+  await waitFor(() => expect(screen.getAllByText('This device').length).toBeGreaterThan(0));
+
+  const inspector = screen.getByRole('complementary');
+  const inventory = within(inspector).getByTestId('host-inventory');
+  const checked = within(inspector).getByTestId('host-health-checked');
+  // The inventory line marks the retained capacity as last known.
+  expect(inventory.textContent).toMatch(/Last known/);
+  expect(inventory.textContent).toContain(new Date(inventoried).toLocaleTimeString());
+  // The health-check line shows the later probe time, a distinct value.
+  expect(checked.textContent).toContain(new Date(probed).toLocaleTimeString());
+  expect(checked.textContent).not.toMatch(/Last known/);
+});
+
 it('discards a late session response for a host that is no longer selected', async () => {
   const user = userEvent.setup();
   let resolveLocal: (v: ExecSession[]) => void = () => {};

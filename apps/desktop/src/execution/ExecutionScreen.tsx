@@ -112,9 +112,18 @@ function inputFromForm(form: FormState): HostInput {
 // When the host's availability was last probed. This is the health-check time,
 // kept separate from the capacity-freshness time: a manual test updates it
 // without making retained sessions read as freshly inventoried.
-function observedLabel(host: HostView): string {
+function healthCheckedLabel(host: HostView): string {
   if (host.health === 'unknown' || host.health_checked_at_ms == null) return 'Not yet tested';
   return new Date(host.health_checked_at_ms).toLocaleTimeString();
+}
+
+// When the host's sessions and capacity were last inventoried. When the daemon
+// marks the capacity stale, the time is shown as last known, so retained
+// capacity is never presented as freshly observed.
+function capacityLabel(host: HostView): string {
+  if (host.observed_at_ms == null) return 'Not yet inventoried';
+  const when = new Date(host.observed_at_ms).toLocaleTimeString();
+  return host.stale ? `Last known ${when}` : when;
 }
 
 export function ExecutionScreen() {
@@ -462,8 +471,10 @@ export function ExecutionScreen() {
                 <dd>
                   {selectedHost.used_slots} / {selectedHost.concurrency_limit} slots
                 </dd>
-                <dt>Observed</dt>
-                <dd>{observedLabel(selectedHost)}</dd>
+                <dt>Inventory</dt>
+                <dd data-testid="host-inventory">{capacityLabel(selectedHost)}</dd>
+                <dt>Health checked</dt>
+                <dd data-testid="host-health-checked">{healthCheckedLabel(selectedHost)}</dd>
                 <dt>A2A scope</dt>
                 <dd>
                   {selectedHost.a2a_scope ? (

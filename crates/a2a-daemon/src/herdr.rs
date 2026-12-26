@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -289,20 +289,53 @@ fn request(
         .map_err(|e| HerdrError::Transport(e.to_string()))
 }
 
+/// Read one newline-terminated response under the overall deadline. The read is
+/// re-armed with the time left before each syscall and the deadline is checked
+/// between reads, so a peer that trickles bytes just under a per-read timeout
+/// cannot keep the exchange alive past the budget: the whole response, not just
+/// each read, is bounded. The byte cap guards against a runaway peer.
+fn read_line_bounded(
+    reader: &mut BufReader<UnixStream>,
+    deadline: Instant,
+) -> Result<String, HerdrError> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return Err(HerdrError::Transport("timed out".to_string()));
+        }
+        arm(reader.get_ref(), deadline)?;
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => return Err(HerdrError::Transport("connection closed".to_string())),
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+                if buf.len() as u64 > MAX_RESPONSE_BYTES {
+                    return Err(HerdrError::Protocol("response too large".to_string()));
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(HerdrError::Transport("timed out".to_string()));
+            }
+            Err(e) => return Err(HerdrError::Transport(e.to_string())),
+        }
+    }
+    String::from_utf8(buf).map_err(|e| HerdrError::Protocol(e.to_string()))
+}
+
 fn read_result(
     reader: &mut BufReader<UnixStream>,
     deadline: Instant,
     id: u64,
 ) -> Result<Value, HerdrError> {
-    arm(reader.get_ref(), deadline)?;
-    let mut line = String::new();
-    let read = reader
-        .take(MAX_RESPONSE_BYTES)
-        .read_line(&mut line)
-        .map_err(|e| HerdrError::Transport(e.to_string()))?;
-    if read == 0 {
-        return Err(HerdrError::Transport("connection closed".to_string()));
-    }
+    let line = read_line_bounded(reader, deadline)?;
     let value: Value =
         serde_json::from_str(line.trim_end()).map_err(|e| HerdrError::Protocol(e.to_string()))?;
     if value.get("id").and_then(Value::as_u64) != Some(id) {
@@ -526,6 +559,7 @@ impl HerdrControl for MemoryHerdr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use std::os::unix::net::UnixListener;
     use std::thread;
 
@@ -740,6 +774,61 @@ mod tests {
         closed_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("the client worker did not release the socket");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_partial_response_that_never_completes_times_out_and_releases_the_socket() {
+        let dir = socket_dir();
+        let path = dir.join("default.sock");
+        // Reply to the handshake, then for the call send a partial line with no
+        // terminating newline and never finish it. A per-read idle timeout alone
+        // would be reset by the trickle; the whole-exchange bound must still fire,
+        // the call must return inside a generous ceiling, and the worker must then
+        // close its end, which the server observes as EOF.
+        let listener = UnixListener::bind(&path).unwrap();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream);
+                // Read and answer the hello (id 1).
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let mut out = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0", "id": 1, "result": {"version": "0.1.23"},
+                }))
+                .unwrap();
+                out.push(b'\n');
+                reader.get_mut().write_all(&out).unwrap();
+                reader.get_mut().flush().unwrap();
+                // Read the call request (id 2), then trickle a partial, unfinished
+                // response line and stall, keeping the connection open.
+                let mut call = String::new();
+                let _ = reader.read_line(&mut call);
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\"");
+                let _ = reader.get_mut().flush();
+                // Hold the connection until the client releases it.
+                let mut buf = [0u8; 64];
+                loop {
+                    match reader.get_mut().read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = closed_tx.send(());
+                            break;
+                        }
+                        Ok(_) => continue,
+                    }
+                }
+            }
+        });
+        let client = SocketHerdrControl::at_with_timeout(&path, Duration::from_millis(300));
+        let started = Instant::now();
+        assert!(matches!(client.read("t1"), Err(HerdrError::Transport(_))));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        closed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the client worker did not release the socket on a partial response");
         std::fs::remove_dir_all(&dir).ok();
     }
 

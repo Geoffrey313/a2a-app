@@ -765,16 +765,67 @@ enum Resolved {
     TimedOut,
 }
 
-/// Resolve the first address for `address`, waiting at most `budget`. The
-/// blocking system resolver runs under the shared bound, so a slow resolver
-/// cannot hold the probe past its deadline; a timeout is reported as such rather
-/// than as an unresolved address.
+/// The number of system-resolver worker threads currently outstanding, and the
+/// cap on them. `std` cannot cancel a blocking `getaddrinfo`, so a slow resolver
+/// would otherwise accumulate threads without bound. Capping the count, and
+/// releasing each permit when its worker finishes, bounds the retained work; the
+/// caller's wait is bounded separately by the deadline.
+static ACTIVE_RESOLVERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_ACTIVE_RESOLVERS: usize = 8;
+
+/// A reservation for one resolver worker, released when the worker thread exits
+/// (including on unwind), even if the caller already stopped waiting.
+struct ResolverPermit;
+
+impl Drop for ResolverPermit {
+    fn drop(&mut self) {
+        ACTIVE_RESOLVERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Reserve a resolver permit if the cap is not reached.
+fn acquire_resolver_permit() -> bool {
+    use std::sync::atomic::Ordering;
+    let mut cur = ACTIVE_RESOLVERS.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_ACTIVE_RESOLVERS {
+            return false;
+        }
+        match ACTIVE_RESOLVERS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Resolve the first address for `address`, waiting at most `budget`.
+///
+/// A literal `ip:port` is parsed directly, with no name resolution and no worker
+/// thread, so the common configured address is fully bounded. A hostname needs
+/// the blocking system resolver, which `std` cannot cancel: it runs under a
+/// permit so the number of outstanding resolver threads is bounded, each permit
+/// released when its worker ends, and the caller waits at most `budget`. A
+/// timeout or an exhausted cap is reported as not answering rather than as an
+/// unresolved address.
 fn resolve_bounded(address: &str, budget: Duration) -> Resolved {
+    use std::net::SocketAddr;
     if budget.is_zero() {
+        return Resolved::TimedOut;
+    }
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Resolved::Addr(addr);
+    }
+    if !acquire_resolver_permit() {
         return Resolved::TimedOut;
     }
     let address = address.to_string();
     match run_bounded(budget, move || {
+        let _permit = ResolverPermit;
         use std::net::ToSocketAddrs;
         Ok(address.to_socket_addrs().ok().and_then(|mut a| a.next()))
     }) {
@@ -1082,6 +1133,39 @@ mod tests {
         assert_eq!(tested.health, HostHealth::Connected);
         assert_eq!(tested.observed_at_ms, capacity_time);
         assert!(tested.health_checked_at_ms.is_some());
+    }
+
+    #[test]
+    fn a_literal_address_resolves_without_a_resolver_thread() {
+        use std::sync::atomic::Ordering;
+        let before = ACTIVE_RESOLVERS.load(Ordering::SeqCst);
+        // A literal ip:port takes the fast path: resolved directly, no worker.
+        match resolve_bounded("127.0.0.1:8787", Duration::from_secs(1)) {
+            Resolved::Addr(addr) => assert_eq!(addr.port(), 8787),
+            other => panic!(
+                "expected an address, got {:?}",
+                matches!(other, Resolved::None)
+            ),
+        }
+        assert_eq!(ACTIVE_RESOLVERS.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn a_zero_budget_resolution_reports_timed_out() {
+        assert!(matches!(
+            resolve_bounded("example.test:8787", Duration::ZERO),
+            Resolved::TimedOut
+        ));
+    }
+
+    #[test]
+    fn a_hostname_resolution_releases_its_permit() {
+        use std::sync::atomic::Ordering;
+        let before = ACTIVE_RESOLVERS.load(Ordering::SeqCst);
+        // localhost resolves quickly; whatever the outcome, the permit taken for
+        // the resolver worker is released once the worker finishes.
+        let _ = resolve_bounded("localhost:8787", Duration::from_secs(2));
+        assert_eq!(ACTIVE_RESOLVERS.load(Ordering::SeqCst), before);
     }
 
     /// A minimal event store for state tests that do not exercise the journal.
