@@ -143,8 +143,10 @@ describe('App', () => {
     // unhandled rejection crashing the preview.
     await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
     expect(screen.getByTestId('flow-state')).toHaveTextContent('idle');
-    // No command is issued because the subscription never succeeded.
-    expect(h.invoke).not.toHaveBeenCalled();
+    // No flow command is issued because the subscription never succeeded. The
+    // projects list load on mount is unrelated to the flow subscription.
+    const flowCommands = h.invoke.mock.calls.filter((call) => call[0] === 'send_command');
+    expect(flowCommands).toHaveLength(0);
   });
 
   it('unlistens and rejoins cleanly after a reopen', async () => {

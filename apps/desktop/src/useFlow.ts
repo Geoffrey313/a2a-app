@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import { eventsSince, getState, onFlowEvent, openSession, sendCommand } from './api/ipc';
+import { describeError } from './api/errors';
 import type { Command, FlowEvent, FlowState } from './api/types';
 
 const RETRY_BASE_MS = 200;
@@ -113,7 +114,7 @@ export function useFlow() {
           if (cancelled) {
             break;
           }
-          setError(String(reason));
+          setError(describeError(reason));
           await new Promise((resolve) => setTimeout(resolve, delayMs));
           delayMs = Math.min(delayMs * 2, RETRY_MAX_MS);
         }
@@ -137,7 +138,7 @@ export function useFlow() {
       try {
         apply(await sendCommand(sessionId, command));
       } catch (reason) {
-        setError(String(reason));
+        setError(describeError(reason));
       }
     },
     [apply],

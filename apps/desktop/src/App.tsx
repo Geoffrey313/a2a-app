@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, BookOpen, Cpu, FileText, Workflow } from 'lucide-react';
+import { Activity, BookOpen, Cpu, FileText, FolderGit2, Workflow } from 'lucide-react';
 import { APP_NAME } from './appInfo';
 import { AppShell, Sidebar, TopBar, InspectorPanel } from './shell';
 import type { SidebarGroup } from './shell';
@@ -8,11 +8,16 @@ import { FlowView } from './flow/FlowView';
 import { AgentsScreen } from './agents/AgentsScreen';
 import { SkillsScreen } from './skills/SkillsScreen';
 import { WorkflowsScreen } from './workflows/WorkflowsScreen';
+import { ProjectsView } from './projects/ProjectsView';
+import { NewFlowEntry } from './projects/NewFlowEntry';
+import { useProjects } from './projects/useProjects';
+import { ipcGateway } from './projects/gateway';
+import type { LaunchIntent } from './projects/types';
 import { SpecSourcePanel, SpecInspectorBody } from './Providers';
 import { useSpecSource } from './useSpecSource';
 import { openSession } from './api/ipc';
 
-type View = 'flow' | 'agents' | 'skills' | 'providers' | 'workflows';
+type View = 'flow' | 'agents' | 'skills' | 'projects' | 'providers' | 'workflows';
 
 const NAV: SidebarGroup[] = [
   {
@@ -22,6 +27,7 @@ const NAV: SidebarGroup[] = [
       { id: 'agents', label: 'Agents', icon: <Cpu size={15} /> },
       { id: 'skills', label: 'Skills', icon: <BookOpen size={15} /> },
       { id: 'workflows', label: 'Workflows', icon: <Workflow size={15} /> },
+      { id: 'projects', label: 'Projects', icon: <FolderGit2 size={15} /> },
       { id: 'providers', label: 'Providers', icon: <FileText size={15} /> },
     ],
   },
@@ -29,6 +35,12 @@ const NAV: SidebarGroup[] = [
 
 export default function App() {
   const [view, setView] = useState<View>('flow');
+
+  // The Projects screen, wired to the daemon through the Tauri IPC gateway.
+  // "Validate and launch" relays a prepared New Flow entry, shown beside the
+  // list until dismissed.
+  const [launchIntent, setLaunchIntent] = useState<LaunchIntent | null>(null);
+  const projects = useProjects(ipcGateway);
 
   // A session dedicated to the local specification source, opened lazily the
   // first time the Providers view is shown. Attachment is session-scoped on the
@@ -81,6 +93,25 @@ export default function App() {
         {view === 'agents' && <AgentsScreen />}
         {view === 'skills' && <SkillsScreen />}
         {view === 'workflows' && <WorkflowsScreen />}
+        {view === 'projects' && (
+          <>
+            <ProjectsView
+              projects={projects.projects}
+              error={projects.error}
+              busy={projects.busy}
+              onCreate={projects.create}
+              onImport={projects.importRepo}
+              onUpdate={projects.update}
+              onValidate={projects.validate}
+              onLaunch={projects.launch}
+              onAddWorktree={projects.addWorktree}
+              onRemoveWorktree={projects.removeWorktree}
+              onDelete={projects.remove}
+              onLaunchIntent={setLaunchIntent}
+            />
+            <NewFlowEntry intent={launchIntent} onDismiss={() => setLaunchIntent(null)} />
+          </>
+        )}
         {view === 'providers' && (
           <section aria-label="Providers" className="view">
             <SpecSourcePanel spec={spec} />

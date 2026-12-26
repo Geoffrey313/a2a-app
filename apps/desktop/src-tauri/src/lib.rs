@@ -15,6 +15,9 @@
 use std::collections::BTreeSet;
 
 use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
+use a2a_core::projects::{
+    LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
+};
 use a2a_core::skills::SkillValidation;
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
@@ -83,6 +86,147 @@ fn resolve_base(raw: Option<String>) -> Result<String, String> {
 
 fn to_message(err: ClientError) -> String {
     err.to_string()
+}
+
+/// A typed IPC error for the projects commands. Carrying the daemon's exact
+/// error `code` (not only a flattened message) lets the WebView decide, for
+/// instance, whether a refused session is safe to reopen and retry, without
+/// string-matching a free-text message that could contain a look-alike token.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CommandError {
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    Transport {
+        message: String,
+    },
+    Decode {
+        message: String,
+    },
+    Timeout,
+}
+
+impl From<ClientError> for CommandError {
+    fn from(err: ClientError) -> Self {
+        match err {
+            ClientError::Api { status, error } => CommandError::Api {
+                status,
+                code: error.code,
+                message: error.message,
+            },
+            ClientError::Http(e) => CommandError::Transport {
+                message: e.to_string(),
+            },
+            ClientError::Decode(e) => CommandError::Decode {
+                message: e.to_string(),
+            },
+            ClientError::Timeout => CommandError::Timeout,
+        }
+    }
+}
+
+#[tauri::command]
+async fn list_projects(state: State<'_, DesktopState>) -> Result<Vec<Project>, CommandError> {
+    client::list_projects(&state.client, &state.base)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn get_project(state: State<'_, DesktopState>, id: String) -> Result<Project, CommandError> {
+    client::get_project(&state.client, &state.base, &id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn create_project(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    input: ProjectInput,
+) -> Result<Project, CommandError> {
+    client::create_project(&state.client, &state.base, &session_id, &input)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn import_project(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    input: ProjectInput,
+) -> Result<Project, CommandError> {
+    client::import_project(&state.client, &state.base, &session_id, &input)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn update_project(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    id: String,
+    patch: ProjectPatch,
+) -> Result<Project, CommandError> {
+    client::update_project(&state.client, &state.base, &session_id, &id, &patch)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn delete_project(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    id: String,
+) -> Result<(), CommandError> {
+    client::delete_project(&state.client, &state.base, &session_id, &id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn validate_project(state: State<'_, DesktopState>, id: String) -> Result<(), CommandError> {
+    client::validate_project(&state.client, &state.base, &id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn project_launch_intent(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<LaunchIntent, CommandError> {
+    client::project_launch_intent(&state.client, &state.base, &id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn add_worktree(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    id: String,
+    input: WorktreeInput,
+) -> Result<Worktree, CommandError> {
+    client::add_worktree(&state.client, &state.base, &session_id, &id, &input)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn remove_worktree(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    id: String,
+    name: String,
+    owner: WorktreeOwner,
+) -> Result<(), CommandError> {
+    client::remove_worktree(&state.client, &state.base, &session_id, &id, &name, &owner)
+        .await
+        .map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -359,7 +503,17 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             import_workflow,
             list_workflow_versions,
             add_workflow_version,
-            validate_workflow
+            validate_workflow,
+            list_projects,
+            get_project,
+            create_project,
+            import_project,
+            update_project,
+            delete_project,
+            validate_project,
+            project_launch_intent,
+            add_worktree,
+            remove_worktree
         ])
 }
 
