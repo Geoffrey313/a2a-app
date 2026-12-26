@@ -305,6 +305,50 @@ describe('WorkflowsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('keeps an imported workflow shown when an earlier selection resolves late', async () => {
+    templates.push({
+      id: 't2',
+      versions: [{ revision: 1, manifest: demoManifest('Demo B'), files: demoFiles(), sha: 'b-r1' }],
+    });
+    const fallback = h.invoke.getMockImplementation();
+    let releaseB: (() => void) | undefined;
+    let detailCalls = 0;
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_workflow' && args?.id === 't2') {
+        detailCalls += 1;
+        const t = templates[1];
+        return new Promise((resolve) => {
+          releaseB = () => resolve(detailOf(t));
+        });
+      }
+      return fallback?.(cmd, args);
+    });
+
+    renderScreen();
+    const inspector = await screen.findByLabelText('Workflow detail');
+    await within(inspector).findByRole('heading', { name: 'Demo review', level: 3 });
+
+    // Select B; its detail load is held while a workflow is imported.
+    await userEvent.click(screen.getByRole('button', { name: 'Select Demo B' }));
+    await waitFor(() => expect(detailCalls).toBe(1));
+    await userEvent.click(screen.getByRole('button', { name: 'Import workflow' }));
+    fireEvent.change(screen.getByLabelText('Manifest (workflow.yaml)'), {
+      target: { value: 'name: Fresh flow\nprotocol_file: protocol.md' },
+    });
+    fireEvent.change(screen.getByLabelText('Protocol files (JSON: name to content)'), {
+      target: { value: '{"protocol.md":"p"}' },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await within(inspector).findByRole('heading', { name: 'Fresh flow', level: 3 });
+
+    // B resolves after the import: the imported workflow stays in the inspector.
+    releaseB?.();
+    await waitFor(() =>
+      expect(within(inspector).getByRole('heading', { name: 'Fresh flow', level: 3 })).toBeInTheDocument(),
+    );
+    expect(within(inspector).queryByRole('heading', { name: 'Demo B', level: 3 })).not.toBeInTheDocument();
+  });
+
   it('edits the auto-writeback default and stores it in a new version', async () => {
     renderScreen();
     await screen.findByLabelText('Workflow detail');

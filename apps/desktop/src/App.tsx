@@ -42,6 +42,13 @@ export default function App() {
   const [launchIntent, setLaunchIntent] = useState<LaunchIntent | null>(null);
   const projects = useProjects(ipcGateway);
   const reloadProjects = projects.reload;
+  // The entry is shown only while its project is still listed: a launch
+  // response that arrives after the project was deleted cannot bring it back.
+  // Project ids are random UUIDs and are never reused.
+  const shownIntent =
+    launchIntent && projects.projects.some((p) => p.id === launchIntent.project_id)
+      ? launchIntent
+      : null;
 
   // Reload the project list each time the Projects view opens, so a list that
   // failed to load (for example a daemon started after the app) recovers on the
@@ -130,7 +137,7 @@ export default function App() {
               }}
               onLaunchIntent={setLaunchIntent}
             />
-            <NewFlowEntry intent={launchIntent} onDismiss={() => setLaunchIntent(null)} />
+            <NewFlowEntry intent={shownIntent} onDismiss={() => setLaunchIntent(null)} />
           </>
         )}
         {view === 'providers' && (

@@ -113,10 +113,15 @@ export function ProjectsView({
   const [form, setForm] = useState<ProjectForm | null>(null);
   const [providerDraft, setProviderDraft] = useState('');
   const [worktreeForm, setWorktreeForm] = useState<WorktreeForm | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // A status notice about one project. It is shown only while that project is
+  // still listed, so a validate or launch response that arrives after the
+  // project was deleted cannot report on a project that no longer exists.
+  const [notice, setNotice] = useState<{ text: string; projectId: string } | null>(null);
   const statusId = useId();
 
   const selected = projects.find((p) => p.id === selectedId) ?? null;
+  const shownNotice =
+    notice && projects.some((p) => p.id === notice.projectId) ? notice.text : '';
 
   const columns: Array<DataTableColumn<Project>> = [
     {
@@ -252,7 +257,7 @@ export function ProjectsView({
   const validate = async (id: string) => {
     try {
       await onValidate(id);
-      setNotice('Project validated.');
+      setNotice({ text: 'Project validated.', projectId: id });
     } catch {
       setNotice(null);
     }
@@ -263,7 +268,7 @@ export function ProjectsView({
       await onValidate(id);
       const intent = await onLaunch(id);
       onLaunchIntent?.(intent);
-      setNotice(`Launch ready for ${intent.base_branch}.`);
+      setNotice({ text: `Launch ready for ${intent.base_branch}.`, projectId: id });
     } catch {
       setNotice(null);
     }
@@ -319,7 +324,7 @@ export function ProjectsView({
         <p role="alert">{error}</p>
       ) : (
         <p role="status" id={statusId}>
-          {notice ?? ''}
+          {shownNotice}
         </p>
       )}
 

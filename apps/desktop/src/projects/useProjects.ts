@@ -3,7 +3,7 @@
 // transport detail, so it drives the same ProjectsView the app and Storybook
 // render, differing only by the injected gateway.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { describeError } from '../api/errors';
 import type { ProjectsGateway } from './gateway';
 import type {
@@ -35,12 +35,20 @@ export function useProjects(gateway: ProjectsGateway): ProjectsController {
   const [projects, setProjects] = useState<Project[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const latestLoad = useRef(0);
 
+  // Load the list. Only the most recently started load applies its result or
+  // error, so a slow earlier load cannot overwrite a newer list or raise a
+  // stale alert above it.
   const reload = useCallback(async () => {
+    const load = ++latestLoad.current;
     try {
-      setProjects(await gateway.list());
+      const listed = await gateway.list();
+      if (load !== latestLoad.current) return;
+      setProjects(listed);
       setError(null);
     } catch (reason) {
+      if (load !== latestLoad.current) return;
       setError(describeError(reason));
     }
   }, [gateway]);

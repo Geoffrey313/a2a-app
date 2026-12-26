@@ -132,21 +132,21 @@ export function WorkflowsScreen() {
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [validation, setValidation] = useState<ValidationOutcome | null>(null);
 
-  // The most recently requested selection. A detail load that resolves after a
-  // newer selection was made is discarded, so a slow response for a previous
-  // template cannot overwrite the one the user now has selected.
-  const latestSelection = useRef<string | null>(null);
+  // Incremented each time the inspector is pointed at a template, by a selection
+  // or by an import. A detail load applies only if no newer change happened
+  // since it started, so a slow response cannot replace what is now shown.
+  const detailGeneration = useRef(0);
 
   const selectWorkflow = useCallback(async (id: string) => {
-    latestSelection.current = id;
+    const generation = ++detailGeneration.current;
     setValidation(null);
     setActionError(null);
     try {
       const loaded = await getWorkflow(id);
-      if (latestSelection.current !== id) return;
+      if (generation !== detailGeneration.current) return;
       setDetail(loaded);
     } catch (e) {
-      if (latestSelection.current !== id) return;
+      if (generation !== detailGeneration.current) return;
       setActionError(messageOf(e, 'failed to load the workflow'));
     }
   }, []);
@@ -186,6 +186,7 @@ export function WorkflowsScreen() {
     setImporting(true);
     try {
       const created = await importWorkflow({ manifest_yaml: importYaml, files });
+      detailGeneration.current += 1;
       await refreshList();
       setDetail(created);
       setImportOpen(false);

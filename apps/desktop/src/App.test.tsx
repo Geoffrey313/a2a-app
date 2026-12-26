@@ -270,6 +270,90 @@ describe('App', () => {
     );
   });
 
+  it('does not recreate the New Flow entry when a launch resolves after the delete', async () => {
+    let projects: unknown[] = [DEMO_PROJECT];
+    let releaseLaunch: (() => void) | undefined;
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          return Promise.resolve([]);
+        case 'list_projects':
+          return Promise.resolve(projects);
+        case 'validate_project':
+          return Promise.resolve(null);
+        case 'project_launch_intent':
+          return new Promise((resolve) => {
+            releaseLaunch = () =>
+              resolve({ project_id: 'p1', repository: '/repos/one', base_branch: 'main' });
+          });
+        case 'delete_project':
+          projects = [];
+          return Promise.resolve(null);
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    fireEvent.click(await screen.findByText('Repo One'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Validate and launch' }));
+    await waitFor(() => expect(releaseLaunch).toBeDefined());
+
+    // The project is deleted while the launch response is still pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByText('Repo One')).not.toBeInTheDocument());
+
+    // The late launch response must not bring back an entry for a deleted project.
+    await act(async () => {
+      releaseLaunch?.();
+    });
+    expect(screen.queryByRole('region', { name: 'New flow entry' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Launch ready/)).not.toBeInTheDocument();
+  });
+
+  it('ignores a late failure of an earlier project list load', async () => {
+    let listCalls = 0;
+    let failFirst: (() => void) | undefined;
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          return Promise.resolve([]);
+        case 'list_projects':
+          listCalls += 1;
+          if (listCalls === 1) {
+            // The load started on mount is held, then fails late.
+            return new Promise((_, reject) => {
+              failFirst = () => reject({ kind: 'transport', message: 'daemon unavailable' });
+            });
+          }
+          return Promise.resolve([DEMO_PROJECT]);
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    render(<App />);
+    // Opening Projects starts a newer load, which succeeds.
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+    await screen.findByText('Repo One');
+
+    // The mount load fails afterwards: no stale alert appears above the list.
+    await act(async () => {
+      failFirst?.();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText('Repo One')).toBeInTheDocument();
+  });
+
   it('keeps the app running when a project delete is refused', async () => {
     h.invoke.mockImplementation((cmd: string) => {
       switch (cmd) {
