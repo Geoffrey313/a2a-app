@@ -704,17 +704,28 @@ fn redact_url_prefix(value: &str) -> Option<(String, usize)> {
     }
     let after_scheme = scheme_end + 3;
     let rest_all = &value[after_scheme..];
-    // Bound the URL to the next field delimiter so packed fields are not consumed.
-    let url_len = bare_value_end(rest_all);
-    let rest = &rest_all[..url_len];
-    let at = rest.find('@')?;
-    let path = rest.find('/').unwrap_or(rest.len());
-    // An '@' after the first path separator is not userinfo.
-    if at >= path {
-        return None;
-    }
-    let redacted = format!("{}://{}{}", &value[..scheme_end], REDACTED, &rest[at..]);
-    Some((redacted, after_scheme + url_len))
+    // The authority (userinfo, host, port) runs to the first path, query or
+    // fragment delimiter, or to a character that cannot appear in it (whitespace
+    // or a quote). The userinfo '@' is found inside the authority: userinfo may
+    // itself contain URI sub-delims such as ',', ';' or ')', so bounding the
+    // search at a field delimiter would truncate it before the '@' and leave the
+    // userinfo unmasked. An '@' only after the first path separator is excluded,
+    // since the authority ends there.
+    let authority_end = rest_all
+        .find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'') || c.is_whitespace())
+        .unwrap_or(rest_all.len());
+    let at = rest_all[..authority_end].find('@')?;
+    // The host, port and path are bounded to the next field delimiter so packed
+    // fields that follow are not consumed; the URL extends at least through the
+    // authority, because a field delimiter before the '@' belongs to the userinfo.
+    let end = bare_value_end(rest_all).max(authority_end);
+    let redacted = format!(
+        "{}://{}{}",
+        &value[..scheme_end],
+        REDACTED,
+        &rest_all[at..end]
+    );
+    Some((redacted, after_scheme + end))
 }
 
 /// Whether `token` is a whole opaque credential whose only `=` characters are
@@ -1199,6 +1210,30 @@ mod tests {
         let basic = redact_secrets("Authorization:Basic dXNlcjpwYXNzd29yZA==");
         assert!(basic.contains("Basic"));
         assert!(!basic.contains("dXNlcjpwYXNzd29yZA"));
+    }
+
+    #[test]
+    fn url_userinfo_with_uri_punctuation_is_still_masked() {
+        // The password holds URI sub-delims (',' ';' ')') that are legal in
+        // userinfo. The '@' is found within the authority, so the userinfo is
+        // masked and does not survive by truncating the field scan early.
+        let bare = redact_secrets("https://alice:s3cr3t,Tok;en)v@git.example.com/repo");
+        assert!(bare.contains("https://«redacted»@git.example.com/repo"));
+        assert!(!bare.contains("s3cr3t"));
+        assert!(!bare.contains("Tok;en"));
+
+        // The same inside a JSON string value under an ordinary key.
+        let in_json = redact_secrets(r#"{"endpoint":"https://u:p,a;b)c@host.example.com/x"}"#);
+        assert!(in_json.contains("\"https://«redacted»@host.example.com/x\""));
+        assert!(!in_json.contains("p,a;b)c"));
+
+        // A packed field after the URL is still preserved and re-processed, with
+        // the punctuated userinfo masked.
+        let packed = redact_secrets("url=https://u:a,b;c@host.example.com/p,token=def456");
+        assert!(packed.contains("url=https://«redacted»@host.example.com/p"));
+        assert!(packed.contains("token=«redacted»"));
+        assert!(!packed.contains("a,b;c"));
+        assert!(!packed.contains("def456"));
     }
 
     #[test]
