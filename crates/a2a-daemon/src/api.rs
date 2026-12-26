@@ -18,10 +18,14 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use a2a_core::agents::{EngineProfile, RoleAssignments};
+use a2a_core::spec::{SpecError, DEFAULT_PREVIEW_BYTES, DEFAULT_PREVIEW_LINES};
 use a2a_core::workflow::{CommandError, Event};
 
 use crate::agents_store::{ProfileInput, StoreError};
-use crate::dto::{ApiError, CommandRequest, EngineProfileDto, EventsPage, TestProfileRequest};
+use crate::dto::{
+    ApiError, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage, ResolvedSpec,
+    SpecResolveRequest, TestProfileRequest,
+};
 use crate::state::{AppState, SubmitError};
 
 const SESSION_HEADER: &str = "x-a2a-session";
@@ -57,6 +61,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/engines/{id}", patch(patch_engine))
         .route("/api/v1/engines/{id}/test", post(post_engine_test))
         .route("/api/v1/role-assignments", get(get_roles).put(put_roles))
+        .route("/api/v1/spec/resolve", post(post_spec_resolve))
+        .route("/api/v1/spec/attach", post(post_spec_attach))
+        .route("/api/v1/spec", get(get_spec))
         .with_state(state)
 }
 
@@ -220,6 +227,77 @@ async fn next_sse_event(mut state: SseState) -> Option<(Result<SseEvent, Infalli
             Err(RecvError::Closed) => return None,
         }
     }
+}
+
+async fn post_spec_resolve(
+    State(app): State<AppState>,
+    Json(req): Json<SpecResolveRequest>,
+) -> Response {
+    match app.resolve_document(req.source).await {
+        Ok(document) => {
+            let preview = document.preview(DEFAULT_PREVIEW_LINES, DEFAULT_PREVIEW_BYTES);
+            let resolved = ResolvedSpec {
+                id: document.id,
+                title: preview.title.clone(),
+                source: document.source,
+                preview,
+            };
+            (StatusCode::OK, Json(resolved)).into_response()
+        }
+        Err(e) => spec_error(&e),
+    }
+}
+
+async fn post_spec_attach(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SpecResolveRequest>,
+) -> Response {
+    let session_id = match session_from_headers(&headers) {
+        Some(id) => id,
+        None => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "missing_session",
+                "a valid X-A2A-Session header is required",
+            )
+        }
+    };
+    if !app.session_is_open(session_id) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "unknown_session",
+            "the session is not open",
+        );
+    }
+    match app.attach_spec(req.source).await {
+        Ok(attached) => (StatusCode::OK, Json(attached)).into_response(),
+        Err(e) => spec_error(&e),
+    }
+}
+
+async fn get_spec(State(app): State<AppState>) -> Response {
+    (
+        StatusCode::OK,
+        Json(AttachedSpecView {
+            attached: app.attached_spec(),
+        }),
+    )
+        .into_response()
+}
+
+/// Map a specification failure to its HTTP status and stable error code.
+fn spec_error(e: &SpecError) -> Response {
+    let (status, code) = match e {
+        SpecError::NotFound => (StatusCode::NOT_FOUND, "spec_not_found"),
+        SpecError::NotMarkdown => (StatusCode::UNPROCESSABLE_ENTITY, "not_markdown"),
+        SpecError::Empty => (StatusCode::UNPROCESSABLE_ENTITY, "spec_empty"),
+        SpecError::Ambiguous => (StatusCode::CONFLICT, "ambiguous_source"),
+        SpecError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "spec_too_large"),
+        SpecError::NotRegularFile => (StatusCode::UNPROCESSABLE_ENTITY, "not_regular_file"),
+        SpecError::Unreadable { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "spec_unreadable"),
+    };
+    error(status, code, &e.to_string())
 }
 
 fn to_sse(event: &Event) -> SseEvent {

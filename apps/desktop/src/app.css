@@ -1,0 +1,44 @@
+/* Layout helpers for the desktop views. Spacing, radii and colors come from the
+   @a2a/design-system tokens; this file introduces no hardcoded design values. */
+
+.view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.command-row {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.muted {
+  margin: 0;
+  color: var(--secondary);
+}
+
+.excerpt {
+  margin: 0;
+  padding: var(--space-2);
+  background: var(--sidebar);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-sm);
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 320px;
+  font-family: inherit;
+}
