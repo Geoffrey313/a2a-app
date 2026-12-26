@@ -329,6 +329,17 @@ fn redact_line(line: &str, carry_in: Carry, out: &mut String) -> Carry {
         if rest.is_empty() {
             break;
         }
+        // A JSON object or array is redacted by parsing it, so nested fields,
+        // quoted keys with any spacing, scheme colons in string values and a
+        // separator fused with its value are all handled structurally rather
+        // than by the token heuristic. Only outside a quoted value already under
+        // redaction, and only on a clean boundary (`carry` is `None`).
+        if matches!(carry, Carry::None) && rest.starts_with(['{', '[']) {
+            if let Some(consumed) = redact_json_prefix(rest, out) {
+                rest = &rest[consumed..];
+                continue;
+            }
+        }
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = &rest[..tok_end];
         rest = &rest[tok_end..];
@@ -363,12 +374,17 @@ fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
             }
         }
         Carry::SepThenRedact => {
-            if token == ":" || token == "=" {
-                out.push_str(token);
-                Carry::RedactNext
-            } else {
-                // Not the expected separator: process this token from scratch.
-                redact_token(token, out)
+            // The separator may be its own token (`key : value`) or share a token
+            // with the value (`key :value`). In both cases the pending key is
+            // sensitive, so emit the separator and mask the value that follows it.
+            match token.chars().next() {
+                Some(sep @ (':' | '=')) => {
+                    out.push(sep);
+                    handle_keyed_value(true, &token[sep.len_utf8()..], out)
+                }
+                // Not the expected separator: the hint word was not a key after
+                // all, so process this token from scratch.
+                _ => redact_token(token, out),
             }
         }
         Carry::None => redact_token(token, out),
@@ -725,6 +741,99 @@ fn is_opaque_secret(token: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-' | '='))
 }
 
+/// Redact a JSON object or array that begins at `src`. On a successful parse,
+/// emit the re-serialized, redacted value and return the number of input bytes
+/// it consumed, so the caller resumes right after it. On any parse error return
+/// `None`, so a `{`/`[` that does not open well-formed JSON falls back to the
+/// token heuristic. Parsing the structure, rather than scanning tokens, is what
+/// makes nested objects, arrays, quoted keys with arbitrary spacing and scheme
+/// colons in values safe in one place.
+fn redact_json_prefix(src: &str, out: &mut String) -> Option<usize> {
+    let mut stream = serde_json::Deserializer::from_str(src).into_iter::<serde_json::Value>();
+    let mut value = match stream.next()? {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
+    let consumed = stream.byte_offset();
+    redact_json_value(&mut value);
+    let rendered = serde_json::to_string(&value).ok()?;
+    out.push_str(&rendered);
+    Some(consumed)
+}
+
+/// Mask secrets inside a parsed JSON value in place. A value under a sensitive
+/// key is masked whole, whatever its shape, so no secret under such a key can
+/// survive in a child. Any other value is walked: objects and arrays recurse,
+/// and a string scalar is checked by format (credential URL or opaque token).
+fn redact_json_value(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if hints_secret(key) {
+                    *child = Value::String(REDACTED.to_string());
+                } else {
+                    redact_json_value(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        Value::String(text) => {
+            if let Some(masked) = redact_scalar_string(text) {
+                *text = masked;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mask a JSON string scalar by format, independent of any field name: a
+/// credential-bearing URL keeps its scheme, host and path but loses its
+/// userinfo, and an opaque credential is masked whole. Returns `None` when the
+/// string holds neither, so ordinary text is kept. The whole string is the
+/// value here (it came from the parser), so there is no trailing field to bound.
+fn redact_scalar_string(text: &str) -> Option<String> {
+    if let Some(masked) = mask_url_userinfo(text) {
+        return Some(masked);
+    }
+    if is_opaque_secret(text) {
+        return Some(REDACTED.to_string());
+    }
+    None
+}
+
+/// If `text` is a whole `scheme://user:pass@host/...` URL carrying userinfo,
+/// return it with the userinfo replaced by the marker. Unlike `redact_url_prefix`
+/// this is not bounded to a field delimiter, because a parsed JSON string has no
+/// trailing field: a `,` or `}` inside it is literal content, not a separator.
+fn mask_url_userinfo(text: &str) -> Option<String> {
+    let scheme_end = text.find("://")?;
+    if scheme_end == 0
+        || !text[..scheme_end]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let rest = &text[scheme_end + 3..];
+    let at = rest.find('@')?;
+    let path = rest.find('/').unwrap_or(rest.len());
+    // An '@' after the first path separator is not userinfo.
+    if at >= path {
+        return None;
+    }
+    Some(format!(
+        "{}://{}{}",
+        &text[..scheme_end],
+        REDACTED,
+        &rest[at..]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,6 +1124,46 @@ mod tests {
         let spaced_bare = redact_secrets("api_key : s3cr3tValue");
         assert!(spaced_bare.contains("api_key : «redacted»"));
         assert!(!spaced_bare.contains("s3cr3tValue"));
+    }
+
+    #[test]
+    fn structured_json_is_redacted_by_parsing() {
+        // A separator fused with its value inside an object: the structural parse
+        // masks the value whatever the spacing around the colon.
+        let fused = redact_secrets(r#"{"api_key" :"s3cr3tValue"}"#);
+        assert!(fused.contains("\"api_key\":\"«redacted»\""));
+        assert!(!fused.contains("s3cr3tValue"));
+
+        // The same fused separator unwrapped (no surrounding object) is handled by
+        // the heuristic carry, not the parser, and the value is still masked.
+        let fused_bare = redact_secrets(r#"api_key :"s3cr3tValue""#);
+        assert!(fused_bare.contains("api_key :\"«redacted»\""));
+        assert!(!fused_bare.contains("s3cr3tValue"));
+        let fused_bare_plain = redact_secrets("token :hunter2");
+        assert!(fused_bare_plain.contains("token :«redacted»"));
+        assert!(!fused_bare_plain.contains("hunter2"));
+
+        // A JSON object embedded in a free-text line: the surrounding words are
+        // kept and the object is redacted structurally, including a nested field.
+        let embedded = redact_secrets(r#"request {"user":"bob","creds":{"password":"p"}} handled"#);
+        assert!(embedded.contains("request "));
+        assert!(embedded.contains(" handled"));
+        assert!(embedded.contains("\"user\":\"bob\""));
+        assert!(embedded.contains("\"password\":\"«redacted»\""));
+        assert!(!embedded.contains("\"p\""));
+
+        // A value under a sensitive key is masked whole even when it is an object,
+        // so no child field survives.
+        let whole = redact_secrets(r#"{"auth":{"user":"bob","pass":"p"}}"#);
+        assert!(whole.contains("\"auth\":\"«redacted»\""));
+        assert!(!whole.contains("bob"));
+        assert!(!whole.contains("\"pass\""));
+
+        // A malformed object (unterminated) does not panic and falls back to the
+        // token heuristic, which still masks the sensitive field.
+        let malformed = redact_secrets(r#"{"token":"abc""#);
+        assert!(malformed.contains("\"token\":\"«redacted»\""));
+        assert!(!malformed.contains("abc"));
     }
 
     #[test]
