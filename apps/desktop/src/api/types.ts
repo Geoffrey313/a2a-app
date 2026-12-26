@@ -145,3 +145,93 @@ export interface SkillInput {
   engines?: EngineKind[];
   roles?: Role[];
 }
+
+// --- Workflow protocol templates ---
+
+// A manifest parameter: a typed default and an optional closed set of values.
+export interface WorkflowParameter {
+  config_key?: string;
+  default: unknown;
+  allowed?: unknown[];
+}
+
+// One lifecycle state. A terminal or paused state may omit transitions. Other
+// manifest fields on the state are preserved under the index signature.
+export interface WorkflowStateDef {
+  agent?: string;
+  transitions?: Record<string, string>;
+  [key: string]: unknown;
+}
+
+// The manifest. The fields the UI reads are typed; any other field is kept
+// under the index signature so an edited manifest is sent back without loss.
+export interface WorkflowManifest {
+  name: string;
+  version: number;
+  description?: string;
+  initial_state: string;
+  terminal_states?: string[];
+  paused_states?: string[];
+  state_owner?: string;
+  role_files?: Record<string, string>;
+  protocol_file: string;
+  parameters?: Record<string, WorkflowParameter>;
+  states?: Record<string, WorkflowStateDef>;
+  [key: string]: unknown;
+}
+
+export interface PipelineStage {
+  label: string;
+  review: boolean;
+}
+
+export interface WorkflowSummary {
+  id: string;
+  name: string;
+  schema_version: number;
+  revision: number;
+  review_mode: string;
+  decomposition: string;
+  roles: string[];
+  pipeline: PipelineStage[];
+}
+
+export interface WorkflowVersionMeta {
+  revision: number;
+  manifest_sha256: string;
+  created_at_ms: number;
+}
+
+export interface WorkflowDetail {
+  id: string;
+  revision: number;
+  manifest: WorkflowManifest;
+  manifest_yaml: string;
+  files: Record<string, string>;
+  review_mode: string;
+  decomposition: string;
+  roles: string[];
+  pipeline: PipelineStage[];
+  versions: WorkflowVersionMeta[];
+}
+
+export interface ImportWorkflowRequest {
+  manifest_yaml: string;
+  files: Record<string, string>;
+}
+
+export interface NewVersionRequest {
+  base_revision: number;
+  manifest: WorkflowManifest;
+  files: Record<string, string>;
+}
+
+export interface WorkflowBodyRequest {
+  manifest: WorkflowManifest;
+  files: Record<string, string>;
+}
+
+export interface ValidationOutcome {
+  valid: boolean;
+  message?: string;
+}

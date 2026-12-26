@@ -20,8 +20,10 @@ use reqwest::Client;
 use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, AttachedSpec, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage,
-    ResolvedSpec, SessionHandshake, SkillDetail, SkillSummary, SpecResolveRequest, StateView,
-    TestProfileRequest, WorktreeRemoveRequest,
+    ImportWorkflowRequest, NewVersionRequest, ResolvedSpec, SessionHandshake, SkillDetail,
+    SkillSummary, SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome,
+    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
 
@@ -270,6 +272,18 @@ pub async fn import_skill(
     decode_json(resp).await
 }
 
+/// List the workflow templates.
+pub async fn list_workflows(
+    client: &Client,
+    base: &str,
+) -> Result<Vec<WorkflowSummary>, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/workflows"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
 /// Replace a skill's role bindings.
 pub async fn set_skill_roles(
     client: &Client,
@@ -287,6 +301,19 @@ pub async fn set_skill_roles(
     decode_json(resp).await
 }
 
+/// Read one workflow template's current version.
+pub async fn get_workflow(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<WorkflowDetail, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/workflows/{id}"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
 /// Verify a skill's presence and fingerprint.
 pub async fn validate_skill(
     client: &Client,
@@ -295,6 +322,63 @@ pub async fn validate_skill(
 ) -> Result<SkillValidation, ClientError> {
     let resp = client
         .post(format!("{base}/api/v1/skills/{id}/validate"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Import a workflow template from manifest YAML and its files.
+pub async fn import_workflow(
+    client: &Client,
+    base: &str,
+    req: &ImportWorkflowRequest,
+) -> Result<WorkflowDetail, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/workflows"))
+        .json(req)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// List a template's immutable version history.
+pub async fn list_workflow_versions(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<Vec<WorkflowVersionMeta>, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/workflows/{id}/versions"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Append a new immutable version to a template.
+pub async fn add_workflow_version(
+    client: &Client,
+    base: &str,
+    id: &str,
+    req: &NewVersionRequest,
+) -> Result<WorkflowDetail, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/workflows/{id}/versions"))
+        .json(req)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Validate a candidate body for a template.
+pub async fn validate_workflow(
+    client: &Client,
+    base: &str,
+    id: &str,
+    req: &WorkflowBodyRequest,
+) -> Result<ValidationOutcome, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/workflows/{id}/validate"))
+        .json(req)
         .send()
         .await?;
     decode_json(resp).await

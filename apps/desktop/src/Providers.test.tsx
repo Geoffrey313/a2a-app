@@ -138,7 +138,7 @@ describe('Providers (local specification source)', () => {
     expect(h.invoke).toHaveBeenCalledWith('get_attached_spec');
   });
 
-  it('surfaces an attachment failure without hiding the panel (C006-02)', async () => {
+  it('surfaces an attachment failure without hiding the panel', async () => {
     h.invoke.mockImplementation((cmd: string) => {
       switch (cmd) {
         case 'resolve_spec':
@@ -166,7 +166,7 @@ describe('Providers (local specification source)', () => {
     expect(screen.queryByTestId('spec-attached')).not.toBeInTheDocument();
   });
 
-  it('marks the preview stale and will not attach the previous path (C006-02)', async () => {
+  it('marks the preview stale and will not attach the previous path', async () => {
     h.invoke.mockImplementation((cmd: string) => {
       if (cmd === 'resolve_spec') return Promise.resolve(RESOLVED);
       if (cmd === 'get_attached_spec') return Promise.resolve({ attached: null });
@@ -187,7 +187,7 @@ describe('Providers (local specification source)', () => {
     expect(h.invoke).not.toHaveBeenCalledWith('attach_spec', expect.anything());
   });
 
-  it('does not let a late initial read overwrite a newer confirmed attachment (C006-02)', async () => {
+  it('does not let a late initial read overwrite a newer confirmed attachment', async () => {
     const OLD = { id: 'old', title: 'Old Attachment', source: '/tmp/old.md' };
     const NEW = { id: 'new', title: 'New Attachment', source: '/tmp/new.md' };
     const NEW_RESOLVED = {
@@ -238,7 +238,7 @@ describe('Providers (local specification source)', () => {
     expect(screen.getByTestId('spec-attached')).not.toHaveTextContent('Old Attachment');
   });
 
-  it('surfaces an attachment made before load (C006-02)', async () => {
+  it('surfaces an attachment made before load', async () => {
     const attached = { id: 'spec-9', title: 'Pre Attached', source: '/tmp/earlier.md' };
     h.invoke.mockImplementation((cmd: string) => {
       if (cmd === 'get_attached_spec') return Promise.resolve({ attached });

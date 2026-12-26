@@ -21,6 +21,7 @@ use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
 use crate::dto::{AttachedSpec, SessionHandshake, StateView, PROTOCOL_VERSION};
 use crate::skills_store::SkillsStore;
+use crate::templates_store::TemplatesStore;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -54,6 +55,7 @@ struct Inner {
     attached: Mutex<Option<AttachedSpec>>,
     projects: Mutex<ProjectRegistry>,
     skills: SkillsStore,
+    templates: TemplatesStore,
 }
 
 impl AppState {
@@ -71,10 +73,12 @@ impl AppState {
             AgentsStore::in_memory(available),
             ProjectRegistry::in_memory(),
             SkillsStore::in_memory(),
+            TemplatesStore::in_memory(),
         )
     }
 
-    /// Build state with an explicit agents store.
+    /// Build state with an explicit agents store, an empty project registry and
+    /// in-memory skills and templates stores.
     pub fn new_with_agents(
         engine: Engine,
         store: Arc<dyn EventStore>,
@@ -86,17 +90,8 @@ impl AppState {
             agents,
             ProjectRegistry::in_memory(),
             SkillsStore::in_memory(),
+            TemplatesStore::in_memory(),
         )
-    }
-
-    /// Build state with explicit agents and skills stores.
-    pub fn new_with_stores(
-        engine: Engine,
-        store: Arc<dyn EventStore>,
-        agents: AgentsStore,
-        skills: SkillsStore,
-    ) -> Self {
-        Self::build(engine, store, agents, ProjectRegistry::in_memory(), skills)
     }
 
     /// Build state with an explicit project registry.
@@ -114,6 +109,7 @@ impl AppState {
             AgentsStore::in_memory(available),
             projects,
             SkillsStore::in_memory(),
+            TemplatesStore::in_memory(),
         )
     }
 
@@ -124,6 +120,7 @@ impl AppState {
         agents: AgentsStore,
         projects: ProjectRegistry,
         skills: SkillsStore,
+        templates: TemplatesStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -137,6 +134,7 @@ impl AppState {
                 attached: Mutex::new(None),
                 projects: Mutex::new(projects),
                 skills,
+                templates,
             }),
         }
     }
@@ -194,6 +192,11 @@ impl AppState {
     /// The skills catalog and role bindings.
     pub fn skills(&self) -> &SkillsStore {
         &self.inner.skills
+    }
+
+    /// The workflow protocol templates and their immutable versions.
+    pub fn templates(&self) -> &TemplatesStore {
+        &self.inner.templates
     }
 
     /// Register a session and return the initial state snapshot.
@@ -364,11 +367,13 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let projects = ProjectRegistry::load(ProjectStore::new(&config.data_dir), host)
         .map_err(|e| io::Error::other(e.to_string()))?;
     let skills = SkillsStore::open(&config.data_dir)?;
+    let templates = TemplatesStore::open(&config.data_dir)?;
     Ok(AppState::build(
         engine,
         Arc::new(opened.log),
         agents,
         projects,
         skills,
+        templates,
     ))
 }

@@ -1,11 +1,8 @@
 //! End-to-end tests of the configuration registry public interface.
 //!
-//! The RB-01 fixtures under `tests/fixtures/` are copied verbatim from the
-//! A2A-US-003 legacy-compatibility suite (commit
-//! `4836283b375c408a49d281ce0ff344d5f21197a5`,
-//! `tests/legacy/fixtures/config.reference.yaml` and
-//! `tests/legacy/golden/rb01_config_load.json`). They pin the historical
-//! `config.yaml` shape and its expected parsed values.
+//! The fixtures under `tests/fixtures/` pin the historical `config.yaml` shape
+//! and its expected parsed values, so the loader stays compatible with the
+//! legacy format.
 
 use std::fs;
 use std::path::{Path, PathBuf};

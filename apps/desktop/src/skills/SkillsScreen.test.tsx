@@ -217,7 +217,7 @@ describe('SkillsScreen', () => {
     expect(within(available()).queryByText('auditor')).not.toBeInTheDocument();
   });
 
-  // C009-01: a response that returns after the selection changed must update
+  // a response that returns after the selection changed must update
   // its own skill, never the newly selected one.
   it('does not apply a late role response to a newly selected skill', async () => {
     const user = userEvent.setup();
@@ -256,7 +256,7 @@ describe('SkillsScreen', () => {
     expect(screen.getByRole('checkbox', { name: 'auditor' })).toBeChecked();
   });
 
-  // C009-01 + D2: a late validate response must not mark the newly selected
+  // D2: a late validate response must not mark the newly selected
   // remote skill as validated/available.
   it('does not apply a late validate response to a newly selected skill', async () => {
     const user = userEvent.setup();
@@ -329,7 +329,7 @@ describe('SkillsScreen', () => {
     );
   });
 
-  // C009-03: a role response carries the status from when it was made; it must
+  // a role response carries the status from when it was made; it must
   // not revert a newer catalog status (e.g. a validation that landed meanwhile).
   it('keeps the newer catalog status when a role response lands after validation', async () => {
     const user = userEvent.setup();
@@ -374,7 +374,7 @@ describe('SkillsScreen', () => {
     expect(within(localItem()).queryByText('Pending')).not.toBeInTheDocument();
   });
 
-  // C009-04: a failed detail load shows an error, not a perpetual loading state.
+  // a failed detail load shows an error, not a perpetual loading state.
   it('shows an error instead of a perpetual loading state when the detail fails', async () => {
     const user = userEvent.setup();
     h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
@@ -398,7 +398,7 @@ describe('SkillsScreen', () => {
     expect(screen.queryByText('Loading skill…')).not.toBeInTheDocument();
   });
 
-  // C009-04: an action error from a previous selection must not appear under the
+  // an action error from a previous selection must not appear under the
   // newly selected skill.
   it('does not show an old selection action error under the new selection', async () => {
     const user = userEvent.setup();
