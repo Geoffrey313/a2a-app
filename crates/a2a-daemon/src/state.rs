@@ -8,13 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use a2a_core::agents::EngineKind;
 use a2a_core::event_log::{EventStore, FileEventLog};
+use a2a_core::spec::{LocalSpecProvider, SpecDocument, SpecError, SpecProvider};
 use a2a_core::workflow::{Command, CommandError, Engine, Event};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
-use crate::dto::{SessionHandshake, StateView, PROTOCOL_VERSION};
+use crate::dto::{AttachedSpec, SessionHandshake, StateView, PROTOCOL_VERSION};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -44,6 +45,8 @@ struct Inner {
     events_tx: broadcast::Sender<Event>,
     sessions: Mutex<HashMap<Uuid, Session>>,
     agents: AgentsStore,
+    provider: LocalSpecProvider,
+    attached: Mutex<Option<AttachedSpec>>,
 }
 
 impl AppState {
@@ -72,6 +75,8 @@ impl AppState {
                 events_tx,
                 sessions: Mutex::new(HashMap::new()),
                 agents,
+                provider: LocalSpecProvider::new(),
+                attached: Mutex::new(None),
             }),
         }
     }
@@ -79,6 +84,51 @@ impl AppState {
     /// The editable engine profiles and role assignments.
     pub fn agents(&self) -> &AgentsStore {
         &self.inner.agents
+    }
+
+    /// Whether a session is currently open.
+    pub fn session_is_open(&self, session_id: Uuid) -> bool {
+        self.inner
+            .sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .contains_key(&session_id)
+    }
+
+    /// Resolve a local specification by its source locator.
+    ///
+    /// The file-system read runs on a blocking worker so a slow or large read
+    /// does not stall the async reactor serving flow commands and events.
+    pub async fn resolve_document(&self, source: String) -> Result<SpecDocument, SpecError> {
+        let provider = self.inner.provider.clone();
+        tokio::task::spawn_blocking(move || provider.resolve(&source))
+            .await
+            .map_err(|e| SpecError::Unreadable {
+                reason: e.to_string(),
+            })?
+    }
+
+    /// Resolve a specification and attach it to the flow, replacing any current
+    /// attachment. The attachment is held in memory and resets on restart.
+    pub async fn attach_spec(&self, source: String) -> Result<AttachedSpec, SpecError> {
+        let document = self.resolve_document(source).await?;
+        let title = document.display_title();
+        let attached = AttachedSpec {
+            id: document.id,
+            title,
+            source: document.source,
+        };
+        *self.inner.attached.lock().expect("attached mutex poisoned") = Some(attached.clone());
+        Ok(attached)
+    }
+
+    /// The specification currently attached to the flow, if any.
+    pub fn attached_spec(&self) -> Option<AttachedSpec> {
+        self.inner
+            .attached
+            .lock()
+            .expect("attached mutex poisoned")
+            .clone()
     }
 
     /// Register a session and return the initial state snapshot.

@@ -16,7 +16,9 @@ use a2a_core::agents::{EngineType, ProfileTest, RoleAssignments};
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
-use a2a_daemon::dto::{EngineProfileDto, SessionHandshake, StateView};
+use a2a_daemon::dto::{
+    AttachedSpec, AttachedSpecView, EngineProfileDto, ResolvedSpec, SessionHandshake, StateView,
+};
 use reqwest::Client;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -105,6 +107,34 @@ async fn send_command(
 #[tauri::command]
 async fn events_since(state: State<'_, DesktopState>, cursor: u64) -> Result<Vec<Event>, String> {
     client::events_since(&state.client, &state.base, cursor)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn resolve_spec(
+    state: State<'_, DesktopState>,
+    source: String,
+) -> Result<ResolvedSpec, String> {
+    client::resolve_spec(&state.client, &state.base, &source)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn attach_spec(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    source: String,
+) -> Result<AttachedSpec, String> {
+    client::attach_spec(&state.client, &state.base, &session_id, &source)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_attached_spec(state: State<'_, DesktopState>) -> Result<AttachedSpecView, String> {
+    client::get_attached_spec(&state.client, &state.base)
         .await
         .map_err(to_message)
 }
@@ -199,6 +229,9 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             get_state,
             send_command,
             events_since,
+            resolve_spec,
+            attach_spec,
+            get_attached_spec,
             list_engine_types,
             list_engines,
             create_engine,
@@ -381,6 +414,63 @@ mod tests {
             .expect("request completes");
         // The redirect is surfaced, not followed to the other origin.
         assert_eq!(resp.status().as_u16(), 302);
+    }
+
+    // The spec IPC commands reach the daemon across the real wire: resolve
+    // returns a preview, attach stores it under a session, and the read-back
+    // reflects it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipc_spec_commands_resolve_attach_and_read() {
+        let base = spawn_daemon().await;
+
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let dir = std::env::temp_dir().join(format!("a2a-shell-spec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("spec.md");
+        std::fs::write(&spec, b"# Shell Spec\n\nbody line\n").unwrap();
+        let source = spec.to_string_lossy().to_string();
+
+        let resolved: ResolvedSpec = serde_json::from_value(body_json(
+            invoke(&webview, "resolve_spec", json!({ "source": source })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(resolved.title, "Shell Spec");
+        assert!(resolved.preview.excerpt.contains("body line"));
+
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+
+        let attached: AttachedSpec = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "attach_spec",
+                json!({ "sessionId": handshake.session_id, "source": source }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(attached.title, "Shell Spec");
+
+        let view: AttachedSpecView = serde_json::from_value(body_json(
+            invoke(&webview, "get_attached_spec", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(view.attached.unwrap().source, source);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

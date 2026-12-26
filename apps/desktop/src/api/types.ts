@@ -70,3 +70,30 @@ export interface ProfileInput {
   reasoning_effort?: ReasoningEffort;
   secret_env?: string;
 }
+
+// --- Local specification source ---
+
+export interface SpecPreview {
+  title: string;
+  excerpt: string;
+  line_count: number;
+  byte_len: number;
+  truncated: boolean;
+}
+
+export interface ResolvedSpec {
+  id: string;
+  title: string;
+  source: string;
+  preview: SpecPreview;
+}
+
+export interface AttachedSpec {
+  id: string;
+  title: string;
+  source: string;
+}
+
+export interface AttachedSpecView {
+  attached: AttachedSpec | null;
+}

@@ -1,6 +1,7 @@
 //! Typed wire contracts shared by the HTTP server and the loopback client.
 
 use a2a_core::agents::EngineProfile;
+use a2a_core::spec::SpecPreview;
 use a2a_core::workflow::{Command, Event, FlowState};
 use serde::{Deserialize, Serialize};
 
@@ -59,4 +60,34 @@ pub struct EngineProfileDto {
 pub struct TestProfileRequest {
     #[serde(default)]
     pub simulate_license_invalid: bool,
+}
+
+/// A request to resolve a local specification by its source locator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecResolveRequest {
+    pub source: String,
+}
+
+/// A resolved specification: its identity and a bounded preview. The full body
+/// stays on the service side and is not sent to the client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedSpec {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    pub preview: SpecPreview,
+}
+
+/// The specification currently attached to the flow, by identity only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedSpec {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+}
+
+/// A read of the attached specification, absent until one is attached.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachedSpecView {
+    pub attached: Option<AttachedSpec>,
 }

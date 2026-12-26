@@ -13,8 +13,8 @@ use reqwest::Client;
 
 use crate::agents_store::ProfileInput;
 use crate::dto::{
-    ApiError, CommandRequest, EngineProfileDto, EventsPage, SessionHandshake, StateView,
-    TestProfileRequest,
+    ApiError, AttachedSpec, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage,
+    ResolvedSpec, SessionHandshake, SpecResolveRequest, StateView, TestProfileRequest,
 };
 
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
@@ -80,6 +80,49 @@ pub async fn send_command(
         .json(&CommandRequest { command })
         .send()
         .await?;
+    decode_json(resp).await
+}
+
+/// Resolve a local specification and return its bounded preview.
+pub async fn resolve_spec(
+    client: &Client,
+    base: &str,
+    source: &str,
+) -> Result<ResolvedSpec, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/spec/resolve"))
+        .json(&SpecResolveRequest {
+            source: source.to_string(),
+        })
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Attach a resolved specification to the flow under an opened session.
+pub async fn attach_spec(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    source: &str,
+) -> Result<AttachedSpec, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/spec/attach"))
+        .header("x-a2a-session", session_id)
+        .json(&SpecResolveRequest {
+            source: source.to_string(),
+        })
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Read the specification currently attached to the flow, if any.
+pub async fn get_attached_spec(
+    client: &Client,
+    base: &str,
+) -> Result<AttachedSpecView, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/spec")).send().await?;
     decode_json(resp).await
 }
 
