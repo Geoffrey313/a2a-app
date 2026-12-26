@@ -322,16 +322,21 @@ fn read_line_bounded(
             return Err(HerdrError::Transport("connection closed".to_string()));
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            // The terminal block is subject to the same cap as any other, before
+            // it is accepted and consumed.
+            if buf.len() as u64 + pos as u64 > MAX_RESPONSE_BYTES {
+                return Err(HerdrError::Protocol("response too large".to_string()));
+            }
             buf.extend_from_slice(&available[..pos]);
             reader.consume(pos + 1);
             break;
         }
+        if buf.len() as u64 + available.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(HerdrError::Protocol("response too large".to_string()));
+        }
         let taken = available.len();
         buf.extend_from_slice(available);
         reader.consume(taken);
-        if buf.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(HerdrError::Protocol("response too large".to_string()));
-        }
     }
     String::from_utf8(buf).map_err(|e| HerdrError::Protocol(e.to_string()))
 }

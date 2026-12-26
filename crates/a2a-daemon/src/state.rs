@@ -765,18 +765,18 @@ enum Resolved {
     TimedOut,
 }
 
-/// The number of resolutions currently being waited on, and the cap on them.
-/// `std` cannot cancel a blocking `getaddrinfo`, so a slow resolver thread may
-/// outlive its caller. The permit that gates a resolution is held by the caller
-/// and released the moment the caller stops waiting (result or deadline), never
-/// for the lifetime of a stuck resolver thread. So a stuck resolution never
-/// keeps a later probe from getting a permit, and the number of concurrently
-/// awaited resolutions stays bounded.
+/// The number of resolver worker threads currently outstanding, and the cap on
+/// them. `std` cannot cancel a blocking `getaddrinfo`, so a slow resolver thread
+/// may outlive its caller's wait. The permit is held by the worker and released
+/// only when the worker actually ends, so the count reflects the work still
+/// retained, and the cap bounds it: once the cap is reached a further resolution
+/// is refused at once rather than spawning another thread. The caller's wait is
+/// bounded separately by the deadline, so a stuck resolver never holds a probe.
 static ACTIVE_RESOLVERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_ACTIVE_RESOLVERS: usize = 8;
 
-/// A resolution permit, released when the caller returns from the wait, whether
-/// it got a result or hit the deadline.
+/// A resolver-worker permit, released when the worker thread exits (including on
+/// unwind), bounding the number of retained resolver threads to the cap.
 struct ResolverPermit;
 
 impl ResolverPermit {
@@ -811,10 +811,11 @@ impl Drop for ResolverPermit {
 ///
 /// A literal `ip:port` is parsed directly, with no name resolution and no worker
 /// thread, so the common configured address is fully bounded. A hostname needs
-/// the blocking system resolver; it runs under a permit that is released at the
-/// deadline, so a stuck resolver never blocks a later probe, and the caller
-/// waits at most `budget`. A timeout or an exhausted cap is reported as not
-/// answering rather than as an unresolved address.
+/// the blocking system resolver, which `std` cannot cancel. Both the wait and
+/// the retained work are bounded: the caller waits at most `budget`, and the
+/// resolver runs under a worker permit so outstanding resolver threads never
+/// exceed the cap. A timeout or an exhausted cap is reported as not answering
+/// rather than as an unresolved address.
 fn resolve_bounded(address: &str, budget: Duration) -> Resolved {
     use std::net::{SocketAddr, ToSocketAddrs};
     if budget.is_zero() {
@@ -829,20 +830,23 @@ fn resolve_bounded(address: &str, budget: Duration) -> Resolved {
     })
 }
 
-/// Wait at most `budget` for `resolver`, under a permit released on return. The
-/// resolver runs on a detached thread so a blocking system call cannot hold the
-/// caller or the permit past the deadline; the thread's own completion touches
-/// no shared resource.
+/// Wait at most `budget` for `resolver`. The resolver runs on a worker thread
+/// that holds a permit for its whole life, so the caller returns at the deadline
+/// even if the resolver is stuck, while the retained worker count stays within
+/// the cap. If the cap is already reached, the resolution is refused at once.
 fn resolve_with<F>(budget: Duration, resolver: F) -> Resolved
 where
     F: FnOnce() -> Option<std::net::SocketAddr> + Send + 'static,
 {
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-    let Some(_permit) = ResolverPermit::acquire() else {
+    let Some(permit) = ResolverPermit::acquire() else {
         return Resolved::TimedOut;
     };
     let (tx, rx) = sync_channel::<Option<std::net::SocketAddr>>(1);
     std::thread::spawn(move || {
+        // The permit is released only when this worker ends, so a stuck resolver
+        // keeps counting against the cap until its system call returns.
+        let _permit = permit;
         let _ = tx.send(resolver());
     });
     match rx.recv_timeout(budget) {
@@ -1192,21 +1196,64 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_resolution_returns_and_releases_its_permit_at_the_deadline() {
+    fn a_slow_resolution_bounds_both_the_wait_and_the_retained_work() {
         use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Condvar, Mutex};
         let _gate = RESOLVER_GATE.lock().unwrap_or_else(|e| e.into_inner());
         let before = ACTIVE_RESOLVERS.load(Ordering::SeqCst);
+
+        // A gate the test keeps closed, so every resolver worker stays blocked,
+        // standing in for a stuck system resolver that keeps its permit.
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let budget = Duration::from_millis(100);
+        let block_on = |gate: Arc<(Mutex<bool>, Condvar)>| {
+            move || -> Option<std::net::SocketAddr> {
+                let (lock, cv) = &*gate;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                "127.0.0.1:8787".parse().ok()
+            }
+        };
+
+        // Fill the cap. Each wait returns at the deadline (bounded wait), leaving
+        // a worker blocked and holding its permit (retained work).
+        for _ in 0..MAX_ACTIVE_RESOLVERS {
+            let started = Instant::now();
+            let outcome = resolve_with(budget, block_on(release.clone()));
+            assert!(matches!(outcome, Resolved::TimedOut));
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+        assert_eq!(
+            ACTIVE_RESOLVERS.load(Ordering::SeqCst),
+            before + MAX_ACTIVE_RESOLVERS
+        );
+
+        // With the cap full of stuck workers, a further resolution is refused at
+        // once rather than spawning another thread: the retained work is bounded.
         let started = Instant::now();
-        // The resolver blocks far past the budget, standing in for a stuck system
-        // resolver. The wait must return at the deadline, not after the resolver,
-        // and the permit must already be free so a later probe is not blocked.
-        let outcome = resolve_with(Duration::from_millis(100), || {
-            std::thread::sleep(Duration::from_secs(3));
-            "127.0.0.1:8787".parse().ok()
-        });
-        assert!(matches!(outcome, Resolved::TimedOut));
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(ACTIVE_RESOLVERS.load(Ordering::SeqCst), before);
+        assert!(matches!(
+            resolve_with(budget, || "127.0.0.1:8787".parse().ok()),
+            Resolved::TimedOut
+        ));
+        assert!(started.elapsed() < budget);
+        assert_eq!(
+            ACTIVE_RESOLVERS.load(Ordering::SeqCst),
+            before + MAX_ACTIVE_RESOLVERS
+        );
+
+        // Release the workers; every permit drains back to the baseline.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ACTIVE_RESOLVERS.load(Ordering::SeqCst) != before {
+            assert!(Instant::now() < deadline, "resolver permits did not drain");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A minimal event store for state tests that do not exercise the journal.

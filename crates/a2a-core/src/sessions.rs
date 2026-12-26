@@ -381,6 +381,20 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
         out.push_str(token);
         return Carry::RedactNext;
     }
+    // A whole opaque credential (a known prefix, or a long base64/hex run whose
+    // only `=` is trailing padding) is masked before any assignment split, so a
+    // padded encoded token is not mistaken for a `key=value` pair and copied out.
+    if is_padded_opaque(token) {
+        out.push_str(REDACTED);
+        return Carry::None;
+    }
+    // A URL carrying credentials in its userinfo, recognized before the `:` of
+    // `://` is read as a separator. Only the URL is masked; a later field packed
+    // after it in the same fragment is re-processed, not copied out.
+    if let Some((redacted, consumed)) = redact_url_prefix(token) {
+        out.push_str(&redacted);
+        return redact_tail(&token[consumed..], out);
+    }
     // A fragment may pack several `key:value` or `key=value` pairs with no
     // whitespace between them, as a compact JSON log does. Work from the first
     // separator and, after masking or passing a field, re-process the remainder
@@ -407,34 +421,56 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
             out.push_str(REDACTED);
             return redact_tail(&value[end..], out);
         }
-        // The key is not sensitive. A URL value keeps its own userinfo handling;
-        // otherwise emit the key and separator and re-process the value, so a
-        // later sensitive field in the same fragment is still masked.
-        if let Some(redacted) = redact_url_userinfo(token) {
-            out.push_str(&redacted);
-            return Carry::None;
-        }
+        // The key is not sensitive. Emit the key and separator, then handle the
+        // value only up to the next field delimiter and re-process the remainder,
+        // so a later sensitive field in the same fragment is still masked.
         out.push_str(k);
         out.push(sep);
-        return redact_tail(value, out);
+        return redact_value_then_tail(value, out);
     }
     // A bare secret-hint key word expects a separator then its value.
     if hints_secret_word(token) {
         out.push_str(token);
         return Carry::SepThenRedact;
     }
-    // A URL that carries credentials in its userinfo.
-    if let Some(redacted) = redact_url_userinfo(token) {
-        out.push_str(&redacted);
-        return Carry::None;
-    }
-    // A long opaque run is treated as a credential.
-    if is_opaque_secret(token) {
-        out.push_str(REDACTED);
-        return Carry::None;
-    }
     out.push_str(token);
     Carry::None
+}
+
+/// Emit one value of a non-sensitive field, bounded to the next field, then
+/// re-process the remainder of the fragment. A quoted value is kept verbatim up
+/// to its close; a bare value is kept unless it is itself a credential-bearing
+/// URL or an opaque run, which are masked. Only the delimited value is emitted,
+/// never the rest of the record, so a later sensitive field is still parsed.
+fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
+    if let Some(q) = opening_quote(value) {
+        let after = &value[q.len_utf8()..];
+        return match find_closing_quote(after, q) {
+            Some(idx) => {
+                out.push(q);
+                out.push_str(&after[..idx]);
+                out.push(q);
+                redact_tail(&after[idx + q.len_utf8()..], out)
+            }
+            // The value is not closed in this fragment: keep it as it stands.
+            None => {
+                out.push_str(value);
+                Carry::None
+            }
+        };
+    }
+    if let Some((redacted, consumed)) = redact_url_prefix(value) {
+        out.push_str(&redacted);
+        return redact_tail(&value[consumed..], out);
+    }
+    let end = bare_value_end(value);
+    let field = &value[..end];
+    if is_opaque_secret(field) {
+        out.push_str(REDACTED);
+    } else {
+        out.push_str(field);
+    }
+    redact_tail(&value[end..], out)
 }
 
 /// Re-process the remainder of a fragment left after a field has been handled,
@@ -530,24 +566,45 @@ fn is_auth_scheme(token: &str) -> bool {
     AUTH_SCHEMES.contains(&token.as_str())
 }
 
-/// Replace the userinfo of a `scheme://user:pass@host/...` URL token with the
-/// redaction marker, leaving the scheme, host and path intact. Returns `None`
-/// when the token is not such a URL.
-fn redact_url_userinfo(token: &str) -> Option<String> {
-    let scheme_end = token.find("://")?;
-    let rest = &token[scheme_end + 3..];
+/// If `value` begins with a `scheme://user:pass@host/...` URL carrying userinfo,
+/// return the URL with its userinfo replaced by the marker (scheme, host and
+/// path kept), bounded to the next field delimiter, together with the number of
+/// bytes consumed so the remainder can be re-processed. Returns `None` when the
+/// value does not begin with such a URL.
+fn redact_url_prefix(value: &str) -> Option<(String, usize)> {
+    let scheme_end = value.find("://")?;
+    // The scheme must sit at the very start of the value; otherwise the `://`
+    // belongs to something that is not a URL anchored here (such as `key=url`).
+    if scheme_end == 0
+        || !value[..scheme_end]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let after_scheme = scheme_end + 3;
+    let rest_all = &value[after_scheme..];
+    // Bound the URL to the next field delimiter so packed fields are not consumed.
+    let url_len = bare_value_end(rest_all);
+    let rest = &rest_all[..url_len];
     let at = rest.find('@')?;
     let path = rest.find('/').unwrap_or(rest.len());
     // An '@' after the first path separator is not userinfo.
     if at >= path {
         return None;
     }
-    Some(format!(
-        "{}://{}{}",
-        &token[..scheme_end],
-        REDACTED,
-        &rest[at..]
-    ))
+    let redacted = format!("{}://{}{}", &value[..scheme_end], REDACTED, &rest[at..]);
+    Some((redacted, after_scheme + url_len))
+}
+
+/// Whether `token` is a whole opaque credential whose only `=` characters are
+/// trailing base64 padding. A `=` before the padding run is a `key=value`
+/// separator and is handled by the assignment path, not here.
+fn is_padded_opaque(token: &str) -> bool {
+    if !is_opaque_secret(token) {
+        return false;
+    }
+    !token.trim_end_matches('=').contains('=')
 }
 
 fn is_opaque_secret(token: &str) -> bool {
@@ -781,6 +838,22 @@ mod tests {
         assert!(bare.contains("api_key=«redacted»"));
         assert!(bare.contains("color=blue"));
         assert!(!bare.contains("abc"));
+
+        // A non-sensitive URL field keeps its host and path but not its userinfo,
+        // and a sensitive field packed after it in the same record is still
+        // masked rather than copied out as the URL's trailing suffix.
+        let url_record =
+            redact_secrets("url=https://alice:s3cr3tTokenValue@git.example.com/repo,token=def456");
+        assert!(url_record.contains("url=https://«redacted»@git.example.com/repo"));
+        assert!(url_record.contains("token=«redacted»"));
+        assert!(!url_record.contains("s3cr3tTokenValue"));
+        assert!(!url_record.contains("def456"));
+
+        // A padded base64/hex blob whose only separator is its `=` padding is a
+        // whole opaque credential, masked before any assignment split, so it is
+        // not mistaken for a `key=value` pair and copied out.
+        let padded = redact_secrets("YWxpY2U6c3VwZXJzZWNyZXRfcGFkZGVkX3Rva2Vu==");
+        assert_eq!(padded, "«redacted»");
     }
 
     #[test]
