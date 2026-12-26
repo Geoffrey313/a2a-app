@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, BookOpen, Cpu, FileText, FolderGit2, Workflow } from 'lucide-react';
+import { Activity, BookOpen, Cpu, FileText, FolderGit2, Rocket, Workflow } from 'lucide-react';
 import { APP_NAME } from './appInfo';
 import { AppShell, Sidebar, TopBar, InspectorPanel } from './shell';
 import type { SidebarGroup } from './shell';
@@ -13,11 +13,13 @@ import { NewFlowEntry } from './projects/NewFlowEntry';
 import { useProjects } from './projects/useProjects';
 import { ipcGateway } from './projects/gateway';
 import type { LaunchIntent } from './projects/types';
+import { OnboardingView } from './onboarding/OnboardingView';
+import { ipcGateway as onboardingGateway } from './onboarding/gateway';
 import { SpecSourcePanel, SpecInspectorBody } from './Providers';
 import { useSpecSource } from './useSpecSource';
 import { openSession } from './api/ipc';
 
-type View = 'flow' | 'agents' | 'skills' | 'projects' | 'providers' | 'workflows';
+type View = 'flow' | 'agents' | 'skills' | 'projects' | 'providers' | 'workflows' | 'onboarding';
 
 const NAV: SidebarGroup[] = [
   {
@@ -29,6 +31,7 @@ const NAV: SidebarGroup[] = [
       { id: 'workflows', label: 'Workflows', icon: <Workflow size={15} /> },
       { id: 'projects', label: 'Projects', icon: <FolderGit2 size={15} /> },
       { id: 'providers', label: 'Providers', icon: <FileText size={15} /> },
+      { id: 'onboarding', label: 'Setup', icon: <Rocket size={15} /> },
     ],
   },
 ];
@@ -145,6 +148,7 @@ export default function App() {
             <SpecSourcePanel spec={spec} />
           </section>
         )}
+        {view === 'onboarding' && <OnboardingView gateway={onboardingGateway} />}
       </AppShell>
     </ThemeProvider>
   );

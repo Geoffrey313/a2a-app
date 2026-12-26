@@ -1,0 +1,776 @@
+//! Workspace onboarding: create a new local workspace or import an existing
+//! one, composing the configuration registry and the project registry.
+//!
+//! The module is the deep part behind the desktop onboarding wizard. It never
+//! talks to the daemon: the caller resolves the effective data directory (the
+//! same rule the daemon uses at startup) and passes it in, and the caller
+//! establishes the authorization by selecting a workspace root, represented
+//! here by [`AuthorizedWorkspace`]. Every file path an operation touches is
+//! confined to that authorization; a path that resolves outside it, including
+//! through a symbolic link, is refused before the file is read or written.
+//!
+//! Create publishes a fresh `config.yaml` exclusively (it never overwrites an
+//! existing workspace) and persists the first project in `projects.json` under
+//! the effective data directory, so the running application finds it after the
+//! workspace is opened. Engine, auditor, specification provider, tracker and
+//! execution choices are recorded as deferred workspace settings in
+//! `config.yaml`; they are read back by [`read_settings`]. Import migrates an
+//! older document non-destructively, keeping a backup and every unknown
+//! section, and reports the effective data directory that carries the resumed
+//! state.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_yaml::{Mapping, Value};
+
+use crate::config::{self, ConfigError, WorkspaceConfig, CURRENT_SCHEMA_VERSION};
+use crate::projects::{HostPolicy, Project, ProjectInput, ProjectRegistry, ProjectStore};
+
+const DAEMON_STATE_DIR: &str = "daemon-state";
+const CONFIG_RELATIVE: &str = ".a2a/config.yaml";
+
+/// Where the agents of a new or imported workspace will run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExecutionMode {
+    /// The local daemon and locally configured CLI agents. No account needed.
+    Local,
+    /// A configured remote host. The choice is recorded; connecting to it is
+    /// out of this story's scope.
+    Remote { host: String },
+}
+
+/// The first project captured by the wizard, bound at creation time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirstProjectDraft {
+    pub name: String,
+    pub repository: PathBuf,
+    /// Empty adopts the repository's current branch.
+    #[serde(default)]
+    pub base_branch: String,
+    /// Optional story identifier prefix, recorded as a deferred setting.
+    #[serde(default)]
+    pub story_prefix: Option<String>,
+}
+
+/// Everything the wizard collects to create a workspace. The workspace root is
+/// carried by the authorization, not here, so it cannot be re-sent per request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceDraft {
+    pub name: String,
+    pub execution: ExecutionMode,
+    pub spec_provider: String,
+    pub tracker: String,
+    pub implementer: String,
+    pub auditor: String,
+    pub first_project: FirstProjectDraft,
+}
+
+/// Deferred workspace settings read back from a `config.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSettings {
+    pub name: Option<String>,
+    pub implementer: Option<String>,
+    pub auditor: Option<String>,
+    pub spec_provider: Option<String>,
+    pub tracker: Option<String>,
+    pub execution: Option<ExecutionMode>,
+}
+
+/// A read-only summary of an existing installation before import.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportPreview {
+    pub version: u32,
+    pub migration_needed: bool,
+    pub preserved_sections: Vec<String>,
+    pub projects_count: usize,
+    pub has_started_flow: bool,
+    pub last_cursor: Option<u64>,
+    pub data_dir: PathBuf,
+}
+
+/// The result of a non-destructive import.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportOutcome {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub migrated: bool,
+    pub backup_path: Option<PathBuf>,
+    pub preserved_keys: Vec<String>,
+    pub data_dir: PathBuf,
+}
+
+/// The result of creating a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateOutcome {
+    pub config_path: PathBuf,
+    pub data_dir: PathBuf,
+    pub project: Project,
+}
+
+/// An onboarding failure.
+#[derive(Debug, thiserror::Error)]
+pub enum OnboardingError {
+    #[error("a workspace already exists at the target path")]
+    AlreadyExists,
+    #[error("path resolves outside the authorized workspace")]
+    OutsideWorkspace,
+    #[error("invalid path: {0}")]
+    InvalidPath(String),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("project: {0}")]
+    Project(String),
+}
+
+/// An authorized workspace selection. Constructed only from a selected root
+/// (and an optional externally approved state directory), it is the token the
+/// onboarding operations require; a caller cannot name a path outside it.
+#[derive(Debug, Clone)]
+pub struct AuthorizedWorkspace {
+    root: PathBuf,
+    approved_state_dir: Option<PathBuf>,
+}
+
+impl AuthorizedWorkspace {
+    /// Authorize a selected workspace root, canonicalizing it so later checks
+    /// resolve symbolic links. The root must already exist. An external state
+    /// directory, used when a configuration's effective data directory lies
+    /// outside the root, is authorized explicitly here.
+    pub fn authorize(
+        selected_root: &Path,
+        approved_state_dir: Option<&Path>,
+    ) -> Result<Self, OnboardingError> {
+        let root = canonicalize_existing_dir(selected_root)?;
+        let approved_state_dir = match approved_state_dir {
+            Some(dir) => Some(canonicalize_existing_dir(dir)?),
+            None => None,
+        };
+        Ok(Self {
+            root,
+            approved_state_dir,
+        })
+    }
+
+    /// The canonical authorized workspace root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolve `candidate` and confirm it lies within the authorized root or
+    /// the approved state directory, following symbolic links. A path outside,
+    /// even one that is otherwise canonical and consistent, is refused.
+    fn authorize_path(&self, candidate: &Path) -> Result<PathBuf, OnboardingError> {
+        let resolved = resolve_absolute(candidate)?;
+        if resolved.starts_with(&self.root) {
+            return Ok(resolved);
+        }
+        if let Some(state) = &self.approved_state_dir {
+            if resolved.starts_with(state) {
+                return Ok(resolved);
+            }
+        }
+        Err(OnboardingError::OutsideWorkspace)
+    }
+}
+
+/// Current wall-clock time in milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Canonicalize a path that must already exist and be a directory.
+fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, OnboardingError> {
+    if !path.is_absolute() {
+        return Err(OnboardingError::InvalidPath(format!(
+            "path must be absolute: {}",
+            path.display()
+        )));
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|e| OnboardingError::InvalidPath(format!("{}: {e}", path.display())))?;
+    if !canon.is_dir() {
+        return Err(OnboardingError::InvalidPath(format!(
+            "not a directory: {}",
+            canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
+/// Resolve an absolute path to its canonical form, canonicalizing the deepest
+/// existing ancestor (so symbolic links are followed) and re-appending the
+/// components that do not exist yet.
+fn resolve_absolute(candidate: &Path) -> Result<PathBuf, OnboardingError> {
+    if !candidate.is_absolute() {
+        return Err(OnboardingError::InvalidPath(format!(
+            "path must be absolute: {}",
+            candidate.display()
+        )));
+    }
+    let mut ancestor = candidate;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let canon_existing = loop {
+        match ancestor.canonicalize() {
+            Ok(c) => break c,
+            Err(_) => {
+                let name = ancestor.file_name().ok_or_else(|| {
+                    OnboardingError::InvalidPath(format!("{}", candidate.display()))
+                })?;
+                tail.push(name.to_os_string());
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    OnboardingError::InvalidPath(format!("{}", candidate.display()))
+                })?;
+            }
+        }
+    };
+    let mut resolved = canon_existing;
+    for name in tail.iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+/// The effective data directory derived from a workspace root with no override:
+/// `<root>/.a2a/daemon-state`. The daemon derives the same path from the
+/// configuration's `workspace.a2a` block; the caller passes an override when
+/// `A2AD_DATA_DIR` is set.
+pub fn derived_data_dir(root: &Path) -> PathBuf {
+    root.join(".a2a").join(DAEMON_STATE_DIR)
+}
+
+/// Read a value's string form from a mapping section, if present.
+fn string_at(doc: &Mapping, section: &str, key: &str) -> Option<String> {
+    doc.get(section)?
+        .as_mapping()?
+        .get(key)?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Read the deferred workspace settings from an existing configuration,
+/// confined to the authorized workspace before the file is read.
+pub fn read_settings(
+    auth: &AuthorizedWorkspace,
+    config_path: &Path,
+) -> Result<WorkspaceSettings, OnboardingError> {
+    let config_path = auth.authorize_path(config_path)?;
+    let cfg = config::load(&config_path)?;
+    let doc = cfg.document();
+    let execution = doc
+        .get("onboarding")
+        .and_then(Value::as_mapping)
+        .and_then(|m| m.get("execution"))
+        .and_then(Value::as_str)
+        .map(|kind| match kind {
+            "remote" => {
+                let host = doc
+                    .get("onboarding")
+                    .and_then(Value::as_mapping)
+                    .and_then(|m| m.get("host"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                ExecutionMode::Remote { host }
+            }
+            _ => ExecutionMode::Local,
+        });
+    Ok(WorkspaceSettings {
+        name: string_at(doc, "workspace", "name"),
+        implementer: string_at(doc, "defaults", "implementer"),
+        auditor: string_at(doc, "defaults", "auditor"),
+        spec_provider: string_at(doc, "onboarding", "spec_provider"),
+        tracker: string_at(doc, "tracker", "default"),
+        execution,
+    })
+}
+
+/// Count non-empty journal lines and the last recorded cursor, read-only.
+fn peek_journal(data_dir: &Path) -> (bool, Option<u64>) {
+    let path = data_dir.join(crate::event_log::JOURNAL_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return (false, None);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut last = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<crate::workflow::Event>(line) {
+            last = Some(ev.seq);
+        }
+    }
+    (last.is_some(), last)
+}
+
+/// Preview an existing installation without modifying it. The configuration
+/// path is authorized before it is read.
+pub fn preview_import(
+    auth: &AuthorizedWorkspace,
+    config_path: &Path,
+    data_dir: &Path,
+) -> Result<ImportPreview, OnboardingError> {
+    let config_path = auth.authorize_path(config_path)?;
+    let data_dir = auth.authorize_path(data_dir)?;
+    let cfg = config::load(&config_path)?;
+    config::validate(&cfg)?;
+    let version = cfg.version()?;
+    let preserved_sections: Vec<String> = cfg
+        .document()
+        .keys()
+        .filter_map(|k| k.as_str().map(str::to_string))
+        .collect();
+    let projects_count = ProjectStore::new(&data_dir)
+        .load()
+        .map_err(|e| OnboardingError::Project(e.to_string()))?
+        .len();
+    let (has_started_flow, last_cursor) = peek_journal(&data_dir);
+    Ok(ImportPreview {
+        version,
+        migration_needed: version < CURRENT_SCHEMA_VERSION,
+        preserved_sections,
+        projects_count,
+        has_started_flow,
+        last_cursor,
+        data_dir,
+    })
+}
+
+/// Import an existing installation non-destructively. An older document is
+/// migrated with a backup; every other section is preserved.
+pub fn import_workspace(
+    auth: &AuthorizedWorkspace,
+    config_path: &Path,
+    data_dir: &Path,
+) -> Result<ImportOutcome, OnboardingError> {
+    let config_path = auth.authorize_path(config_path)?;
+    let data_dir = auth.authorize_path(data_dir)?;
+    let loaded = config::load_or_migrate(&config_path)?;
+    let (from_version, to_version, backup_path, preserved_keys, migrated) = match loaded.migration {
+        Some(report) => (
+            report.from_version,
+            report.to_version,
+            Some(report.backup_path),
+            report.preserved_keys,
+            true,
+        ),
+        None => {
+            let keys = loaded
+                .config
+                .document()
+                .keys()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect();
+            let v = loaded.config.version()?;
+            (v, v, None, keys, false)
+        }
+    };
+    Ok(ImportOutcome {
+        from_version,
+        to_version,
+        migrated,
+        backup_path,
+        preserved_keys,
+        data_dir,
+    })
+}
+
+/// Build the configuration document for a new workspace.
+fn build_document(root: &Path, draft: &WorkspaceDraft) -> Mapping {
+    let as_str = |p: PathBuf| Value::String(p.to_string_lossy().into_owned());
+    let mut workspace = Mapping::new();
+    workspace.insert("root".into(), as_str(root.to_path_buf()));
+    workspace.insert("worktrees".into(), as_str(root.join("worktrees")));
+    workspace.insert("a2a".into(), as_str(root.join(".a2a")));
+    workspace.insert(
+        "workflows".into(),
+        as_str(root.join(".a2a").join("workflows")),
+    );
+    workspace.insert("name".into(), Value::String(draft.name.clone()));
+
+    let mut defaults = Mapping::new();
+    defaults.insert(
+        "implementer".into(),
+        Value::String(draft.implementer.clone()),
+    );
+    defaults.insert("auditor".into(), Value::String(draft.auditor.clone()));
+
+    let mut tracker = Mapping::new();
+    tracker.insert("default".into(), Value::String(draft.tracker.clone()));
+
+    let mut onboarding = Mapping::new();
+    onboarding.insert(
+        "spec_provider".into(),
+        Value::String(draft.spec_provider.clone()),
+    );
+    match &draft.execution {
+        ExecutionMode::Local => {
+            onboarding.insert("execution".into(), Value::String("local".into()));
+        }
+        ExecutionMode::Remote { host } => {
+            onboarding.insert("execution".into(), Value::String("remote".into()));
+            onboarding.insert("host".into(), Value::String(host.clone()));
+        }
+    }
+    if let Some(prefix) = &draft.first_project.story_prefix {
+        onboarding.insert(
+            "first_project_story_prefix".into(),
+            Value::String(prefix.clone()),
+        );
+    }
+
+    let mut doc = Mapping::new();
+    doc.insert(
+        "version".into(),
+        Value::Number(CURRENT_SCHEMA_VERSION.into()),
+    );
+    doc.insert("workspace".into(), Value::Mapping(workspace));
+    doc.insert("defaults".into(), Value::Mapping(defaults));
+    doc.insert("tracker".into(), Value::Mapping(tracker));
+    doc.insert("onboarding".into(), Value::Mapping(onboarding));
+    doc
+}
+
+/// Create a workspace end to end: publish a fresh `config.yaml` exclusively,
+/// then persist the first project under the effective data directory.
+///
+/// In local mode no account or SaaS field is written. If the first project
+/// fails after the configuration is written, the configuration is kept (the
+/// error names the project step) so the workspace stays importable and the
+/// local mode does not fail as a whole.
+pub fn create_workspace(
+    auth: &AuthorizedWorkspace,
+    draft: &WorkspaceDraft,
+    data_dir: &Path,
+) -> Result<CreateOutcome, OnboardingError> {
+    let root = auth.root().to_path_buf();
+    let config_path = auth.authorize_path(&root.join(CONFIG_RELATIVE))?;
+    let data_dir = auth.authorize_path(data_dir)?;
+
+    if config_path.exists() {
+        return Err(OnboardingError::AlreadyExists);
+    }
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+    }
+
+    let doc = build_document(&root, draft);
+    let cfg = WorkspaceConfig::from_mapping(doc);
+    config::validate(&cfg)?;
+    config::create_new(&config_path, &cfg)?;
+
+    let project = persist_first_project(&root, &data_dir, &draft.first_project)?;
+    Ok(CreateOutcome {
+        config_path,
+        data_dir,
+        project,
+    })
+}
+
+/// Persist the first project through the project registry, reusing its
+/// validation of the repository, base branch, scope and host permission.
+fn persist_first_project(
+    root: &Path,
+    data_dir: &Path,
+    draft: &FirstProjectDraft,
+) -> Result<Project, OnboardingError> {
+    std::fs::create_dir_all(data_dir).map_err(ConfigError::Io)?;
+    let host = HostPolicy {
+        allowed_root: Some(root.to_path_buf()),
+        worktrees_root: Some(root.join("worktrees")),
+    };
+    let mut registry = ProjectRegistry::load(ProjectStore::new(data_dir), host)
+        .map_err(|e| OnboardingError::Project(e.to_string()))?;
+    let input = ProjectInput {
+        name: draft.name.clone(),
+        repository: draft.repository.clone(),
+        base_branch: draft.base_branch.clone(),
+        scope: Default::default(),
+        bindings: Vec::new(),
+    };
+    registry
+        .create(input, now_ms())
+        .map_err(|e| OnboardingError::Project(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event_log::{EventStore, FileEventLog};
+    use crate::workflow::{Command, Engine};
+    use std::process::Command as Process;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("a2a-onb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Canonicalize so authorization checks compare like for like, even when
+        // the system temporary directory is itself a symbolic link.
+        dir.canonicalize().unwrap()
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Process::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("README.md"), b"seed\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "seed"]);
+    }
+
+    fn sample_draft(repo: &Path) -> WorkspaceDraft {
+        WorkspaceDraft {
+            name: "My Workspace".into(),
+            execution: ExecutionMode::Local,
+            spec_provider: "Local Markdown".into(),
+            tracker: "None".into(),
+            implementer: "Claude Code".into(),
+            auditor: "Codex".into(),
+            first_project: FirstProjectDraft {
+                name: "First Project".into(),
+                repository: repo.to_path_buf(),
+                base_branch: "main".into(),
+                story_prefix: Some("APP-US".into()),
+            },
+        }
+    }
+
+    fn seed_flow(data_dir: &Path, steps: &[Command]) -> u64 {
+        std::fs::create_dir_all(data_dir).unwrap();
+        let opened = FileEventLog::open(data_dir).unwrap();
+        let mut engine = Engine::new();
+        for &command in steps {
+            let event = engine.prepare(command, 0).unwrap();
+            opened.log.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+        }
+        engine.cursor()
+    }
+
+    #[test]
+    fn create_writes_valid_config_and_first_project_in_local_mode() {
+        let root = scratch();
+        init_repo(&root.join("repo"));
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        let data_dir = derived_data_dir(&root);
+        let draft = sample_draft(&root.join("repo"));
+
+        let outcome = create_workspace(&auth, &draft, &data_dir).unwrap();
+
+        // The configuration is valid and carries only the workspace, defaults,
+        // tracker and onboarding sections (no account or SaaS field).
+        let cfg = config::load(&outcome.config_path).unwrap();
+        config::validate(&cfg).unwrap();
+        let keys: Vec<&str> = cfg.document().keys().filter_map(|k| k.as_str()).collect();
+        assert!(keys.contains(&"workspace") && keys.contains(&"defaults"));
+        for forbidden in ["account", "license", "saas", "token"] {
+            assert!(!keys.contains(&forbidden), "unexpected section {forbidden}");
+        }
+
+        // The first project is in projects.json under the effective data dir.
+        let projects = ProjectStore::new(&data_dir).load().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "First Project");
+        assert_eq!(outcome.project.name, "First Project");
+
+        // The deferred choices are read back from the configuration.
+        let settings = read_settings(&auth, &outcome.config_path).unwrap();
+        assert_eq!(settings.implementer.as_deref(), Some("Claude Code"));
+        assert_eq!(settings.auditor.as_deref(), Some("Codex"));
+        assert_eq!(settings.spec_provider.as_deref(), Some("Local Markdown"));
+        assert_eq!(settings.execution, Some(ExecutionMode::Local));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn create_refuses_an_existing_workspace() {
+        let root = scratch();
+        init_repo(&root.join("repo"));
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        let data_dir = derived_data_dir(&root);
+        let draft = sample_draft(&root.join("repo"));
+        create_workspace(&auth, &draft, &data_dir).unwrap();
+        assert!(matches!(
+            create_workspace(&auth, &draft, &data_dir),
+            Err(OnboardingError::AlreadyExists)
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn remote_choice_is_recorded_and_read_back() {
+        let root = scratch();
+        init_repo(&root.join("repo"));
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        let data_dir = derived_data_dir(&root);
+        let mut draft = sample_draft(&root.join("repo"));
+        draft.execution = ExecutionMode::Remote {
+            host: "studio-linux".into(),
+        };
+        let outcome = create_workspace(&auth, &draft, &data_dir).unwrap();
+        let settings = read_settings(&auth, &outcome.config_path).unwrap();
+        assert_eq!(
+            settings.execution,
+            Some(ExecutionMode::Remote {
+                host: "studio-linux".into()
+            })
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn import_migrates_non_destructively_and_backs_up() {
+        let root = scratch();
+        let config_path = root.join("config.yaml");
+        // A legacy document (no version) with an unknown section to preserve.
+        std::fs::write(
+            &config_path,
+            b"workspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\nmystuff:\n  kept: true\n",
+        )
+        .unwrap();
+        let data_dir = root.join("state");
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+
+        let outcome = import_workspace(&auth, &config_path, &data_dir).unwrap();
+        assert!(outcome.migrated);
+        assert_eq!(outcome.from_version, 0);
+        assert_eq!(outcome.to_version, CURRENT_SCHEMA_VERSION);
+        assert!(outcome.backup_path.is_some());
+        assert!(outcome.preserved_keys.iter().any(|k| k == "mystuff"));
+        // The upgraded config is valid and the unknown section survived.
+        let cfg = config::load(&config_path).unwrap();
+        config::validate(&cfg).unwrap();
+        assert!(cfg.document().contains_key("mystuff"));
+        // The backup holds the original bytes.
+        let backup = outcome.backup_path.unwrap();
+        assert!(String::from_utf8(std::fs::read(&backup).unwrap())
+            .unwrap()
+            .contains("kept: true"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn import_of_a_current_config_does_not_migrate() {
+        let root = scratch();
+        let config_path = root.join("config.yaml");
+        std::fs::write(
+            &config_path,
+            b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n",
+        )
+        .unwrap();
+        let data_dir = root.join("state");
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        let outcome = import_workspace(&auth, &config_path, &data_dir).unwrap();
+        assert!(!outcome.migrated);
+        assert!(outcome.backup_path.is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn preview_is_read_only_and_reports_the_given_data_dir() {
+        let root = scratch();
+        let config_path = root.join("config.yaml");
+        std::fs::write(
+            &config_path,
+            b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&config_path).unwrap();
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+
+        // Two distinct state directories carry different resumed cursors; the
+        // preview reports the one it is given, honouring the caller's choice.
+        let dir_a = root.join("state-a");
+        let dir_b = root.join("state-b");
+        let cursor_a = seed_flow(&dir_a, &[Command::Start]);
+        let cursor_b = seed_flow(&dir_b, &[Command::Start, Command::Pause, Command::Resume]);
+
+        let preview_a = preview_import(&auth, &config_path, &dir_a).unwrap();
+        let preview_b = preview_import(&auth, &config_path, &dir_b).unwrap();
+        assert_eq!(preview_a.last_cursor, Some(cursor_a));
+        assert_eq!(preview_b.last_cursor, Some(cursor_b));
+        assert!(preview_a.has_started_flow && preview_b.has_started_flow);
+        assert_ne!(preview_a.last_cursor, preview_b.last_cursor);
+
+        // No write happened: the config is byte-identical and no backup exists.
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        let strays: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".before-migration-"))
+            .collect();
+        assert!(strays.is_empty(), "preview wrote a backup: {strays:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_path_outside_the_authorized_root_is_refused() {
+        let root = scratch();
+        let outside = scratch();
+        let outside_config = outside.join("config.yaml");
+        std::fs::write(
+            &outside_config,
+            b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n",
+        )
+        .unwrap();
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        assert!(matches!(
+            preview_import(&auth, &outside_config, &root.join("state")),
+            Err(OnboardingError::OutsideWorkspace)
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn a_symlink_escaping_the_root_is_refused() {
+        let root = scratch();
+        let outside = scratch();
+        std::fs::write(
+            outside.join("config.yaml"),
+            b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n",
+        )
+        .unwrap();
+        // A link inside the root points outside it; resolving follows the link.
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        let escaping = root.join("link").join("config.yaml");
+        assert!(matches!(
+            preview_import(&auth, &escaping, &root.join("state")),
+            Err(OnboardingError::OutsideWorkspace)
+        ));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn authorize_requires_an_existing_absolute_directory() {
+        assert!(matches!(
+            AuthorizedWorkspace::authorize(Path::new("relative/path"), None),
+            Err(OnboardingError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            AuthorizedWorkspace::authorize(Path::new("/no/such/dir/at/all"), None),
+            Err(OnboardingError::InvalidPath(_))
+        ));
+    }
+}

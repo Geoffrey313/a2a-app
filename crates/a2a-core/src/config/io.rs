@@ -98,6 +98,24 @@ fn write_new_file(target: &Path, bytes: &[u8], mode: u32) -> Result<(), ConfigEr
     result
 }
 
+/// Create `target` exclusively and write `bytes`, refusing an existing target.
+///
+/// The exclusive create is the atomicity: two racing creators both open with
+/// `O_EXCL`, so exactly one wins and the loser sees the winner's bytes. An
+/// existing target is reported as a [`ConfigError::Conflict`] rather than an
+/// IO error, so a caller can distinguish it from a write failure.
+pub(crate) fn create_exclusive(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    match write_new_file(path, bytes, DEFAULT_MODE) {
+        Ok(()) => Ok(()),
+        Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(ConfigError::Conflict {
+                reason: "configuration already exists at the target path".into(),
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Write `bytes` to a fresh temporary file in the target directory.
 ///
 /// The temporary is created exclusively, flushed, fsynced and given `mode`;

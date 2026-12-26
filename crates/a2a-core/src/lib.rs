@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod config;
 pub mod event_log;
+pub mod onboarding;
 pub mod projects;
 pub mod skills;
 pub mod spec;

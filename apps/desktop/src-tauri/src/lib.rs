@@ -13,8 +13,14 @@
 //! another origin is surfaced as a non-success status, never followed.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
+use a2a_core::onboarding::{
+    self, AuthorizedWorkspace, CreateOutcome, ImportOutcome, ImportPreview, OnboardingError,
+    WorkspaceDraft, WorkspaceSettings,
+};
 use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
@@ -22,6 +28,7 @@ use a2a_core::skills::SkillValidation;
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
+use a2a_daemon::config::{DaemonConfig, EnvInputs};
 use a2a_daemon::dto::{
     AttachedSpec, AttachedSpecView, EngineProfileDto, ImportWorkflowRequest, NewVersionRequest,
     ResolvedSpec, SessionHandshake, SkillDetail, SkillSummary, StateView, ValidationOutcome,
@@ -34,10 +41,16 @@ use tauri::{AppHandle, Emitter, Manager, State};
 const DEFAULT_BASE: &str = "http://127.0.0.1:8787";
 const FLOW_EVENT: &str = "flow-event";
 
-/// Shell-side state: the HTTP client and the daemon base URL.
+/// Shell-side state: the HTTP client, the daemon base URL, and the workspace
+/// the operator has selected natively for onboarding.
 pub struct DesktopState {
     client: Client,
     base: String,
+    /// The current onboarding selection, set only by `select_workspace_target`
+    /// from a path the operator chose in the native dialog. Onboarding file
+    /// operations derive their paths from here, never from a WebView argument,
+    /// so the WebView cannot name an arbitrary path to read or write.
+    selection: Mutex<Option<WorkspaceSelection>>,
 }
 
 impl DesktopState {
@@ -47,8 +60,189 @@ impl DesktopState {
         Ok(Self {
             client: local_client(),
             base,
+            selection: Mutex::new(None),
         })
     }
+}
+
+/// Whether a selection is to create a fresh workspace or import an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SelectionMode {
+    Create,
+    Import,
+}
+
+/// A workspace the operator selected natively, with the paths derived from it
+/// once at selection time. `approved_state_dir` is set only when the effective
+/// data directory resolves outside the selected root (an `A2AD_DATA_DIR`
+/// override or a config pointing elsewhere), authorizing that one directory.
+#[derive(Debug, Clone)]
+struct WorkspaceSelection {
+    root: PathBuf,
+    config_path: PathBuf,
+    data_dir: PathBuf,
+    approved_state_dir: Option<PathBuf>,
+}
+
+/// What `select_workspace_target` reports back to the WebView.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SelectionInfo {
+    root: PathBuf,
+    config_path: PathBuf,
+    data_dir: PathBuf,
+    config_exists: bool,
+}
+
+/// A typed onboarding IPC error, so the WebView can tell an existing workspace
+/// (offer import) from a refusal outside the selection or a config failure.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OnboardingIpcError {
+    NoSelection,
+    AlreadyExists,
+    OutsideWorkspace,
+    InvalidPath { message: String },
+    Config { message: String },
+    Project { message: String },
+}
+
+impl From<OnboardingError> for OnboardingIpcError {
+    fn from(err: OnboardingError) -> Self {
+        match err {
+            OnboardingError::AlreadyExists => Self::AlreadyExists,
+            OnboardingError::OutsideWorkspace => Self::OutsideWorkspace,
+            OnboardingError::InvalidPath(message) => Self::InvalidPath { message },
+            OnboardingError::Config(e) => Self::Config {
+                message: e.to_string(),
+            },
+            OnboardingError::Project(message) => Self::Project { message },
+        }
+    }
+}
+
+/// The effective data directory an import should read, resolved by the same
+/// rule the daemon applies at startup: an `A2AD_DATA_DIR` override wins, then
+/// the configuration's `workspace.a2a/daemon-state`.
+fn resolve_import_data_dir(config_path: &Path) -> Result<PathBuf, OnboardingIpcError> {
+    let env = EnvInputs {
+        addr: None,
+        data_dir: std::env::var("A2AD_DATA_DIR").ok(),
+        config_path: None,
+    };
+    let default_data = config_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("daemon-state");
+    let resolved = DaemonConfig::resolve(env, config_path, &default_data).map_err(|e| {
+        OnboardingIpcError::Config {
+            message: e.to_string(),
+        }
+    })?;
+    Ok(resolved.data_dir)
+}
+
+/// Build the authorization token from a stored selection.
+fn authorize(selection: &WorkspaceSelection) -> Result<AuthorizedWorkspace, OnboardingIpcError> {
+    AuthorizedWorkspace::authorize(&selection.root, selection.approved_state_dir.as_deref())
+        .map_err(OnboardingIpcError::from)
+}
+
+/// Record the operator's native workspace selection, deriving every path from
+/// it now. The path comes from the native folder dialog; the stored selection,
+/// not a later WebView argument, drives all onboarding file access.
+#[tauri::command]
+fn select_workspace_target(
+    state: State<'_, DesktopState>,
+    path: String,
+    mode: SelectionMode,
+) -> Result<SelectionInfo, OnboardingIpcError> {
+    // Canonicalize and confirm the selected directory exists before anything
+    // is read, so a non-existent or non-directory selection is refused here.
+    let auth = AuthorizedWorkspace::authorize(Path::new(&path), None)?;
+    let root = auth.root().to_path_buf();
+    let config_path = root.join(".a2a").join("config.yaml");
+    let (data_dir, approved_state_dir) = match mode {
+        SelectionMode::Create => (onboarding::derived_data_dir(&root), None),
+        SelectionMode::Import => {
+            let data_dir = resolve_import_data_dir(&config_path)?;
+            // Authorize an out-of-root data directory only when it exists, so a
+            // stray override cannot widen the authorization to a missing path.
+            let approved = if !data_dir.starts_with(&root) && data_dir.is_dir() {
+                Some(data_dir.clone())
+            } else {
+                None
+            };
+            (data_dir, approved)
+        }
+    };
+    let config_exists = config_path.is_file();
+    *state.selection.lock().unwrap() = Some(WorkspaceSelection {
+        root: root.clone(),
+        config_path: config_path.clone(),
+        data_dir: data_dir.clone(),
+        approved_state_dir,
+    });
+    Ok(SelectionInfo {
+        root,
+        config_path,
+        data_dir,
+        config_exists,
+    })
+}
+
+/// Read the current selection, refusing when none was made natively.
+fn current_selection(
+    state: &State<'_, DesktopState>,
+) -> Result<WorkspaceSelection, OnboardingIpcError> {
+    state
+        .selection
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or(OnboardingIpcError::NoSelection)
+}
+
+/// Preview an existing installation under the selected workspace, read-only.
+#[tauri::command]
+fn preview_workspace_import(
+    state: State<'_, DesktopState>,
+) -> Result<ImportPreview, OnboardingIpcError> {
+    let selection = current_selection(&state)?;
+    let auth = authorize(&selection)?;
+    onboarding::preview_import(&auth, &selection.config_path, &selection.data_dir)
+        .map_err(OnboardingIpcError::from)
+}
+
+/// Import the selected workspace non-destructively.
+#[tauri::command]
+fn import_workspace(state: State<'_, DesktopState>) -> Result<ImportOutcome, OnboardingIpcError> {
+    let selection = current_selection(&state)?;
+    let auth = authorize(&selection)?;
+    onboarding::import_workspace(&auth, &selection.config_path, &selection.data_dir)
+        .map_err(OnboardingIpcError::from)
+}
+
+/// Create a new workspace under the selected root.
+#[tauri::command]
+fn create_workspace(
+    state: State<'_, DesktopState>,
+    draft: WorkspaceDraft,
+) -> Result<CreateOutcome, OnboardingIpcError> {
+    let selection = current_selection(&state)?;
+    let auth = authorize(&selection)?;
+    onboarding::create_workspace(&auth, &draft, &selection.data_dir)
+        .map_err(OnboardingIpcError::from)
+}
+
+/// Read back the deferred workspace settings of the selected workspace.
+#[tauri::command]
+fn read_workspace_settings(
+    state: State<'_, DesktopState>,
+) -> Result<WorkspaceSettings, OnboardingIpcError> {
+    let selection = current_selection(&state)?;
+    let auth = authorize(&selection)?;
+    onboarding::read_settings(&auth, &selection.config_path).map_err(OnboardingIpcError::from)
 }
 
 /// An HTTP client pinned to the local daemon: it follows no redirects and uses
@@ -513,7 +707,12 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             validate_project,
             project_launch_intent,
             add_worktree,
-            remove_worktree
+            remove_worktree,
+            select_workspace_target,
+            preview_workspace_import,
+            import_workspace,
+            create_workspace,
+            read_workspace_settings
         ])
 }
 
@@ -601,6 +800,7 @@ mod tests {
             .manage(DesktopState {
                 client: local_client(),
                 base: base.clone(),
+                selection: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -704,6 +904,7 @@ mod tests {
             .manage(DesktopState {
                 client: local_client(),
                 base: base.clone(),
+                selection: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -770,6 +971,7 @@ mod tests {
             .manage(DesktopState {
                 client: local_client(),
                 base: base.clone(),
+                selection: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -829,6 +1031,7 @@ mod tests {
             .manage(DesktopState {
                 client: local_client(),
                 base: base.clone(),
+                selection: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -912,6 +1115,7 @@ states:
             .manage(DesktopState {
                 client: local_client(),
                 base: base.clone(),
+                selection: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -958,5 +1162,116 @@ states:
         ))
         .unwrap();
         assert_eq!(read_back.revision, 2);
+    }
+
+    fn init_repo(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("README.md"), b"seed\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "seed"]);
+    }
+
+    // The onboarding IPC commands run entirely in the desktop process, with no
+    // daemon route: a command without a native selection is refused, a
+    // selection drives a real create against the filesystem, and the resulting
+    // workspace is then previewed for import and read back, all through the
+    // registered commands over the real IPC boundary.
+    #[test]
+    fn onboarding_ipc_creates_selects_and_previews_a_workspace() {
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: DEFAULT_BASE.to_string(),
+                selection: Mutex::new(None),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let root = std::env::temp_dir().join(format!("a2a-onb-ipc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        init_repo(&root.join("repo"));
+        let repo = root.join("repo").to_string_lossy().to_string();
+
+        // Without a native selection, a file operation is refused as such.
+        let err = invoke(&webview, "preview_workspace_import", json!({})).unwrap_err();
+        assert_eq!(err["kind"], "no_selection");
+
+        // Selecting the root for creation reports no existing config.
+        let info: SelectionInfo = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "select_workspace_target",
+                json!({ "path": root.to_string_lossy(), "mode": "create" }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(!info.config_exists);
+
+        // Creating writes the configuration and the first project on disk.
+        let draft = json!({ "draft": {
+            "name": "My Workspace",
+            "execution": { "kind": "local" },
+            "spec_provider": "Local Markdown",
+            "tracker": "None",
+            "implementer": "Claude Code",
+            "auditor": "Codex",
+            "first_project": {
+                "name": "First Project",
+                "repository": repo,
+                "base_branch": "main",
+                "story_prefix": "APP-US"
+            }
+        }});
+        let outcome: CreateOutcome = serde_json::from_value(body_json(
+            invoke(&webview, "create_workspace", draft).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(outcome.project.name, "First Project");
+        assert!(outcome.config_path.is_file());
+
+        // Re-selecting the same root for import now sees the config, and the
+        // read-only preview reports the project that was just persisted.
+        let info: SelectionInfo = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "select_workspace_target",
+                json!({ "path": root.to_string_lossy(), "mode": "import" }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(info.config_exists);
+        let preview: ImportPreview = serde_json::from_value(body_json(
+            invoke(&webview, "preview_workspace_import", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(preview.projects_count, 1);
+        assert!(!preview.migration_needed);
+
+        // The deferred settings are read back through the same boundary.
+        let settings: WorkspaceSettings = serde_json::from_value(body_json(
+            invoke(&webview, "read_workspace_settings", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(settings.implementer.as_deref(), Some("Claude Code"));
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

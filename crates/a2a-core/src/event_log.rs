@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use crate::workflow::{Engine, Event};
 
-const JOURNAL_FILE: &str = "events.jsonl";
+pub(crate) const JOURNAL_FILE: &str = "events.jsonl";
 const LOCK_FILE: &str = "events.lock";
 
 /// Read and append access to the durable event history.
