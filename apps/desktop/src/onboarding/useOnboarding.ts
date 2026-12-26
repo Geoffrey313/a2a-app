@@ -12,6 +12,7 @@ import type {
   SelectionInfo,
   SelectionMode,
   WorkspaceDraft,
+  WorkspaceSettings,
 } from './types';
 
 export interface UseOnboarding {
@@ -19,9 +20,10 @@ export interface UseOnboarding {
   preview: ImportPreview | null;
   createOutcome: CreateOutcome | null;
   importOutcome: ImportOutcome | null;
+  settings: WorkspaceSettings | null;
   error: string | null;
   busy: boolean;
-  select(path: string, mode: SelectionMode): Promise<SelectionInfo | null>;
+  select(path: string, mode: SelectionMode, configPath?: string): Promise<SelectionInfo | null>;
   runPreview(): Promise<ImportPreview | null>;
   runImport(): Promise<ImportOutcome | null>;
   runCreate(draft: WorkspaceDraft): Promise<CreateOutcome | null>;
@@ -32,6 +34,7 @@ export function useOnboarding(gateway: OnboardingGateway): UseOnboarding {
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [createOutcome, setCreateOutcome] = useState<CreateOutcome | null>(null);
   const [importOutcome, setImportOutcome] = useState<ImportOutcome | null>(null);
+  const [settings, setSettings] = useState<WorkspaceSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -51,15 +54,15 @@ export function useOnboarding(gateway: OnboardingGateway): UseOnboarding {
   }, []);
 
   const select = useCallback(
-    async (path: string, mode: SelectionMode) => {
-      const info = await run(() => gateway.select(path, mode));
-      if (info) {
-        // A fresh selection invalidates any result from a previous target.
-        setSelection(info);
-        setPreview(null);
-        setCreateOutcome(null);
-        setImportOutcome(null);
-      }
+    async (path: string, mode: SelectionMode, configPath?: string) => {
+      const info = await run(() => gateway.select(path, mode, configPath));
+      // A fresh selection, or a failed one, invalidates any earlier target and
+      // its results: a stale selection must never drive a later create/import.
+      setSelection(info);
+      setPreview(null);
+      setCreateOutcome(null);
+      setImportOutcome(null);
+      setSettings(null);
       return info;
     },
     [gateway, run],
@@ -73,23 +76,36 @@ export function useOnboarding(gateway: OnboardingGateway): UseOnboarding {
     return result;
   }, [gateway, run]);
 
+  // After a successful create or import, read the persisted settings back, so
+  // the review and reopening show the stored choices. A failed read-back is not
+  // fatal to the create/import that succeeded.
+  const loadSettings = useCallback(async () => {
+    try {
+      setSettings(await gateway.readSettings());
+    } catch {
+      setSettings(null);
+    }
+  }, [gateway]);
+
   const runImport = useCallback(async () => {
     const result = await run(() => gateway.importWorkspace());
     if (result) {
       setImportOutcome(result);
+      await loadSettings();
     }
     return result;
-  }, [gateway, run]);
+  }, [gateway, run, loadSettings]);
 
   const runCreate = useCallback(
     async (draft: WorkspaceDraft) => {
       const result = await run(() => gateway.create(draft));
       if (result) {
         setCreateOutcome(result);
+        await loadSettings();
       }
       return result;
     },
-    [gateway, run],
+    [gateway, run, loadSettings],
   );
 
   return {
@@ -97,6 +113,7 @@ export function useOnboarding(gateway: OnboardingGateway): UseOnboarding {
     preview,
     createOutcome,
     importOutcome,
+    settings,
     error,
     busy,
     select,

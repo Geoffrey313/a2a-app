@@ -14,6 +14,9 @@ const AUDITORS = ['Codex', 'Claude Code', 'Qwen Code'];
 
 const asOptions = (values: string[]) => values.map((value) => ({ value, label: value }));
 
+const defaultConfigPath = (folder: string) =>
+  folder.trim() ? `${folder.trim().replace(/\/+$/, '')}/.a2a/config.yaml` : '';
+
 export interface OnboardingViewProps {
   gateway: OnboardingGateway;
 }
@@ -23,16 +26,25 @@ export interface OnboardingViewProps {
  * fresh configuration with a first project; Import previews an existing
  * installation and brings it in without destroying its data. Every file
  * operation runs against the natively selected target, never a typed path sent
- * per action. Visual reference: the `#onboarding` screen of the design
- * prototype (frontend visual reference).
+ * per action; a target edited or re-selected after the fact invalidates the
+ * confirmed selection, so create and import always act on what is shown.
+ * Visual reference: the `#onboarding` screen of the design prototype.
  */
 export function OnboardingView({ gateway }: OnboardingViewProps) {
   const onb = useOnboarding(gateway);
   const [mode, setMode] = useState<SelectionMode>('create');
-  const [selectedMode, setSelectedMode] = useState<SelectionMode | null>(null);
   const [step, setStep] = useState(0);
 
+  // What the last successful selection confirmed, so a later edit of the path
+  // or config field is detected as a divergence from the active target.
+  const [selected, setSelected] = useState<{
+    mode: SelectionMode;
+    path: string;
+    config: string;
+  } | null>(null);
+
   const [path, setPath] = useState('');
+  const [configPath, setConfigPath] = useState('');
   const [name, setName] = useState('');
   const [execKind, setExecKind] = useState<'local' | 'remote'>('local');
   const [host, setHost] = useState('studio-linux');
@@ -45,8 +57,17 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
   const [branch, setBranch] = useState('main');
   const [prefix, setPrefix] = useState('APP-US');
 
+  const importBranch = mode === 'import';
+  const effectiveConfig = configPath.trim() || defaultConfigPath(path);
   const selection = onb.selection;
-  const selectionReady = selection !== null && selectedMode === mode;
+  // The selection is current only if it matches the mode and the fields as they
+  // stand now; editing the folder or config after selecting makes it stale.
+  const selectionReady =
+    selection !== null &&
+    selected !== null &&
+    selected.mode === mode &&
+    selected.path === path.trim() &&
+    (mode !== 'import' || selected.config === effectiveConfig);
   const createTargetReady = selectionReady && selection !== null && !selection.config_exists;
   const canContinue =
     step === 0
@@ -66,12 +87,15 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
   }
 
   async function selectTarget() {
-    const info = await onb.select(path.trim(), mode);
+    const configArg = importBranch ? effectiveConfig || undefined : undefined;
+    const info = await onb.select(path.trim(), mode, configArg);
     if (info) {
-      setSelectedMode(mode);
-      if (mode === 'import' && info.config_exists) {
+      setSelected({ mode, path: path.trim(), config: effectiveConfig });
+      if (importBranch && info.config_exists) {
         await onb.runPreview();
       }
+    } else {
+      setSelected(null);
     }
   }
 
@@ -92,20 +116,19 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
     };
   }
 
-  // A created or imported workspace shows a terminal confirmation.
   if (onb.createOutcome || onb.importOutcome) {
+    const configOut = onb.createOutcome?.config_path ?? onb.importOutcome?.config_path ?? '';
+    const dataOut = onb.createOutcome?.data_dir ?? onb.importOutcome?.data_dir ?? '';
     return (
       <section aria-label="Workspace setup" className="view" data-testid="onboarding">
         <Card header={<h2>Workspace ready</h2>}>
-          {onb.createOutcome && (
-            <dl className={styles.summary}>
-              <Row label="Configuration" value={onb.createOutcome.config_path} mono />
-              <Row label="State directory" value={onb.createOutcome.data_dir} mono />
+          <dl className={styles.summary}>
+            <Row label="Configuration" value={configOut} mono />
+            <Row label="State directory" value={dataOut} mono />
+            {onb.createOutcome && (
               <Row label="First project" value={onb.createOutcome.project.name} />
-            </dl>
-          )}
-          {onb.importOutcome && (
-            <dl className={styles.summary}>
+            )}
+            {onb.importOutcome && (
               <Row
                 label="Schema"
                 value={
@@ -114,21 +137,41 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
                     : `version ${onb.importOutcome.to_version}, unchanged`
                 }
               />
-              {onb.importOutcome.backup_path && (
-                <Row label="Backup" value={onb.importOutcome.backup_path} mono />
-              )}
-              <Row label="State directory" value={onb.importOutcome.data_dir} mono />
-            </dl>
+            )}
+            {onb.importOutcome?.backup_path && (
+              <Row label="Backup" value={onb.importOutcome.backup_path} mono />
+            )}
+          </dl>
+
+          {onb.settings && (
+            <>
+              <h3 className={styles.subhead}>Stored settings</h3>
+              <dl className={styles.summary}>
+                <Row label="Implementer" value={onb.settings.implementer ?? '(default)'} />
+                <Row label="Auditor" value={onb.settings.auditor ?? '(default)'} />
+                <Row label="Spec provider" value={onb.settings.spec_provider ?? '(default)'} />
+                <Row label="Tracker" value={onb.settings.tracker ?? '(default)'} />
+                <Row
+                  label="Execution"
+                  value={
+                    onb.settings.execution?.kind === 'remote'
+                      ? `Remote · ${onb.settings.execution.host}`
+                      : 'Local'
+                  }
+                />
+              </dl>
+            </>
           )}
-          <p className={styles.noticeGreen}>
-            <Check size={14} aria-hidden /> Open the workspace from the daemon to start working.
-          </p>
+
+          <h3 className={styles.subhead}>Open the workspace</h3>
+          <p className={styles.sub}>Start the daemon with these aligned, then point the app at it:</p>
+          <pre className={styles.command} data-testid="open-command">
+            A2A_CONFIG=&quot;{configOut}&quot; A2AD_DATA_DIR=&quot;{dataOut}&quot; a2ad
+          </pre>
         </Card>
       </section>
     );
   }
-
-  const importBranch = mode === 'import';
 
   return (
     <section aria-label="Workspace setup" className="view" data-testid="onboarding">
@@ -136,21 +179,6 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
         <h2>Set up your workspace</h2>
         <p className={styles.sub}>Create a new workspace or import an existing installation.</p>
       </header>
-
-      <div className={styles.modes} role="group" aria-label="Setup mode">
-        <ModeOption
-          active={mode === 'create'}
-          title="Create workspace"
-          detail="Start with your own local configuration."
-          onSelect={() => chooseMode('create')}
-        />
-        <ModeOption
-          active={mode === 'import'}
-          title="Import existing A2A"
-          detail="Preview a config.yaml and preserve existing runs."
-          onSelect={() => chooseMode('import')}
-        />
-      </div>
 
       {!importBranch && (
         <ol className={styles.steps} aria-label="Setup steps">
@@ -171,26 +199,60 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
 
       <Card>
         <div className={styles.body}>
-          <div className={styles.target}>
-            <Input
-              label={importBranch ? 'Workspace folder' : 'Workspace folder (new)'}
-              placeholder="/home/you/workspace"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-            />
-            <Button variant="default" onClick={selectTarget} loading={onb.busy} disabled={!path.trim()}>
-              Select folder
-            </Button>
-          </div>
-          {selectionReady && selection && (
-            <p className={styles.resolved}>
-              <FolderGit2 size={13} aria-hidden /> {selection.root}
-              {selection.config_exists ? (
-                <Badge tone="amber">configuration present</Badge>
-              ) : (
-                <Badge tone="green">empty</Badge>
+          {step === 0 && (
+            <>
+              <div className={styles.modes} role="group" aria-label="Setup mode">
+                <ModeOption
+                  active={mode === 'create'}
+                  title="Create workspace"
+                  detail="Start with your own local configuration."
+                  onSelect={() => chooseMode('create')}
+                />
+                <ModeOption
+                  active={mode === 'import'}
+                  title="Import existing A2A"
+                  detail="Preview a config.yaml and preserve existing runs."
+                  onSelect={() => chooseMode('import')}
+                />
+              </div>
+
+              <div className={styles.target}>
+                <Input
+                  label={importBranch ? 'Workspace folder' : 'Workspace folder (new)'}
+                  placeholder="/home/you/workspace"
+                  value={path}
+                  onChange={(e) => setPath(e.target.value)}
+                />
+                <Button
+                  variant="default"
+                  onClick={selectTarget}
+                  loading={onb.busy}
+                  disabled={!path.trim()}
+                >
+                  Select folder
+                </Button>
+              </div>
+
+              {importBranch && (
+                <Input
+                  label="Configuration file"
+                  placeholder={defaultConfigPath(path) || '/home/you/workspace/.a2a/config.yaml'}
+                  value={configPath}
+                  onChange={(e) => setConfigPath(e.target.value)}
+                />
               )}
-            </p>
+
+              {selectionReady && selection && (
+                <p className={styles.resolved} data-testid="selection-resolved">
+                  <FolderGit2 size={13} aria-hidden /> {selection.root}
+                  {selection.config_exists ? (
+                    <Badge tone="amber">configuration present</Badge>
+                  ) : (
+                    <Badge tone="green">empty</Badge>
+                  )}
+                </p>
+              )}
+            </>
           )}
 
           {importBranch ? renderImport() : renderCreateStep()}
@@ -203,7 +265,11 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
 
           {!importBranch && (
             <div className={styles.foot}>
-              <Button variant="default" onClick={() => setStep((s) => Math.max(0, s - 1))} disabled={step === 0}>
+              <Button
+                variant="default"
+                onClick={() => setStep((s) => Math.max(0, s - 1))}
+                disabled={step === 0}
+              >
                 Back
               </Button>
               {step < STEPS.length - 1 ? (
@@ -229,16 +295,22 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
 
   function renderImport() {
     if (!selectionReady || !selection) {
-      return <p className={styles.sub}>Select a workspace folder that contains an A2A configuration.</p>;
+      return (
+        <p className={styles.sub}>
+          Select a workspace folder that contains an A2A configuration.
+        </p>
+      );
     }
     if (!selection.config_exists) {
-      return <p className={styles.error}>No configuration found in this folder.</p>;
+      return <p className={styles.error}>No configuration found at that path.</p>;
     }
     const preview = onb.preview;
     return (
       <div className={styles.importPanel}>
         {preview ? (
           <dl className={styles.summary}>
+            <Row label="Configuration" value={selection.config_path} mono />
+            <Row label="State directory" value={preview.data_dir} mono />
             <Row
               label="Schema"
               value={
@@ -251,9 +323,11 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
             <Row
               label="Started flow"
               value={
-                preview.has_started_flow
-                  ? `yes, resumes at ${preview.last_cursor ?? 0}`
-                  : 'none'
+                !preview.has_started_flow
+                  ? 'none'
+                  : preview.resume_verified
+                    ? `resumes at ${preview.last_cursor ?? 0}`
+                    : `observed cursor ${preview.last_cursor ?? 0}, not resumable`
               }
             />
             <Row label="Preserved sections" value={preview.preserved_sections.join(', ') || '(none)'} />
@@ -334,6 +408,8 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
     }
     return (
       <dl className={styles.summary}>
+        <Row label="Destination" value={selection?.root ?? '(not selected)'} mono />
+        <Row label="Configuration" value={selection?.config_path ?? '(not selected)'} mono />
         <Row label="Workspace" value={name || '(unnamed)'} />
         <Row label="Execution" value={execKind === 'local' ? 'Local' : `Remote · ${host}`} />
         <Row label="Spec provider" value={source} />

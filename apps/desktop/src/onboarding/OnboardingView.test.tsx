@@ -42,6 +42,7 @@ function importPreview(): ImportPreview {
     projects_count: 2,
     has_started_flow: true,
     last_cursor: 7,
+    resume_verified: true,
     data_dir: '/home/you/ws/.a2a/daemon-state',
   };
 }
@@ -53,6 +54,7 @@ function importOutcome(): ImportOutcome {
     migrated: true,
     backup_path: '/home/you/ws/.a2a/config.yaml.before-migration-x',
     preserved_keys: ['workspace', 'mystuff'],
+    config_path: '/home/you/ws/.a2a/config.yaml',
     data_dir: '/home/you/ws/.a2a/daemon-state',
   };
 }
@@ -84,7 +86,9 @@ describe('OnboardingView', () => {
     // Step 0: select the folder natively, then name the workspace.
     await user.type(screen.getByLabelText('Workspace folder (new)'), '/home/you/ws');
     await user.click(screen.getByRole('button', { name: 'Select folder' }));
-    await waitFor(() => expect(gateway.select).toHaveBeenCalledWith('/home/you/ws', 'create'));
+    await waitFor(() =>
+      expect(gateway.select).toHaveBeenCalledWith('/home/you/ws', 'create', undefined),
+    );
     await user.type(screen.getByLabelText('Workspace name'), 'My Workspace');
 
     // Walk the wizard to the review step.
@@ -110,6 +114,25 @@ describe('OnboardingView', () => {
       }),
     );
     expect(screen.getByText('First Project')).toBeInTheDocument();
+    // The confirmation gives the operator the explicit open command.
+    expect(screen.getByTestId('open-command')).toHaveTextContent('a2ad');
+    expect(screen.getByTestId('open-command')).toHaveTextContent('/home/you/ws/.a2a/config.yaml');
+  });
+
+  it('invalidates a confirmed target when the folder field changes', async () => {
+    const user = userEvent.setup();
+    renderWithTheme(<OnboardingView gateway={stubGateway()} />);
+
+    await user.type(screen.getByLabelText('Workspace folder (new)'), '/home/you/ws');
+    await user.click(screen.getByRole('button', { name: 'Select folder' }));
+    await user.type(screen.getByLabelText('Workspace name'), 'My Workspace');
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+
+    // Editing the folder after selecting makes the confirmed target stale, so
+    // the wizard cannot proceed on a target that is no longer shown.
+    await user.type(screen.getByLabelText('Workspace folder (new)'), '-other');
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+    expect(screen.queryByTestId('selection-resolved')).not.toBeInTheDocument();
   });
 
   it('keeps the wizard from advancing until a folder is selected and named', async () => {

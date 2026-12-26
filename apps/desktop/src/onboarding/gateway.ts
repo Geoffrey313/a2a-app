@@ -20,7 +20,7 @@ import type {
 export { describeError };
 
 export interface OnboardingGateway {
-  select(path: string, mode: SelectionMode): Promise<SelectionInfo>;
+  select(path: string, mode: SelectionMode, configPath?: string): Promise<SelectionInfo>;
   preview(): Promise<ImportPreview>;
   importWorkspace(): Promise<ImportOutcome>;
   create(draft: WorkspaceDraft): Promise<CreateOutcome>;
@@ -28,7 +28,8 @@ export interface OnboardingGateway {
 }
 
 export const ipcGateway: OnboardingGateway = {
-  select: (path, mode) => invoke<SelectionInfo>('select_workspace_target', { path, mode }),
+  select: (path, mode, configPath) =>
+    invoke<SelectionInfo>('select_workspace_target', { path, mode, configPath }),
   preview: () => invoke<ImportPreview>('preview_workspace_import'),
   importWorkspace: () => invoke<ImportOutcome>('import_workspace'),
   create: (draft) => invoke<CreateOutcome>('create_workspace', { draft }),

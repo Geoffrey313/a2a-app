@@ -30,6 +30,9 @@ use crate::projects::{HostPolicy, Project, ProjectInput, ProjectRegistry, Projec
 
 const DAEMON_STATE_DIR: &str = "daemon-state";
 const CONFIG_RELATIVE: &str = ".a2a/config.yaml";
+/// The project store file name under the data directory, matching
+/// `a2a-core::projects`. Used only to confine the read, not to open the store.
+const PROJECTS_FILE: &str = "projects.json";
 
 /// Where the agents of a new or imported workspace will run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +90,13 @@ pub struct ImportPreview {
     pub preserved_sections: Vec<String>,
     pub projects_count: usize,
     pub has_started_flow: bool,
+    /// The last sequence number observed in the journal, even if the history is
+    /// not resumable. This is an observation, not a guarantee.
     pub last_cursor: Option<u64>,
+    /// Whether the journal is a contiguous, consistent history the daemon could
+    /// replay on open. When false, `last_cursor` is only an observed value and
+    /// the daemon would refuse to resume it.
+    pub resume_verified: bool,
     pub data_dir: PathBuf,
 }
 
@@ -99,6 +108,8 @@ pub struct ImportOutcome {
     pub migrated: bool,
     pub backup_path: Option<PathBuf>,
     pub preserved_keys: Vec<String>,
+    /// The configuration that was imported, to pass to the daemon on open.
+    pub config_path: PathBuf,
     pub data_dir: PathBuf,
 }
 
@@ -117,6 +128,8 @@ pub enum OnboardingError {
     AlreadyExists,
     #[error("path resolves outside the authorized workspace")]
     OutsideWorkspace,
+    #[error("the operation has no authorized workspace selection")]
+    NotAuthorized,
     #[error("invalid path: {0}")]
     InvalidPath(String),
     #[error(transparent)]
@@ -161,8 +174,10 @@ impl AuthorizedWorkspace {
 
     /// Resolve `candidate` and confirm it lies within the authorized root or
     /// the approved state directory, following symbolic links. A path outside,
-    /// even one that is otherwise canonical and consistent, is refused.
-    fn authorize_path(&self, candidate: &Path) -> Result<PathBuf, OnboardingError> {
+    /// even one that is otherwise canonical and consistent, is refused. Public
+    /// so the desktop layer can confine a config path before it resolves the
+    /// data directory from it.
+    pub fn authorize_path(&self, candidate: &Path) -> Result<PathBuf, OnboardingError> {
         let resolved = resolve_absolute(candidate)?;
         if resolved.starts_with(&self.root) {
             return Ok(resolved);
@@ -291,24 +306,59 @@ pub fn read_settings(
     })
 }
 
-/// Count non-empty journal lines and the last recorded cursor, read-only.
-fn peek_journal(data_dir: &Path) -> (bool, Option<u64>) {
-    let path = data_dir.join(crate::event_log::JOURNAL_FILE);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return (false, None);
+/// What a read-only inspection of the journal found.
+struct JournalState {
+    has_started_flow: bool,
+    last_cursor: Option<u64>,
+    resume_verified: bool,
+}
+
+/// Inspect the journal at `journal_path` without modifying it.
+///
+/// Reads the raw bytes (never opening the locked, self-repairing event log, so
+/// nothing is written) and distinguishes two things the daemon treats
+/// differently: the last sequence number that merely appears in the file, and
+/// whether the whole history is a contiguous, consistent one the daemon could
+/// replay on open. A trailing partial line, a line that does not parse, or a
+/// history the engine rejects all leave `resume_verified` false.
+fn analyze_journal(journal_path: &Path) -> JournalState {
+    let unverified = |has: bool, last: Option<u64>| JournalState {
+        has_started_flow: has,
+        last_cursor: last,
+        resume_verified: false,
+    };
+    let Ok(bytes) = std::fs::read(journal_path) else {
+        return unverified(false, None);
     };
     let text = String::from_utf8_lossy(&bytes);
+    let mut events = Vec::new();
     let mut last = None;
+    let mut clean = bytes.is_empty() || bytes.ends_with(b"\n");
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        if let Ok(ev) = serde_json::from_str::<crate::workflow::Event>(line) {
-            last = Some(ev.seq);
+        match serde_json::from_str::<crate::workflow::Event>(line) {
+            Ok(ev) => {
+                last = Some(ev.seq);
+                events.push(ev);
+            }
+            // A line that does not parse is a damaged record; the history is no
+            // longer a clean one, so a resume cannot be claimed.
+            Err(_) => clean = false,
         }
     }
-    (last.is_some(), last)
+    let has_started_flow = last.is_some();
+    // The daemon replays the history on open and refuses an inconsistent one;
+    // mirror that check so a verified resume means the same thing here.
+    let resume_verified =
+        clean && has_started_flow && crate::workflow::Engine::replay(&events).is_ok();
+    JournalState {
+        has_started_flow,
+        last_cursor: last,
+        resume_verified,
+    }
 }
 
 /// Preview an existing installation without modifying it. The configuration
@@ -320,6 +370,10 @@ pub fn preview_import(
 ) -> Result<ImportPreview, OnboardingError> {
     let config_path = auth.authorize_path(config_path)?;
     let data_dir = auth.authorize_path(data_dir)?;
+    // Confine the state files themselves before reading them, so a symlink at
+    // the projects store or the journal cannot redirect the read outside scope.
+    auth.authorize_path(&data_dir.join(PROJECTS_FILE))?;
+    let journal_path = auth.authorize_path(&data_dir.join(crate::event_log::JOURNAL_FILE))?;
     let cfg = config::load(&config_path)?;
     config::validate(&cfg)?;
     let version = cfg.version()?;
@@ -332,14 +386,15 @@ pub fn preview_import(
         .load()
         .map_err(|e| OnboardingError::Project(e.to_string()))?
         .len();
-    let (has_started_flow, last_cursor) = peek_journal(&data_dir);
+    let journal = analyze_journal(&journal_path);
     Ok(ImportPreview {
         version,
         migration_needed: version < CURRENT_SCHEMA_VERSION,
         preserved_sections,
         projects_count,
-        has_started_flow,
-        last_cursor,
+        has_started_flow: journal.has_started_flow,
+        last_cursor: journal.last_cursor,
+        resume_verified: journal.resume_verified,
         data_dir,
     })
 }
@@ -379,6 +434,7 @@ pub fn import_workspace(
         migrated,
         backup_path,
         preserved_keys,
+        config_path,
         data_dir,
     })
 }
@@ -668,6 +724,36 @@ mod tests {
     }
 
     #[test]
+    fn preview_distinguishes_an_observed_cursor_from_a_verified_resume() {
+        let root = scratch();
+        let config_path = root.join("config.yaml");
+        std::fs::write(
+            &config_path,
+            b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n",
+        )
+        .unwrap();
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+
+        // A valid history followed by a torn trailing record: the cursor is
+        // still observed, but the journal is not one the daemon would resume.
+        let data_dir = root.join("state");
+        let cursor = seed_flow(&data_dir, &[Command::Start]);
+        let journal = data_dir.join(crate::event_log::JOURNAL_FILE);
+        let mut bytes = std::fs::read(&journal).unwrap();
+        bytes.extend_from_slice(b"{\"schema_version\":1,\"seq\":2");
+        std::fs::write(&journal, &bytes).unwrap();
+
+        let preview = preview_import(&auth, &config_path, &data_dir).unwrap();
+        assert!(preview.has_started_flow);
+        assert_eq!(preview.last_cursor, Some(cursor));
+        assert!(
+            !preview.resume_verified,
+            "a torn trailing record is not a verified resume"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn import_of_a_current_config_does_not_migrate() {
         let root = scratch();
         let config_path = root.join("config.yaml");
@@ -709,6 +795,9 @@ mod tests {
         assert_eq!(preview_b.last_cursor, Some(cursor_b));
         assert!(preview_a.has_started_flow && preview_b.has_started_flow);
         assert_ne!(preview_a.last_cursor, preview_b.last_cursor);
+        // A clean, contiguous history the daemon would replay is a verified
+        // resume, not just an observed cursor.
+        assert!(preview_a.resume_verified && preview_b.resume_verified);
 
         // No write happened: the config is byte-identical and no backup exists.
         assert_eq!(std::fs::read(&config_path).unwrap(), before);

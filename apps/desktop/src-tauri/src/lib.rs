@@ -112,6 +112,7 @@ impl From<OnboardingError> for OnboardingIpcError {
         match err {
             OnboardingError::AlreadyExists => Self::AlreadyExists,
             OnboardingError::OutsideWorkspace => Self::OutsideWorkspace,
+            OnboardingError::NotAuthorized => Self::NoSelection,
             OnboardingError::InvalidPath(message) => Self::InvalidPath { message },
             OnboardingError::Config(e) => Self::Config {
                 message: e.to_string(),
@@ -121,13 +122,21 @@ impl From<OnboardingError> for OnboardingIpcError {
     }
 }
 
-/// The effective data directory an import should read, resolved by the same
-/// rule the daemon applies at startup: an `A2AD_DATA_DIR` override wins, then
-/// the configuration's `workspace.a2a/daemon-state`.
-fn resolve_import_data_dir(config_path: &Path) -> Result<PathBuf, OnboardingIpcError> {
+/// The effective data directory an import should read and whether an
+/// out-of-root one is authorized, resolved by the same rule the daemon applies
+/// at startup. An `A2AD_DATA_DIR` override, set by the operator who runs the
+/// desktop, wins and authorizes that directory even outside the root. A
+/// directory the configuration itself names outside the root is left
+/// unauthorized: it is refused when read rather than silently widening scope.
+/// `config_path` is already authorized within the root by the caller.
+fn resolve_import_data_dir(
+    root: &Path,
+    config_path: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), OnboardingIpcError> {
+    let override_dir = std::env::var("A2AD_DATA_DIR").ok();
     let env = EnvInputs {
         addr: None,
-        data_dir: std::env::var("A2AD_DATA_DIR").ok(),
+        data_dir: override_dir.clone(),
         config_path: None,
     };
     let default_data = config_path
@@ -139,7 +148,12 @@ fn resolve_import_data_dir(config_path: &Path) -> Result<PathBuf, OnboardingIpcE
             message: e.to_string(),
         }
     })?;
-    Ok(resolved.data_dir)
+    let data_dir = resolved.data_dir;
+    let approved = match override_dir {
+        Some(_) if !data_dir.starts_with(root) => Some(data_dir.clone()),
+        _ => None,
+    };
+    Ok((data_dir, approved))
 }
 
 /// Build the authorization token from a stored selection.
@@ -149,31 +163,37 @@ fn authorize(selection: &WorkspaceSelection) -> Result<AuthorizedWorkspace, Onbo
 }
 
 /// Record the operator's native workspace selection, deriving every path from
-/// it now. The path comes from the native folder dialog; the stored selection,
-/// not a later WebView argument, drives all onboarding file access.
+/// it now. The folder (and, for import, an optional configuration path within
+/// it) comes from the native selection; the stored selection, not a later
+/// WebView argument, drives all onboarding file access. For import the
+/// configuration path is confined to the root before its data directory is
+/// resolved, so the resolver never reads a file outside the selection.
 #[tauri::command]
 fn select_workspace_target(
     state: State<'_, DesktopState>,
     path: String,
     mode: SelectionMode,
+    config_path: Option<String>,
 ) -> Result<SelectionInfo, OnboardingIpcError> {
     // Canonicalize and confirm the selected directory exists before anything
     // is read, so a non-existent or non-directory selection is refused here.
     let auth = AuthorizedWorkspace::authorize(Path::new(&path), None)?;
     let root = auth.root().to_path_buf();
-    let config_path = root.join(".a2a").join("config.yaml");
-    let (data_dir, approved_state_dir) = match mode {
-        SelectionMode::Create => (onboarding::derived_data_dir(&root), None),
+    let (config_path, data_dir, approved_state_dir) = match mode {
+        SelectionMode::Create => {
+            let config_path = root.join(".a2a").join("config.yaml");
+            (config_path, onboarding::derived_data_dir(&root), None)
+        }
         SelectionMode::Import => {
-            let data_dir = resolve_import_data_dir(&config_path)?;
-            // Authorize an out-of-root data directory only when it exists, so a
-            // stray override cannot widen the authorization to a missing path.
-            let approved = if !data_dir.starts_with(&root) && data_dir.is_dir() {
-                Some(data_dir.clone())
-            } else {
-                None
-            };
-            (data_dir, approved)
+            // The chosen configuration, or the standard discovery location.
+            let chosen = config_path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| root.join(".a2a").join("config.yaml"));
+            // Confine the configuration path to the root before the resolver
+            // reads it.
+            let chosen = auth.authorize_path(&chosen)?;
+            let (data_dir, approved) = resolve_import_data_dir(&root, &chosen)?;
+            (chosen, data_dir, approved)
         }
     };
     let config_exists = config_path.is_file();
@@ -737,15 +757,10 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
-    async fn spawn_daemon() -> String {
-        let dir = std::env::temp_dir().join(format!("a2a-shell-it-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = DaemonConfig {
-            addr: "127.0.0.1:0".parse().unwrap(),
-            data_dir: dir,
-            allowed_root: None,
-            worktrees_root: None,
-        };
+    // Start a real daemon on a given configuration and serve it on a loopback
+    // port, returning its base URL. The daemon replays the journal under
+    // `config.data_dir` on startup, so this also proves the workspace opens.
+    async fn spawn_daemon_on(config: DaemonConfig) -> String {
         let state = a2a_daemon::startup(&config).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -755,6 +770,18 @@ mod tests {
                 .unwrap();
         });
         format!("http://{addr}")
+    }
+
+    async fn spawn_daemon() -> String {
+        let dir = std::env::temp_dir().join(format!("a2a-shell-it-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        spawn_daemon_on(DaemonConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir,
+            allowed_root: None,
+            worktrees_root: None,
+        })
+        .await
     }
 
     fn invoke(
@@ -1273,5 +1300,153 @@ states:
         assert_eq!(settings.implementer.as_deref(), Some("Claude Code"));
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // CA-01 open and CA-02 resume proven end to end through the real IPC
+    // commands and a real daemon: create without an override, then start a
+    // daemon on the created workspace and confirm the first project is listed;
+    // seed a flow in an isolated installation, import it through the command,
+    // then start a daemon on it and confirm the state and cursor resume while
+    // the journal is left untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboarding_ipc_create_opens_in_daemon_and_import_resumes() {
+        use a2a_core::event_log::{EventStore, FileEventLog};
+        use a2a_core::workflow::{Command, Engine};
+
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: DEFAULT_BASE.to_string(),
+                selection: Mutex::new(None),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        // CA-01: create a workspace with no override, then open it in a daemon.
+        let root = std::env::temp_dir().join(format!("a2a-onb-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        init_repo(&root.join("repo"));
+        let repo = root.join("repo").to_string_lossy().to_string();
+        invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": root.to_string_lossy(), "mode": "create" }),
+        )
+        .unwrap();
+        let created: CreateOutcome = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "create_workspace",
+                json!({ "draft": {
+                    "name": "Studio",
+                    "execution": { "kind": "local" },
+                    "spec_provider": "Local Markdown",
+                    "tracker": "None",
+                    "implementer": "Claude Code",
+                    "auditor": "Codex",
+                    "first_project": { "name": "First Project", "repository": repo, "base_branch": "main", "story_prefix": "APP-US" }
+                }}),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+
+        let base = spawn_daemon_on(DaemonConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: created.data_dir.clone(),
+            allowed_root: Some(root.clone()),
+            worktrees_root: Some(root.join("worktrees")),
+        })
+        .await;
+        let listed = client::list_projects(&local_client(), &base).await.unwrap();
+        assert!(
+            listed.iter().any(|p| p.name == "First Project"),
+            "the created project is listed by the daemon opened on the workspace"
+        );
+
+        // A config outside the selection is refused before its content is read.
+        let outside = std::env::temp_dir().join(format!("a2a-onb-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("config.yaml"), b"version: 1\n").unwrap();
+        let refused = invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": root.to_string_lossy(), "mode": "import", "configPath": outside.join("config.yaml").to_string_lossy() }),
+        )
+        .unwrap_err();
+        assert_eq!(refused["kind"], "outside_workspace");
+
+        // CA-02: an isolated installation with a started flow, imported through
+        // the command, then resumed by a daemon opened on it.
+        let ws = std::env::temp_dir().join(format!("a2a-onb-resume-{}", uuid::Uuid::new_v4()));
+        let a2a = ws.join(".a2a");
+        let data_dir = a2a.join("daemon-state");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let a2a = ws.join(".a2a");
+        let data_dir = a2a.join("daemon-state");
+        std::fs::write(
+            a2a.join("config.yaml"),
+            format!(
+                "version: 1\nworkspace:\n  root: {ws}\n  worktrees: {ws}/worktrees\n  a2a: {a2a}\n  workflows: {a2a}/workflows\n",
+                ws = ws.display(),
+                a2a = a2a.display()
+            ),
+        )
+        .unwrap();
+        // Seed a two-step flow in the isolated state directory.
+        let mut engine = Engine::new();
+        let opened = FileEventLog::open(&data_dir).unwrap();
+        let seeded_cursor = {
+            let mut cursor = 0;
+            for command in [Command::Start, Command::Pause] {
+                let event = engine.prepare(command, 0).unwrap();
+                opened.log.append(&event).unwrap();
+                engine.commit(&event).unwrap();
+                cursor = event.seq;
+            }
+            cursor
+        };
+        drop(opened);
+        let journal = data_dir.join("events.jsonl");
+        let before = std::fs::read(&journal).unwrap();
+
+        invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": ws.to_string_lossy(), "mode": "import" }),
+        )
+        .unwrap();
+        let outcome: ImportOutcome = serde_json::from_value(body_json(
+            invoke(&webview, "import_workspace", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert!(!outcome.migrated);
+        // The import does not rewrite the journal.
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+
+        let resume_base = spawn_daemon_on(DaemonConfig {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: outcome.data_dir.clone(),
+            allowed_root: Some(ws.clone()),
+            worktrees_root: Some(ws.join("worktrees")),
+        })
+        .await;
+        let view = client::get_state(&local_client(), &resume_base)
+            .await
+            .unwrap();
+        assert_eq!(view.cursor, seeded_cursor, "the preserved cursor resumes");
+        let events = client::events_since(&local_client(), &resume_base, 0)
+            .await
+            .unwrap();
+        assert_eq!(events.last().map(|e| e.seq), Some(seeded_cursor));
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+        std::fs::remove_dir_all(&ws).ok();
     }
 }

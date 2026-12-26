@@ -12,11 +12,18 @@ beforeEach(() => {
 });
 
 describe('onboarding ipcGateway', () => {
-  it('maps select to the native selection command with its path and mode', async () => {
+  it('maps select to the native selection command with its path, mode and config', async () => {
     await ipcGateway.select('/home/you/ws', 'create');
     expect(h.invoke).toHaveBeenCalledWith('select_workspace_target', {
       path: '/home/you/ws',
       mode: 'create',
+      configPath: undefined,
+    });
+    await ipcGateway.select('/home/you/ws', 'import', '/home/you/ws/custom.yaml');
+    expect(h.invoke).toHaveBeenLastCalledWith('select_workspace_target', {
+      path: '/home/you/ws',
+      mode: 'import',
+      configPath: '/home/you/ws/custom.yaml',
     });
   });
 

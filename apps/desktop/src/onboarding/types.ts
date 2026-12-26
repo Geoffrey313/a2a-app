@@ -48,6 +48,7 @@ export interface ImportPreview {
   projects_count: number;
   has_started_flow: boolean;
   last_cursor: number | null;
+  resume_verified: boolean;
   data_dir: string;
 }
 
@@ -57,6 +58,7 @@ export interface ImportOutcome {
   migrated: boolean;
   backup_path: string | null;
   preserved_keys: string[];
+  config_path: string;
   data_dir: string;
 }
 

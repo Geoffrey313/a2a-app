@@ -167,6 +167,7 @@ function tauriStub(fixture) {
             projects_count: 0,
             has_started_flow: false,
             last_cursor: null,
+            resume_verified: false,
             data_dir: '/home/you/ws/.a2a/daemon-state',
           };
         case 'import_workspace':
@@ -176,6 +177,7 @@ function tauriStub(fixture) {
             migrated: false,
             backup_path: null,
             preserved_keys: ['workspace'],
+            config_path: '/home/you/ws/.a2a/config.yaml',
             data_dir: '/home/you/ws/.a2a/daemon-state',
           };
         case 'read_workspace_settings':

@@ -163,6 +163,27 @@
   font-family: ui-monospace, SFMono-Regular, monospace;
 }
 
+.subhead {
+  font-size: var(--font-size);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text);
+  margin: var(--space-4) 0 var(--space-2);
+}
+
+.command {
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+  background: var(--hover);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  margin: var(--space-2) 0 0;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .noticeGreen {
   display: flex;
   align-items: center;
