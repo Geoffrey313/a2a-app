@@ -8,7 +8,7 @@
 // same component with in-memory operations. That shared mount is why the
 // browser recipe verifies the delivered screen, not a separate preview.
 
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   Badge,
   Button,
@@ -254,22 +254,40 @@ export function ProjectsView({
     }
   };
 
+  // Validate and launch actions report their outcome only if no newer one was
+  // started meanwhile, so a slow response for one project cannot replace the
+  // notice or the New Flow entry of a project launched after it.
+  const latestAction = useRef(0);
+  // Leaving the view supersedes any action still pending in it.
+  useEffect(() => {
+    const actions = latestAction;
+    return () => {
+      actions.current += 1;
+    };
+  }, []);
+
   const validate = async (id: string) => {
+    const action = ++latestAction.current;
     try {
       await onValidate(id);
+      if (action !== latestAction.current) return;
       setNotice({ text: 'Project validated.', projectId: id });
     } catch {
+      if (action !== latestAction.current) return;
       setNotice(null);
     }
   };
 
   const validateAndLaunch = async (id: string) => {
+    const action = ++latestAction.current;
     try {
       await onValidate(id);
       const intent = await onLaunch(id);
+      if (action !== latestAction.current) return;
       onLaunchIntent?.(intent);
       setNotice({ text: `Launch ready for ${intent.base_branch}.`, projectId: id });
     } catch {
+      if (action !== latestAction.current) return;
       setNotice(null);
     }
   };

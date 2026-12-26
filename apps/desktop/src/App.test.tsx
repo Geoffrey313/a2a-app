@@ -316,6 +316,62 @@ describe('App', () => {
     expect(screen.queryByText(/Launch ready/)).not.toBeInTheDocument();
   });
 
+  it('keeps a newer launch when an earlier one resolves late', async () => {
+    const projectB = { ...DEMO_PROJECT, id: 'p2', name: 'Repo Two', repository: '/repos/two' };
+    let projects: unknown[] = [DEMO_PROJECT, projectB];
+    let releaseA: (() => void) | undefined;
+    h.invoke.mockImplementation((cmd: string, args?: { id?: string }) => {
+      switch (cmd) {
+        case 'open_session':
+          return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+        case 'get_state':
+          return Promise.resolve({ state: 'idle', cursor: 0 });
+        case 'events_since':
+          return Promise.resolve([]);
+        case 'list_projects':
+          return Promise.resolve(projects);
+        case 'validate_project':
+          return Promise.resolve(null);
+        case 'project_launch_intent':
+          if (args?.id === 'p1') {
+            // A's launch is held and resolves after B's.
+            return new Promise((resolve) => {
+              releaseA = () =>
+                resolve({ project_id: 'p1', repository: '/repos/one', base_branch: 'main' });
+            });
+          }
+          return Promise.resolve({ project_id: 'p2', repository: '/repos/two', base_branch: 'main' });
+        case 'delete_project':
+          projects = projects.filter((p) => (p as { id: string }).id !== args?.id);
+          return Promise.resolve(null);
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Projects' }));
+
+    // Launch A (held), then delete A.
+    fireEvent.click(await screen.findByText('Repo One'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Validate and launch' }));
+    await waitFor(() => expect(releaseA).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByText('Repo One')).not.toBeInTheDocument());
+
+    // Launch B: its New Flow entry is shown.
+    fireEvent.click(screen.getByText('Repo Two'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Validate and launch' }));
+    const entry = await screen.findByRole('region', { name: 'New flow entry' });
+    expect(entry).toHaveTextContent('/repos/two');
+
+    // A resolves late: B's entry stays.
+    await act(async () => {
+      releaseA?.();
+    });
+    expect(screen.getByRole('region', { name: 'New flow entry' })).toHaveTextContent('/repos/two');
+  });
+
   it('ignores a late failure of an earlier project list load', async () => {
     let listCalls = 0;
     let failFirst: (() => void) | undefined;
