@@ -265,6 +265,11 @@ export interface Host {
   a2a_scope?: string | null;
   executor_version?: string | null;
   health: HostHealth;
+  // When the service was last probed (a manual test or an inventory): drives the
+  // displayed availability time.
+  health_checked_at_ms?: number | null;
+  // When a session inventory last succeeded: drives capacity freshness, not the
+  // availability time, so a manual test does not move it.
   observed_at_ms?: number | null;
 }
 

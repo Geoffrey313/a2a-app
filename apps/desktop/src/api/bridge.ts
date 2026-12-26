@@ -473,6 +473,7 @@ function freshHostFixtures(): HostView[] {
       a2a_scope: 'A2A-US-011',
       executor_version: '0.1.23',
       health: 'connected',
+      health_checked_at_ms: Date.now(),
       observed_at_ms: Date.now(),
       used_slots: 2,
       stale: false,
@@ -490,6 +491,7 @@ function freshHostFixtures(): HostView[] {
       a2a_scope: null,
       executor_version: null,
       health: 'offline',
+      health_checked_at_ms: null,
       observed_at_ms: null,
       used_slots: 0,
       stale: true,
@@ -601,6 +603,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         ...input,
         executor_version: null,
         health: 'unknown',
+        health_checked_at_ms: null,
         observed_at_ms: null,
         used_slots: 0,
         stale: true,
@@ -626,12 +629,13 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       const host = fixtureHosts[index];
       // A local Herdr host answers in the preview; a remote host stays offline.
       const connected = host.kind === 'local' && host.executor === 'herdr';
+      // A manual test is a health probe: it moves the health-check time, not the
+      // capacity-freshness time, so observed_at_ms and stale are left as they are.
       fixtureHosts[index] = {
         ...host,
         health: connected ? 'connected' : 'offline',
         executor_version: connected ? '0.1.23' : null,
-        observed_at_ms: Date.now(),
-        stale: false,
+        health_checked_at_ms: Date.now(),
       };
       return Promise.resolve(previewWithCapacity(fixtureHosts[index]) as unknown as T);
     }

@@ -99,7 +99,12 @@ async fn ca02_test_connection_reports_reachable_and_version() {
     let tested = client::test_host(&client, &base, &id).await.unwrap();
     assert_eq!(tested.host.health, HostHealth::Connected);
     assert_eq!(tested.host.executor_version.as_deref(), Some("0.1.23"));
-    assert!(!tested.stale);
+    // The test is a health probe: it records the probe time but does not stand in
+    // for a session inventory, so capacity freshness is not established by it.
+    // Without a prior inventory the host stays stale, with its health-check time set.
+    assert!(tested.host.health_checked_at_ms.is_some());
+    assert_eq!(tested.host.observed_at_ms, None);
+    assert!(tested.stale);
 }
 
 #[tokio::test]

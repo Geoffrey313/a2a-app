@@ -109,10 +109,12 @@ function inputFromForm(form: FormState): HostInput {
   };
 }
 
+// When the host's availability was last probed. This is the health-check time,
+// kept separate from the capacity-freshness time: a manual test updates it
+// without making retained sessions read as freshly inventoried.
 function observedLabel(host: HostView): string {
-  if (host.health === 'unknown' || host.observed_at_ms == null) return 'Not yet tested';
-  const when = new Date(host.observed_at_ms).toLocaleTimeString();
-  return host.stale ? `Last known ${when}` : when;
+  if (host.health === 'unknown' || host.health_checked_at_ms == null) return 'Not yet tested';
+  return new Date(host.health_checked_at_ms).toLocaleTimeString();
 }
 
 export function ExecutionScreen() {

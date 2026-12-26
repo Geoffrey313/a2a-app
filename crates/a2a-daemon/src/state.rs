@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use a2a_core::agents::EngineKind;
 use a2a_core::event_log::{EventStore, FileEventLog};
@@ -525,10 +525,13 @@ impl AppState {
             _ => None,
         };
         let health = health_from_probe(&outcome);
+        // A manual test is a health probe, not a session inventory: it records
+        // health and version at the probe time but must not advance the
+        // capacity-freshness time, so retained capacity stays last known.
         let updated = self
             .inner
             .hosts
-            .record_observation(id, health, version, now_ms())
+            .record_probe(id, health, version, now_ms())
             .map_err(map_host_store_error)?;
         Ok(self.host_view(updated, now_ms()))
     }
@@ -645,15 +648,18 @@ impl AppState {
         }
         let address = session.terminal_address.clone();
         let herdr = self.inner.herdr.clone();
-        // Fetch the live terminal and its screen together. The scope check is
-        // deferred to after the I/O so it uses the configuration current at
-        // publish time, not the one read before the await.
-        let fetched = tokio::task::spawn_blocking(move || fetch_terminal(herdr.as_ref(), &address))
-            .await
-            .map_err(|e| ExecError::CoreUnavailable(e.to_string()))??;
-        // Re-read the host and authorize against its current scope. A concurrent
-        // edit that narrowed or cleared the scope refuses the already-read text
-        // rather than returning it under the stale scope.
+        // First fetch only the live terminal's labels, so authorization can run
+        // before any screen content is requested.
+        let labels = {
+            let herdr = herdr.clone();
+            let address = address.clone();
+            tokio::task::spawn_blocking(move || fetch_labels(herdr.as_ref(), &address))
+                .await
+                .map_err(|e| ExecError::CoreUnavailable(e.to_string()))??
+        };
+        // Authorize against the scope current now, using the live labels, BEFORE
+        // the screen is read. A terminal that drifted out of scope, or a scope a
+        // concurrent edit narrowed or cleared, is refused with no content read.
         let host = self
             .inner
             .hosts
@@ -663,10 +669,30 @@ impl AppState {
         if !session_in_scope(scope, &session) {
             return Err(ExecError::UnknownSession);
         }
-        if !in_scope(scope, &fetched.labels) {
+        if !in_scope(scope, &labels) {
             return Err(ExecError::OutOfScope);
         }
-        let redacted = redact_secrets(&fetched.text);
+        // Only now read the visible screen.
+        let text = {
+            tokio::task::spawn_blocking(move || read_screen(herdr.as_ref(), &address))
+                .await
+                .map_err(|e| ExecError::CoreUnavailable(e.to_string()))??
+        };
+        // Re-check the current scope before returning: a concurrent edit during
+        // the read refuses the already-read text rather than returning it stale.
+        let host = self
+            .inner
+            .hosts
+            .get(&session.host_id)
+            .ok_or(ExecError::UnknownSession)?;
+        let scope = host.a2a_scope.as_deref();
+        if !session_in_scope(scope, &session) {
+            return Err(ExecError::UnknownSession);
+        }
+        if !in_scope(scope, &labels) {
+            return Err(ExecError::OutOfScope);
+        }
+        let redacted = redact_secrets(&text);
         let (text, truncated) = bound_text(redacted);
         Ok(SessionLogView { text, truncated })
     }
@@ -700,56 +726,79 @@ fn probe_host(host: &Host, herdr: &dyn HerdrControl) -> ProbeOutcome {
 }
 
 /// A bounded, read-only TCP reachability check for a remote address. Name
-/// resolution and the connect share a single deadline, so a slow resolver cannot
-/// be followed by a fresh connect timeout; the total wait is one budget. The
-/// probe socket is shut down immediately, so no connection is left open. A
-/// resolved address that accepts a connection is reachable; a refusal or timeout
-/// means the service is not answering; an address that cannot be resolved has no
-/// verification path.
+/// resolution and the connect share a single deadline and are each bounded by
+/// the time left, so neither phase runs unbounded: resolution waits at most the
+/// remaining budget, then the connect is given what is left. The probe socket is
+/// shut down immediately, so no connection is left open. A resolved address that
+/// accepts a connection is reachable; a refusal or timeout means the service is
+/// not answering; an address that cannot be resolved has no verification path.
 fn probe_remote(address: &str) -> ProbeOutcome {
+    let deadline = Instant::now() + REMOTE_PROBE_TIMEOUT;
+    let addr = match resolve_bounded(address, remaining_until(deadline)) {
+        Resolved::Addr(addr) => addr,
+        Resolved::None => return ProbeOutcome::NoVerificationPath,
+        Resolved::TimedOut => return ProbeOutcome::ExecutorStopped,
+    };
+    let remaining = remaining_until(deadline);
+    if remaining.is_zero() {
+        return ProbeOutcome::ExecutorStopped;
+    }
+    match std::net::TcpStream::connect_timeout(&addr, remaining) {
+        Ok(stream) => {
+            // The probe only checks reachability; release the socket at once.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            ProbeOutcome::Reachable { version: None }
+        }
+        Err(_) => ProbeOutcome::ExecutorStopped,
+    }
+}
+
+/// The time left before `deadline`, never negative.
+fn remaining_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// The outcome of a bounded name resolution.
+enum Resolved {
+    Addr(std::net::SocketAddr),
+    None,
+    TimedOut,
+}
+
+/// Resolve the first address for `address`, waiting at most `budget`. The
+/// blocking system resolver runs under the shared bound, so a slow resolver
+/// cannot hold the probe past its deadline; a timeout is reported as such rather
+/// than as an unresolved address.
+fn resolve_bounded(address: &str, budget: Duration) -> Resolved {
+    if budget.is_zero() {
+        return Resolved::TimedOut;
+    }
     let address = address.to_string();
-    run_bounded(REMOTE_PROBE_TIMEOUT, move || {
+    match run_bounded(budget, move || {
         use std::net::ToSocketAddrs;
-        let deadline = Instant::now() + REMOTE_PROBE_TIMEOUT;
-        let Ok(mut addrs) = address.to_socket_addrs() else {
-            return Ok(ProbeOutcome::NoVerificationPath);
-        };
-        let Some(addr) = addrs.next() else {
-            return Ok(ProbeOutcome::NoVerificationPath);
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(ProbeOutcome::ExecutorStopped);
-        }
-        match std::net::TcpStream::connect_timeout(&addr, remaining) {
-            Ok(stream) => {
-                // The probe only checks reachability; release the socket at once.
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                Ok(ProbeOutcome::Reachable { version: None })
-            }
-            Err(_) => Ok(ProbeOutcome::ExecutorStopped),
-        }
-    })
-    // A timeout in resolution or connect means the service did not answer.
-    .unwrap_or(ProbeOutcome::ExecutorStopped)
+        Ok(address.to_socket_addrs().ok().and_then(|mut a| a.next()))
+    }) {
+        Ok(Some(addr)) => Resolved::Addr(addr),
+        Ok(None) => Resolved::None,
+        Err(_) => Resolved::TimedOut,
+    }
 }
 
-/// A live terminal's labels and its visible screen, fetched together so the
-/// caller can authorize against the current scope after the I/O completes.
-struct FetchedTerminal {
-    labels: std::collections::BTreeMap<String, String>,
-    text: String,
-}
-
-/// Fetch a terminal's facts and its visible screen. Authorization is applied by
-/// the caller against the scope current at publish time.
-fn fetch_terminal(herdr: &dyn HerdrControl, address: &str) -> Result<FetchedTerminal, ExecError> {
+/// Fetch only a live terminal's labels, so the caller can authorize against the
+/// current scope before any screen content is requested. This performs no screen
+/// read, so a terminal that fails authorization is never read.
+fn fetch_labels(
+    herdr: &dyn HerdrControl,
+    address: &str,
+) -> Result<std::collections::BTreeMap<String, String>, ExecError> {
     let terminal = herdr.get(address).map_err(map_herdr_error)?;
-    let text = herdr.read(address).map_err(map_herdr_error)?;
-    Ok(FetchedTerminal {
-        labels: terminal.labels,
-        text,
-    })
+    Ok(terminal.labels)
+}
+
+/// Read a terminal's visible screen. Called only after authorization has passed
+/// on the live labels, never before.
+fn read_screen(herdr: &dyn HerdrControl, address: &str) -> Result<String, ExecError> {
+    herdr.read(address).map_err(map_herdr_error)
 }
 
 fn bound_text(text: String) -> (String, bool) {
@@ -941,6 +990,98 @@ mod tests {
         let lost = state.get_host_view(&id).unwrap();
         assert_eq!(lost.host.health, HostHealth::Unreachable);
         assert_eq!(lost.host.observed_at_ms, last_success);
+    }
+
+    /// A transport that seeds an in-scope session through `list`, but whose live
+    /// `get` reports a drifted, out-of-scope label set, and that records whether
+    /// `read` was ever called, to prove authorization runs before any content is
+    /// fetched.
+    struct RecordingHerdr {
+        seed: Vec<TerminalObservation>,
+        live_labels: BTreeMap<String, String>,
+        read_called: Arc<AtomicBool>,
+    }
+
+    impl HerdrControl for RecordingHerdr {
+        fn hello(&self) -> Result<HerdrInfo, HerdrError> {
+            Ok(HerdrInfo {
+                version: "0.1.23".to_string(),
+            })
+        }
+        fn list(&self) -> Result<Vec<TerminalObservation>, HerdrError> {
+            Ok(self.seed.clone())
+        }
+        fn get(&self, terminal_address: &str) -> Result<TerminalObservation, HerdrError> {
+            Ok(TerminalObservation {
+                terminal_address: terminal_address.to_string(),
+                labels: self.live_labels.clone(),
+                finished: false,
+                exit_reason: None,
+                agent_word: Some("working".to_string()),
+                worktree: Some("/ws/wt".to_string()),
+            })
+        }
+        fn read(&self, _terminal_address: &str) -> Result<String, HerdrError> {
+            self.read_called.store(true, Ordering::SeqCst);
+            Ok("secret on screen".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_drifted_out_of_scope_is_refused_before_its_screen_is_read() {
+        // The cache is seeded in scope, but the live labels now fall outside it.
+        let read_called = Arc::new(AtomicBool::new(false));
+        let mut drifted = BTreeMap::new();
+        drifted.insert("a2a.us".to_string(), "A2A-US-999".to_string());
+        let herdr = Arc::new(RecordingHerdr {
+            seed: vec![obs("t1")],
+            live_labels: drifted,
+            read_called: read_called.clone(),
+        });
+        let hosts = HostsStore::in_memory();
+        let id = hosts.create(host_input()).unwrap().id;
+        let state = AppState::with_execution(
+            Engine::default(),
+            Arc::new(EventLogStub),
+            hosts,
+            SessionsStore::in_memory(),
+            herdr,
+        );
+        // Seed the in-scope session from the inventory.
+        let seeded = state.host_sessions(&id).await.unwrap();
+        assert_eq!(seeded.len(), 1);
+
+        let err = state.session_logs(&format!("{id}:t1")).await.unwrap_err();
+        assert!(matches!(err, ExecError::OutOfScope));
+        // The screen was never read: authorization precedes any content fetch.
+        assert!(!read_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_manual_test_updates_health_without_moving_the_capacity_time() {
+        let herdr = Arc::new(MemoryHerdr::reachable("0.1.23", vec![obs("t1")]));
+        let hosts = HostsStore::in_memory();
+        let id = hosts.create(host_input()).unwrap().id;
+        let state = AppState::with_execution(
+            Engine::default(),
+            Arc::new(EventLogStub),
+            hosts,
+            SessionsStore::in_memory(),
+            herdr,
+        );
+
+        // A successful inventory sets the capacity-freshness time.
+        state.host_sessions(&id).await.unwrap();
+        let inventoried = state.get_host_view(&id).unwrap().host;
+        let capacity_time = inventoried.observed_at_ms;
+        assert!(capacity_time.is_some());
+
+        // A manual test probes health. It records health and the probe time but
+        // must not move the capacity-freshness time, even though it succeeds.
+        let tested = state.test_host(&id).await.unwrap().host;
+        assert_eq!(tested.health, HostHealth::Connected);
+        assert_eq!(tested.observed_at_ms, capacity_time);
+        assert!(tested.health_checked_at_ms.is_some());
     }
 
     /// A minimal event store for state tests that do not exercise the journal.

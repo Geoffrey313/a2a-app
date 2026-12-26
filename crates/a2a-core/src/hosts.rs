@@ -59,9 +59,13 @@ pub enum HostHealth {
 
 /// A registered execution host with its observed availability.
 ///
-/// `executor_version`, `health` and `observed_at_ms` hold the last observation
-/// and are updated by a host test; they persist so a reload shows the last
-/// known state rather than a blank one.
+/// `executor_version` and `health` hold the last observation. Two timestamps are
+/// kept distinct on purpose: `health_checked_at_ms` is when the service was last
+/// probed (a manual test or an inventory), and drives the displayed availability
+/// time; `observed_at_ms` is when a session inventory last succeeded, and drives
+/// capacity freshness. A manual health probe must not move the capacity time, so
+/// retained sessions do not read as freshly inventoried. All persist, so a reload
+/// shows the last known state rather than a blank one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub id: String,
@@ -79,6 +83,8 @@ pub struct Host {
     pub executor_version: Option<String>,
     #[serde(default = "unknown_health")]
     pub health: HostHealth,
+    #[serde(default)]
+    pub health_checked_at_ms: Option<u64>,
     #[serde(default)]
     pub observed_at_ms: Option<u64>,
 }
@@ -192,6 +198,7 @@ impl Host {
             a2a_scope: input.a2a_scope,
             executor_version: None,
             health: HostHealth::Unknown,
+            health_checked_at_ms: None,
             observed_at_ms: None,
         }
     }

@@ -268,7 +268,20 @@ pub fn reconcile(
 /// of secret-bearing assignments, bearer credentials, and long opaque tokens.
 /// It never adds content and preserves the surrounding layout.
 pub fn redact_secrets(text: &str) -> String {
-    text.lines().map(redact_line).collect::<Vec<_>>().join("\n")
+    let mut out = String::with_capacity(text.len());
+    let mut carry = Carry::None;
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            // A quoted value under redaction continues across the line break, so
+            // the newline is part of the secret and is suppressed. Otherwise the
+            // line layout is preserved.
+            if !matches!(carry, Carry::RedactUntilQuote(_)) {
+                out.push('\n');
+            }
+        }
+        carry = redact_line(line, carry, &mut out);
+    }
+    out
 }
 
 const REDACTED: &str = "«redacted»";
@@ -300,10 +313,9 @@ enum Carry {
     RedactUntilQuote(char),
 }
 
-fn redact_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
+fn redact_line(line: &str, carry_in: Carry, out: &mut String) -> Carry {
     let mut rest = line;
-    let mut carry = Carry::None;
+    let mut carry = carry_in;
     while !rest.is_empty() {
         let ws_end = rest
             .find(|c: char| !c.is_whitespace())
@@ -320,15 +332,16 @@ fn redact_line(line: &str) -> String {
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = &rest[..tok_end];
         rest = &rest[tok_end..];
-        carry = process_token(token, carry, &mut out);
+        carry = process_token(token, carry, out);
     }
-    out
+    carry
 }
 
 fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
     match carry {
-        Carry::RedactUntilQuote(q) => match token.find(q) {
+        Carry::RedactUntilQuote(q) => match find_closing_quote(token, q) {
             // The closing quote ends the value; keep it and the text after it.
+            // Characters before it are the tail of the secret and are suppressed.
             Some(idx) => {
                 out.push(q);
                 out.push_str(&token[idx + q.len_utf8()..]);
@@ -427,7 +440,7 @@ fn begin_quoted_redaction(value: &str, q: char, prefix: &str, out: &mut String) 
     out.push(q);
     out.push_str(REDACTED);
     let after = &value[q.len_utf8()..];
-    match after.find(q) {
+    match find_closing_quote(after, q) {
         Some(idx) => {
             out.push(q);
             out.push_str(&after[idx + q.len_utf8()..]);
@@ -435,6 +448,29 @@ fn begin_quoted_redaction(value: &str, q: char, prefix: &str, out: &mut String) 
         }
         None => Carry::RedactUntilQuote(q),
     }
+}
+
+/// The byte index of the first `q` in `s` that closes a quoted value, skipping a
+/// backslash-escaped quote (`\"`). A backslash escapes the next character, so an
+/// escaped quote is part of the value, not its terminator. Returns `None` when
+/// the value is not closed within `s`, which means it continues (another token
+/// or the next line).
+fn find_closing_quote(s: &str, q: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == q {
+            return Some(i);
+        }
+    }
+    None
 }
 
 fn hints_secret(key: &str) -> bool {
@@ -660,6 +696,35 @@ mod tests {
         let single = redact_secrets("password='one two three'");
         assert!(single.contains("password='«redacted»'"));
         assert!(!single.contains("one two three"));
+    }
+
+    #[test]
+    fn a_quoted_value_ends_only_at_an_unescaped_closing_quote() {
+        // An escaped quote inside the value is not its terminator: the value runs
+        // to the real closing quote, so nothing after the escaped quote leaks.
+        let escaped = redact_secrets(r#"token="a\"b c" tail"#);
+        assert!(escaped.contains("token=\"«redacted»\""));
+        assert!(escaped.contains(" tail"));
+        assert!(!escaped.contains("a\\\"b"));
+        assert!(!escaped.contains(" c\""));
+        // A following assignment is processed normally, proving the mask state
+        // was released at the closing quote and not before.
+        let after = redact_secrets(r#"token="a\"b" name=plain"#);
+        assert!(after.contains("token=\"«redacted»\""));
+        assert!(after.contains("name=plain"));
+    }
+
+    #[test]
+    fn a_quoted_value_that_spans_lines_is_fully_redacted() {
+        // A value opened on one line and closed on the next stays masked across
+        // the break; no line in between is emitted verbatim.
+        let multiline = redact_secrets("api_key=\"line one\nline two\" after");
+        assert!(multiline.contains("api_key=\"«redacted»\""));
+        assert!(multiline.contains(" after"));
+        assert!(!multiline.contains("line one"));
+        assert!(!multiline.contains("line two"));
+        // A plain line following the closed value is preserved on its own line.
+        assert!(multiline.contains("\" after"));
     }
 
     #[test]

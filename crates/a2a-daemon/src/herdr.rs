@@ -179,10 +179,13 @@ impl SocketHerdrControl {
     }
 }
 
-/// Run a blocking socket exchange under an overall deadline. The worker carries
-/// its own per-operation timeouts so it cannot outlive the budget, and it is
-/// detached: once the caller's bound elapses the caller returns while the worker
-/// finishes closing its own connection.
+/// Run a blocking operation under an overall deadline. Every phase the worker
+/// runs is itself bounded by the same deadline: the connect uses a bounded
+/// connect, and the reads and writes set their timeouts to the time left. So the
+/// worker finishes within the budget and its socket is dropped then, bounding
+/// resource retention rather than leaving an unbounded blocking call behind. The
+/// channel lets the caller return as soon as the result is ready or the budget
+/// elapses.
 pub(crate) fn run_bounded<T, F>(timeout: Duration, f: F) -> Result<T, HerdrError>
 where
     T: Send + 'static,
@@ -208,7 +211,7 @@ fn do_exchange(
     params: Value,
 ) -> Result<Value, HerdrError> {
     let deadline = Instant::now() + timeout;
-    let stream = connect(path)?;
+    let stream = connect(path, deadline)?;
     let mut reader = BufReader::new(stream);
     request(reader.get_mut(), deadline, 1, "hello", json!({}))?;
     let hello = read_result(&mut reader, deadline, 1)?;
@@ -221,9 +224,28 @@ fn do_exchange(
     }
 }
 
-fn connect(path: &Path) -> Result<UnixStream, HerdrError> {
-    match UnixStream::connect(path) {
-        Ok(stream) => Ok(stream),
+/// Connect to the control socket within the shared deadline. The connect is
+/// bounded with the time left, so a socket that accepts but stalls the connect
+/// cannot block past the budget; after it succeeds the socket is returned in
+/// blocking mode and the read/write timeouts take over. An absent or refused
+/// socket means the core is not running, a state distinct from a timeout.
+fn connect(path: &Path, deadline: Instant) -> Result<UnixStream, HerdrError> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let addr = SockAddr::unix(path).map_err(|e| HerdrError::Transport(e.to_string()))?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
+        .map_err(|e| HerdrError::Transport(e.to_string()))?;
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    match socket.connect_timeout(&addr, remaining) {
+        Ok(()) => {
+            // connect_timeout toggles non-blocking; return to blocking so the
+            // read/write deadlines set by `arm` govern the exchange.
+            socket
+                .set_nonblocking(false)
+                .map_err(|e| HerdrError::Transport(e.to_string()))?;
+            Ok(UnixStream::from(socket))
+        }
         // An absent or refused socket means the core is not running.
         Err(e)
             if matches!(

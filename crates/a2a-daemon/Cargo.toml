@@ -18,6 +18,9 @@ a2a-core = { workspace = true }
 axum = { workspace = true }
 # sync for the broadcast event channel, time for bounded operations.
 tokio = { workspace = true, features = ["sync", "time"] }
+# Bounded connect for the Herdr control socket and remote probe, so a blocking
+# connect cannot outlive the operation's deadline.
+socket2 = "0.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { version = "1", features = ["v4"] }

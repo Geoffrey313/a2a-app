@@ -118,8 +118,10 @@ impl HostsStore {
         Ok(())
     }
 
-    /// Record a fresh observation on a host: its health, reported version and
-    /// the time it was observed. Other fields are untouched.
+    /// Record a successful session inventory on a host: its health, reported
+    /// version, and the time, which advances both the health-check time and the
+    /// capacity-freshness time because an inventory observes both. Other fields
+    /// are untouched.
     pub fn record_observation(
         &self,
         id: &str,
@@ -135,7 +137,38 @@ impl HostsStore {
             .find(|h| h.id == id)
             .ok_or(StoreError::UnknownHost)?;
         slot.health = health;
+        slot.health_checked_at_ms = Some(observed_at_ms);
         slot.observed_at_ms = Some(observed_at_ms);
+        if version.is_some() {
+            slot.executor_version = version;
+        }
+        let updated = slot.clone();
+        self.persist(&candidate).map_err(StoreError::Io)?;
+        *guard = candidate;
+        Ok(updated)
+    }
+
+    /// Record an independent health probe (a manual test) on a host: its health,
+    /// reported version and the probe time. The capacity-freshness time
+    /// (`observed_at_ms`) is deliberately left untouched, even when the probe
+    /// succeeds, so a manual test never makes retained sessions and capacity read
+    /// as freshly inventoried.
+    pub fn record_probe(
+        &self,
+        id: &str,
+        health: HostHealth,
+        version: Option<String>,
+        checked_at_ms: u64,
+    ) -> Result<Host, StoreError> {
+        let mut guard = self.lock();
+        let mut candidate = guard.clone();
+        let slot = candidate
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == id)
+            .ok_or(StoreError::UnknownHost)?;
+        slot.health = health;
+        slot.health_checked_at_ms = Some(checked_at_ms);
         if version.is_some() {
             slot.executor_version = version;
         }
@@ -300,6 +333,25 @@ mod tests {
         assert_eq!(marked.health, HostHealth::Unreachable);
         assert_eq!(marked.observed_at_ms, Some(9));
         assert_eq!(marked.executor_version.as_deref(), Some("0.1.23"));
+    }
+
+    #[test]
+    fn record_probe_updates_health_but_keeps_the_capacity_time() {
+        let store = HostsStore::in_memory();
+        let h = store.create(input("Local")).unwrap();
+        // A successful inventory sets both the health-check and capacity times.
+        store
+            .record_observation(&h.id, HostHealth::Connected, Some("0.1.23".to_string()), 10)
+            .unwrap();
+        // A later manual probe records health and its own time at 20, but must
+        // leave the capacity-freshness time at 10, even though it succeeded.
+        let probed = store
+            .record_probe(&h.id, HostHealth::Connected, Some("0.1.24".to_string()), 20)
+            .unwrap();
+        assert_eq!(probed.health, HostHealth::Connected);
+        assert_eq!(probed.health_checked_at_ms, Some(20));
+        assert_eq!(probed.observed_at_ms, Some(10));
+        assert_eq!(probed.executor_version.as_deref(), Some("0.1.24"));
     }
 
     #[test]
