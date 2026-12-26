@@ -1,0 +1,41 @@
+{
+  "valid": {
+    "ok": true,
+    "value": {
+      "ticket_ids": [
+        "T01",
+        "T02",
+        "T03"
+      ],
+      "waves": [
+        [
+          "T01",
+          "T02"
+        ],
+        [
+          "T03"
+        ]
+      ]
+    }
+  },
+  "bad_id_format": {
+    "ok": false,
+    "error": "Ticket IDs must be T01, T02, etc."
+  },
+  "cycle": {
+    "ok": false,
+    "error": "Ticket dependency graph contains a cycle."
+  },
+  "missing_dependency": {
+    "ok": false,
+    "error": "T01 has missing or self dependency."
+  },
+  "strictly_sequential": {
+    "ok": false,
+    "error": "Strictly sequential plan: use US mode instead."
+  },
+  "duplicate_ticket": {
+    "ok": false,
+    "error": "Duplicate ticket T01."
+  }
+}

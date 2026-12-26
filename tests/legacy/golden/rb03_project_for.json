@@ -1,0 +1,18 @@
+{
+  "A2A-US-003": {
+    "ok": true,
+    "value": "a2a-app"
+  },
+  "GL-US-160": {
+    "ok": true,
+    "value": "gl"
+  },
+  "QSC-US-1": {
+    "ok": false,
+    "error": "Project not configured.\nUser Story: QSC-US-1\nDetected prefix: QSC-US\nRegistered prefixes:\n  A2A-US -> a2a-app\n  GL-US -> gl\nUse a2a project list or a2a project add.\nNo agents, branches or worktrees were created."
+  },
+  "A2A-US-10-B": {
+    "ok": true,
+    "value": "a2a-app"
+  }
+}

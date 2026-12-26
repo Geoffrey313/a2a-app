@@ -1,0 +1,26 @@
+{
+  "a2a-us-003|claude|none": {
+    "ok": true,
+    "value": "a2a-us-003-claude"
+  },
+  "a2a-us-003|codex|none": {
+    "ok": true,
+    "value": "a2a-us-003-codex"
+  },
+  "a2a-us-003|claude|-impl": {
+    "ok": true,
+    "value": "a2a-us-003-claude-impl"
+  },
+  "a2a-us-003|claude|-audit": {
+    "ok": true,
+    "value": "a2a-us-003-claude-audit"
+  },
+  "a2a-us-003.x|claude|none": {
+    "ok": true,
+    "value": "a2a-us-003.x-claude"
+  },
+  "BAD NAME|claude|none": {
+    "ok": false,
+    "error": "Invalid Herdr terminal name: bad name-claude"
+  }
+}

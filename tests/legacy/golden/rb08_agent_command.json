@@ -1,0 +1,52 @@
+{
+  "codex_base": {
+    "ok": true,
+    "value": [
+      "codex",
+      [
+        "--no-daemon",
+        "--model",
+        "gpt-6.2-sol",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "-c",
+        "check_for_update_on_startup=false",
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "on-request"
+      ]
+    ]
+  },
+  "codex_effort_medium": {
+    "ok": true,
+    "value": [
+      "codex",
+      [
+        "--no-daemon",
+        "--model",
+        "gpt-6.2-sol",
+        "-c",
+        "check_for_update_on_startup=false",
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "on-request",
+        "-c",
+        "model_reasoning_effort=\"medium\""
+      ]
+    ]
+  },
+  "claude_model_effort": {
+    "ok": true,
+    "value": [
+      "claude",
+      [
+        "--model",
+        "claude-x",
+        "--effort",
+        "low"
+      ]
+    ]
+  }
+}

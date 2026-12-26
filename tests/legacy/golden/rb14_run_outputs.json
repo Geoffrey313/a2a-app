@@ -1,0 +1,35 @@
+{
+  "state_keys_present": true,
+  "state_missing": [],
+  "state_types_ok": true,
+  "state_type_errors": [],
+  "status_in_machine": true,
+  "request_type": "CODE_REVIEW_REQUEST",
+  "response_type": "CODE_APPROVED",
+  "correlation": {
+    "in_reply_to": true,
+    "run_id": true,
+    "requirements_sha256": true,
+    "plan_sha256": true,
+    "base_sha": true,
+    "commit_sha": true,
+    "plan_revision": true,
+    "iteration": true,
+    "ok": true
+  },
+  "correlation_ok": true,
+  "state_binding": {
+    "status_reviewing": true,
+    "pending_matches_request": true,
+    "run_id": true,
+    "user_story": true,
+    "requirements_sha256": true,
+    "plan_sha256": true,
+    "plan_revision": true,
+    "iteration": true,
+    "base_sha": true,
+    "submitted_sha": true,
+    "ok": true
+  },
+  "state_binding_ok": true
+}

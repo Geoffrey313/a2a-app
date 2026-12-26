@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "workflow": "implementation-review",
+  "run_id": "ref-us-001-0123456789ab",
+  "user_story": "REF-US-001",
+  "project": "ref-app",
+  "status": "REVIEWING",
+  "previous_status": "IMPLEMENTING",
+  "state_version": 7,
+  "requirements": {
+    "provider": "outline",
+    "document_id": "00000000-0000-0000-0000-000000000001",
+    "url": "https://outline.example.test/doc/reference-us-001",
+    "revision": 1,
+    "retrieved_at": "2026-01-01T00:00:00+00:00",
+    "snapshot": "requirements.md",
+    "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "git": {
+    "repository": "/ref/repo/ref-app",
+    "worktree": "/ref/worktrees/ref-app/ref-us-001",
+    "branch": "feature/ref-us-001",
+    "base_ref": "main",
+    "base_sha": "2222222222222222222222222222222222222222",
+    "starting_head_sha": "2222222222222222222222222222222222222222",
+    "submitted_sha": "3333333333333333333333333333333333333333"
+  },
+  "agents": {
+    "implementer": "ref-us-001-claude",
+    "auditor": "ref-us-001-codex"
+  },
+  "review_mode": "single",
+  "decomposition": "us",
+  "plan": {
+    "revision": 1,
+    "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "approved_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "max_revisions": 8
+  },
+  "code": {
+    "iteration": 1,
+    "max_iterations": 10
+  },
+  "outline_auto_writeback": true,
+  "pending_event_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "processed_event_ids": [],
+  "last_audit_report": null,
+  "blocked_reason": null,
+  "updated_at": "2026-01-01T00:00:00+00:00"
+}

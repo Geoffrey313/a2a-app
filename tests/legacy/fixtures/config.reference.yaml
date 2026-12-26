@@ -1,0 +1,124 @@
+# Frozen reference .a2a configuration for legacy-compatibility golden tests.
+# Synthetic absolute paths keep the captured outputs machine-independent.
+# This mirrors the historical config.yaml shape; it is an input fixture, not a
+# live configuration. herdr.sidebar is false so the persisted manifest stays
+# deterministic (no generated space/tab identifiers).
+version: 1
+
+workspace:
+  root: /ref/workspace
+  worktrees: /ref/worktrees
+  a2a: /ref/a2a
+  workflows: /ref/workflows
+
+outline:
+  url: https://outline.example.test
+  api_url: https://outline.example.test/api
+  authentication:
+    type: bearer
+    credentials_file: /ref/creds/.env.local
+    token_env: OUTLINE_API_KEY_REF
+  auto_writeback: true
+
+tracker:
+  default: dimtrack
+  default_assignee:
+    name: Reference Assignee
+  providers:
+    dimtrack:
+      url: https://dimtrack.111dimtech.com
+      api_url: https://dimtrack.111dimtech.com/api/v1
+      authentication:
+        type: bearer
+        credentials_file: /ref/creds/.env.local
+        token_env: DIMTRACK_API_KEY
+    local:
+      directory: tickets
+
+projects:
+  a2a-app:
+    repository: /ref/repo/a2a-app
+    worktrees: /ref/worktrees/a2a-app
+    us_prefix: A2A-US
+    base_branch: main
+    branch_template: "feature/{us_id_lower}"
+    tracker:
+      provider: dimtrack
+      project_code: A2A
+      project_name: Agent to Agent
+  gl:
+    repository: /ref/repo/market-making
+    worktrees: /ref/worktrees/market-making
+    us_prefix: GL-US
+    base_branch: v2.0.1
+    branch_template: "feature/{us_id_lower}"
+
+agents:
+  claude:
+    command: claude
+    args:
+      - --model
+      - claude-opus-4-8
+      - --effort
+      - high
+  codex:
+    command: codex
+    args:
+      - --no-daemon
+      - --model
+      - gpt-6.2-sol
+      - -c
+      - 'model_reasoning_effort="high"'
+      - -c
+      - 'check_for_update_on_startup=false'
+      - --sandbox
+      - workspace-write
+      - --ask-for-approval
+      - on-request
+
+defaults:
+  implementer: claude
+  auditor: codex
+  workflow: implementation-review
+
+herdr:
+  command: hc
+  sidebar: false
+  codex_auto_rules: false
+  multi_session_name_template: "{us_id_lower}-{role}-{agent}"
+
+orchestration:
+  review_mode: single
+  decomposition: us
+  max_parallel_tickets: 4
+  max_iterations: 10
+  max_plan_revisions: 8
+
+review_modes:
+  single:
+    auditors:
+      - id: a1
+        engine: codex
+        model: gpt-6.2-sol
+        reasoning_effort: high
+        focus: general
+  multi:
+    auditors:
+      - id: a1
+        engine: codex
+        model: gpt-6.2-sol
+        reasoning_effort: high
+        focus: functional_correctness_and_testing
+      - id: a2
+        engine: claude
+        model: claude-opus-4-8
+        reasoning_effort: high
+        focus: architecture_robustness_and_simplicity
+    arbitrator:
+      id: arb
+      engine: codex
+      model: gpt-6.2-sol
+      reasoning_effort: high
+
+git:
+  branch_template: "feature/{us_id_lower}"
