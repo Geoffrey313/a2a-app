@@ -433,8 +433,17 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
         out.push_str(token);
         return Carry::SepThenRedact;
     }
-    out.push_str(token);
-    Carry::None
+    // No key separator: the token may still be a quoted scalar, a structured
+    // object or array, or a credential by format. Route it through the same
+    // content handling so a nested or bracketed secret is examined, not copied.
+    redact_value_then_tail(token, out)
+}
+
+/// Whether `c` opens, closes or separates a structured value (JSON object,
+/// array or grouped list). Such a character is emitted verbatim and never hides
+/// a scalar: the content around it is examined separately.
+fn is_structural(c: char) -> bool {
+    matches!(c, '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';')
 }
 
 /// Emit one value of a non-sensitive field, bounded to the next field, then
@@ -460,6 +469,14 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
                 Carry::None
             }
         };
+    }
+    // A structural delimiter at the start (an object or array open or close, or
+    // a separator): emit it and re-process the remainder, so a field nested under
+    // an ordinary key is examined at each level, and a value that begins at a
+    // delimiter never re-feeds the same slice to itself.
+    if let Some(c) = value.chars().next().filter(|c| is_structural(*c)) {
+        out.push(c);
+        return redact_tail(&value[c.len_utf8()..], out);
     }
     if let Some((redacted, consumed)) = redact_url_prefix(value) {
         out.push_str(&redacted);
@@ -887,6 +904,24 @@ mod tests {
         let quoted_opaque = redact_secrets(r#"{"blob":"sk-abcdef0123456789ABCDEF0123"}"#);
         assert!(quoted_opaque.contains("\"blob\":\"«redacted»\""));
         assert!(!quoted_opaque.contains("sk-abcdef0123456789ABCDEF0123"));
+
+        // A sensitive field inside a nested object under an ordinary key is still
+        // masked, and a non-sensitive sibling is kept.
+        let nested = redact_secrets(r#"{"meta":{"api_key":"abc123"},"ok":"keep"}"#);
+        assert!(nested.contains("\"api_key\":\"«redacted»\""));
+        assert!(nested.contains("\"ok\":\"keep\""));
+        assert!(!nested.contains("abc123"));
+
+        // Fields inside an array of objects are examined at each level.
+        let array = redact_secrets(r#"{"items":[{"token":"t0p"},{"name":"keep"}]}"#);
+        assert!(array.contains("\"token\":\"«redacted»\""));
+        assert!(array.contains("\"name\":\"keep\""));
+        assert!(!array.contains("t0p"));
+
+        // Deep nesting is handled at every level.
+        let deep = redact_secrets(r#"{"a":{"b":{"password":"hunter2"}}}"#);
+        assert!(deep.contains("\"password\":\"«redacted»\""));
+        assert!(!deep.contains("hunter2"));
     }
 
     #[test]
