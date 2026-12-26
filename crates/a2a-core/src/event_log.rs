@@ -192,17 +192,35 @@ fn acquire_lock(dir: &Path) -> io::Result<File> {
         .truncate(false)
         .open(dir.join(LOCK_FILE))?;
     #[cfg(unix)]
-    {
+    lock_exclusive(&file)?;
+    Ok(file)
+}
+
+/// Take the exclusive lock, retried briefly. A lock just released by a previous
+/// owner (a daemon restart, or a test that reopens the same directory) can
+/// linger for a few milliseconds at the OS level, and a single non-blocking
+/// attempt would fail spuriously. A lock still held by a live owner stays
+/// refused after the retries, so a second concurrent daemon is still rejected.
+#[cfg(unix)]
+fn lock_exclusive(file: &File) -> io::Result<()> {
+    const ATTEMPTS: u32 = 10;
+    const BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
+    let mut last_os = None;
+    for attempt in 0..ATTEMPTS {
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let os = io::Error::last_os_error();
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("journal is locked by another daemon: {os}"),
-            ));
+        if rc == 0 {
+            return Ok(());
+        }
+        last_os = Some(io::Error::last_os_error());
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(BACKOFF);
         }
     }
-    Ok(file)
+    let os = last_os.expect("a failed lock attempt records its error");
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("journal is locked by another daemon: {os}"),
+    ))
 }
 
 /// Parse the complete (newline-terminated) lines of the buffer into events.
