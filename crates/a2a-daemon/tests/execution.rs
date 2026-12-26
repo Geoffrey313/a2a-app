@@ -148,8 +148,17 @@ async fn ca01_ca03_only_in_scope_sessions_are_listed_and_readable() {
     let host = client::get_host(&client, &base, &id).await.unwrap();
     assert_eq!(host.used_slots, 1);
 
+    // The cross-host list and single fetch honour the same scope.
+    let listed = client::list_sessions(&client, &base).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, format!("{id}:t1"));
+    let fetched = client::get_session(&client, &base, &format!("{id}:t1"))
+        .await
+        .unwrap();
+    assert_eq!(fetched.role.as_deref(), Some("implementer"));
+
     // The in-scope session's log is readable and its secret is redacted.
-    let log = client::session_logs(&client, &base, &format!("{id}:t1"), 0)
+    let log = client::session_logs(&client, &base, &format!("{id}:t1"))
         .await
         .unwrap();
     assert!(log.text.contains("cargo test running"));
@@ -157,7 +166,7 @@ async fn ca01_ca03_only_in_scope_sessions_are_listed_and_readable() {
     assert!(log.text.contains("«redacted»"));
 
     // The foreign terminal has no session, so its output cannot be read.
-    let refused = client::session_logs(&client, &base, &format!("{id}:t2"), 0).await;
+    let refused = client::session_logs(&client, &base, &format!("{id}:t2")).await;
     match refused {
         Err(client::ClientError::Api { status, error }) => {
             assert_eq!(status, 404);
@@ -179,4 +188,61 @@ async fn ca01_sessions_persist_and_a_lost_inventory_keeps_the_last_set() {
     let again = client::host_sessions(&client, &base, &id).await.unwrap();
     assert_eq!(again[0].id, first[0].id);
     assert_eq!(again[0].state, SessionState::Working);
+}
+
+#[tokio::test]
+async fn ca03_narrowing_the_scope_drops_the_sessions_it_no_longer_authorizes() {
+    let herdr = MemoryHerdr::reachable("0.1.23", vec![obs("t1", "A2A-US-011", "working")]);
+    let (base, id, _server) = serve_with(herdr).await;
+    let client = Client::new();
+
+    // The in-scope terminal is ingested and holds a slot.
+    let sessions = client::host_sessions(&client, &base, &id).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        client::get_host(&client, &base, &id)
+            .await
+            .unwrap()
+            .used_slots,
+        1
+    );
+
+    // Edit the host to a different scope. The cached session is no longer
+    // authorized, so it disappears from the list, the cross-host list and the
+    // derived capacity, without any new inventory.
+    let edited = client::update_host(&client, &base, &id, &host_input("A2A-US-999"))
+        .await
+        .unwrap();
+    assert_eq!(edited.used_slots, 0);
+    let after = client::host_sessions(&client, &base, &id).await.unwrap();
+    assert!(after.is_empty());
+    assert!(client::list_sessions(&client, &base)
+        .await
+        .unwrap()
+        .is_empty());
+    // The once-visible session is now refused by id.
+    let refused = client::get_session(&client, &base, &format!("{id}:t1")).await;
+    assert!(matches!(
+        refused,
+        Err(client::ClientError::Api { status: 404, .. })
+    ));
+}
+
+#[tokio::test]
+async fn ca04_a_successful_inventory_records_the_host_as_connected() {
+    let herdr = MemoryHerdr::reachable("0.1.23", vec![obs("t1", "A2A-US-011", "working")]);
+    let (base, id, _server) = serve_with(herdr).await;
+    let client = Client::new();
+
+    let seeded = client::host_sessions(&client, &base, &id).await.unwrap();
+    assert_eq!(seeded.len(), 1);
+    // A read that reached the core is itself an observation the core is up.
+    assert_eq!(
+        client::get_host(&client, &base, &id)
+            .await
+            .unwrap()
+            .host
+            .health,
+        HostHealth::Connected
+    );
 }

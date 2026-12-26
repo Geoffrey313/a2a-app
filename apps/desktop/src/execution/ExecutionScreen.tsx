@@ -5,7 +5,7 @@ import type { DataTableColumn, Status } from '../primitives';
 import { InspectorPanel } from '../shell';
 import {
   createHost,
-  deleteHost,
+  getHost,
   hostSessions,
   listHosts,
   sessionLogs,
@@ -110,9 +110,9 @@ function inputFromForm(form: FormState): HostInput {
 }
 
 function observedLabel(host: HostView): string {
-  if (host.health === 'unknown') return 'Not yet tested';
-  if (host.stale) return 'Last known';
-  return 'Recent';
+  if (host.health === 'unknown' || host.observed_at_ms == null) return 'Not yet tested';
+  const when = new Date(host.observed_at_ms).toLocaleTimeString();
+  return host.stale ? `Last known ${when}` : when;
 }
 
 export function ExecutionScreen() {
@@ -137,6 +137,9 @@ export function ExecutionScreen() {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  // Monotonic token for session refreshes, so a slow response for a host that is
+  // no longer selected cannot overwrite the current host's sessions.
+  const sessionReqRef = useRef(0);
 
   const reloadHosts = useCallback(async () => {
     try {
@@ -159,18 +162,32 @@ export function ExecutionScreen() {
     [hosts, selectedHostId],
   );
 
-  // Refresh the selected host's sessions. A failed inventory keeps the last set
-  // on the daemon, so the screen surfaces the error without clearing the list.
+  // Refresh a host's sessions and its card together, so health, capacity,
+  // freshness and the session list always move as one. A late response for a
+  // host that is no longer the latest request is discarded. A failed inventory
+  // keeps the last set on the daemon and marks the host unreachable, which the
+  // card refresh then reflects.
   const refreshSessions = useCallback(async (hostId: string) => {
+    const token = (sessionReqRef.current += 1);
+    const current = () => sessionReqRef.current === token;
     setSessionsBusy(true);
     setSessionsError(null);
     try {
       const list = await hostSessions(hostId);
+      if (!current()) return;
       setSessions(list);
+      try {
+        const host = await getHost(hostId);
+        if (!current()) return;
+        setHosts((prev) => prev.map((h) => (h.id === host.id ? host : h)));
+      } catch {
+        // A card refresh failure is not fatal to showing the session list.
+      }
     } catch (e) {
+      if (!current()) return;
       setSessionsError(e instanceof Error ? e.message : 'failed to read sessions');
     } finally {
-      setSessionsBusy(false);
+      if (current()) setSessionsBusy(false);
     }
   }, []);
 
@@ -193,7 +210,7 @@ export function ExecutionScreen() {
     let active = true;
     (async () => {
       try {
-        const view = await sessionLogs(selectedSessionId, 0);
+        const view = await sessionLogs(selectedSessionId);
         if (active) setLog(view);
       } catch (e) {
         if (active) setLogError(e instanceof Error ? e.message : 'failed to read the log');
@@ -248,6 +265,15 @@ export function ExecutionScreen() {
         if (editingId) {
           const updated = await updateHost(editingId, input);
           setHosts((prev) => prev.map((h) => (h.id === updated.id ? updated : h)));
+          // An edit can narrow the A2A scope, which drops sessions it no longer
+          // authorizes. Clear the open session and refresh so nothing out of
+          // scope lingers on screen.
+          if (editingId === selectedHostId) {
+            setSelectedSessionId(null);
+            setLog(null);
+            setLogError(null);
+            void refreshSessions(editingId);
+          }
         } else {
           const created = await createHost(input);
           setHosts((prev) => [...prev, created]);
@@ -262,24 +288,7 @@ export function ExecutionScreen() {
       savingRef.current = false;
       setSaving(false);
     }
-  }, [form, editingId]);
-
-  const removeHost = useCallback(
-    async (hostId: string) => {
-      setActionError(null);
-      try {
-        await deleteHost(hostId);
-        setHosts((prev) => prev.filter((h) => h.id !== hostId));
-        setSelectedHostId((current) => (current === hostId ? null : current));
-      } catch (e) {
-        setActionError({
-          id: hostId,
-          message: e instanceof Error ? e.message : 'failed to delete the host',
-        });
-      }
-    },
-    [],
-  );
+  }, [form, editingId, selectedHostId, refreshSessions]);
 
   const copyAddress = useCallback((address: string) => {
     void navigator.clipboard?.writeText(address);
@@ -481,6 +490,21 @@ export function ExecutionScreen() {
 
               {selectedSession && (
                 <div className={styles.terminalAccess}>
+                  <h3 className={styles.subheading}>Session</h3>
+                  <dl className={styles.meta}>
+                    <dt>State</dt>
+                    <dd>{SESSION_UI[selectedSession.state].label}</dd>
+                    <dt>Role</dt>
+                    <dd>{selectedSession.role ?? '—'}</dd>
+                    <dt>Model</dt>
+                    <dd>{selectedSession.model ?? '—'}</dd>
+                    <dt>Worktree</dt>
+                    <dd className={styles.mono}>{selectedSession.worktree ?? '—'}</dd>
+                    <dt>Flow</dt>
+                    <dd className={styles.mono}>
+                      {selectedSession.us ?? selectedSession.run_id ?? '—'}
+                    </dd>
+                  </dl>
                   <h3 className={styles.subheading}>Operator access</h3>
                   <p className={styles.muted}>
                     Terminal address{' '}
@@ -505,9 +529,6 @@ export function ExecutionScreen() {
                   disabled={testingId === selectedHost.id}
                 >
                   Test connection
-                </Button>
-                <Button variant="danger" onClick={() => void removeHost(selectedHost.id)}>
-                  Delete host
                 </Button>
               </div>
             </div>

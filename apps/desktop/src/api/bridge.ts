@@ -560,14 +560,39 @@ function previewRedact(text: string): string {
     .join('\n');
 }
 
+// Mirror the daemon's scope authorization in the preview, so a scope change in
+// the UI drops the sessions it no longer authorizes and the capacity follows.
+function previewInScope(scope: string | null | undefined, s: ExecSession): boolean {
+  if (!scope || !scope.trim()) return false;
+  const sc = scope.trim();
+  if (s.us === sc) return true;
+  if (s.us && s.us.startsWith(sc)) return true;
+  return !!s.run_id && s.run_id.startsWith(sc);
+}
+
+function previewOccupies(state: ExecSession['state']): boolean {
+  return state === 'live' || state === 'idle' || state === 'working';
+}
+
+function previewScopedSessions(host: HostView): ExecSession[] {
+  return (fixtureSessions[host.id] ?? []).filter((s) => previewInScope(host.a2a_scope, s));
+}
+
+function previewWithCapacity(host: HostView): HostView {
+  return {
+    ...host,
+    used_slots: previewScopedSessions(host).filter((s) => previewOccupies(s.state)).length,
+  };
+}
+
 export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   switch (cmd) {
     case 'list_hosts':
-      return Promise.resolve(fixtureHosts.slice() as unknown as T);
+      return Promise.resolve(fixtureHosts.map(previewWithCapacity) as unknown as T);
     case 'get_host': {
       const host = fixtureHosts.find((h) => h.id === (args?.id as string));
       if (!host) return Promise.reject(new Error('unknown_host'));
-      return Promise.resolve(host as unknown as T);
+      return Promise.resolve(previewWithCapacity(host) as unknown as T);
     }
     case 'create_host': {
       const input = args?.input as HostInput;
@@ -590,13 +615,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       const index = fixtureHosts.findIndex((h) => h.id === id);
       if (index === -1) return Promise.reject(new Error('unknown_host'));
       fixtureHosts[index] = { ...fixtureHosts[index], ...input };
-      return Promise.resolve(fixtureHosts[index] as unknown as T);
-    }
-    case 'delete_host': {
-      const id = args?.id as string;
-      fixtureHosts = fixtureHosts.filter((h) => h.id !== id);
-      delete fixtureSessions[id];
-      return Promise.resolve(undefined as unknown as T);
+      return Promise.resolve(previewWithCapacity(fixtureHosts[index]) as unknown as T);
     }
     case 'test_host': {
       const id = args?.id as string;
@@ -612,15 +631,33 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         observed_at_ms: Date.now(),
         stale: false,
       };
-      return Promise.resolve(fixtureHosts[index] as unknown as T);
+      return Promise.resolve(previewWithCapacity(fixtureHosts[index]) as unknown as T);
     }
     case 'host_sessions': {
       const id = args?.id as string;
-      return Promise.resolve((fixtureSessions[id] ?? []) as unknown as T);
+      const host = fixtureHosts.find((h) => h.id === id);
+      if (!host) return Promise.reject(new Error('unknown_host'));
+      return Promise.resolve(previewScopedSessions(host) as unknown as T);
+    }
+    case 'list_sessions':
+      return Promise.resolve(
+        fixtureHosts.flatMap((h) => previewScopedSessions(h)) as unknown as T,
+      );
+    case 'get_session': {
+      const id = args?.id as string;
+      const host = fixtureHosts.find((h) => id.startsWith(`${h.id}:`));
+      const session = host
+        ? previewScopedSessions(host).find((s) => s.id === id)
+        : undefined;
+      if (!session) return Promise.reject(new Error('unknown_session'));
+      return Promise.resolve(session as unknown as T);
     }
     case 'session_logs': {
       const id = args?.id as string;
-      const raw = PREVIEW_SCREENS[id];
+      // A readable screen requires an in-scope session, mirroring the daemon.
+      const host = fixtureHosts.find((h) => id.startsWith(`${h.id}:`));
+      const authorized = host && previewScopedSessions(host).some((s) => s.id === id);
+      const raw = authorized ? PREVIEW_SCREENS[id] : undefined;
       if (raw === undefined) return Promise.reject(new Error('unknown_session'));
       const view: SessionLogView = { text: previewRedact(raw), truncated: false };
       return Promise.resolve(view as unknown as T);

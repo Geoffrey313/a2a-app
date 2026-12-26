@@ -9,13 +9,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use a2a_core::agents::EngineKind;
 use a2a_core::event_log::{EventStore, FileEventLog};
 use a2a_core::hosts::{
-    health_from_probe, is_stale, Executor, Host, HostInput, HostKind, ProbeOutcome,
+    health_from_probe, is_stale, Executor, Host, HostHealth, HostInput, HostKind, ProbeOutcome,
 };
 use a2a_core::projects::{
     HostPolicy, LaunchIntent, Project, ProjectError, ProjectInput, ProjectPatch, ProjectRegistry,
     ProjectStore, Worktree, WorktreeInput, WorktreeOwner,
 };
-use a2a_core::sessions::{in_scope, reconcile, redact_secrets, used_slots, Session as ExecSession};
+use a2a_core::sessions::{
+    in_scope, reconcile, redact_secrets, session_in_scope, used_slots, Session as ExecSession,
+};
 use a2a_core::spec::{LocalSpecProvider, SpecDocument, SpecError, SpecProvider};
 use a2a_core::workflow::{Command, CommandError, Engine, Event};
 use tokio::sync::broadcast;
@@ -27,7 +29,7 @@ use crate::dto::{
     AttachedSpec, HostView, SessionHandshake, SessionLogView, StateView, PROTOCOL_VERSION,
 };
 use crate::herdr::{
-    executor_installed, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
+    executor_installed, run_bounded, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
 };
 use crate::hosts_store::{self, HostsStore};
 use crate::sessions_store::{self, SessionsStore};
@@ -39,9 +41,6 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// How long a host observation is considered current before it is shown as last
 /// known (stale). Beyond this window the UI marks the state accordingly.
 const HOST_FRESHNESS_TTL_MS: u64 = 60_000;
-
-/// The maximum number of history lines a single log read may request.
-const MAX_LOG_LINES: u32 = 2_000;
 
 /// The maximum size, in bytes, of a served log read after redaction. A longer
 /// read is truncated and flagged, so the response stays bounded.
@@ -447,10 +446,23 @@ impl AppState {
 
     // --- Execution hosts and sessions ---
 
+    /// The host's stored sessions that still fall within its current A2A scope.
+    /// A scope change or removal drops the sessions it no longer authorizes, so
+    /// capacity and listings always reflect the scope as configured now.
+    fn in_scope_sessions(&self, host: &Host) -> Vec<ExecSession> {
+        let scope = host.a2a_scope.as_deref();
+        self.inner
+            .exec_sessions
+            .by_host(&host.id)
+            .into_iter()
+            .filter(|s| session_in_scope(scope, s))
+            .collect()
+    }
+
     /// Build the UI view of a host: its record plus derived capacity. The used
-    /// slots are counted from the host's stored sessions.
+    /// slots are counted only from sessions within the host's current scope.
     fn host_view(&self, host: Host, now: u64) -> HostView {
-        let used = used_slots(&self.inner.exec_sessions.by_host(&host.id));
+        let used = used_slots(&self.in_scope_sessions(&host));
         let stale = is_stale(host.observed_at_ms, now, HOST_FRESHNESS_TTL_MS);
         HostView {
             host,
@@ -494,15 +506,6 @@ impl AppState {
         Ok(self.host_view(host, now_ms()))
     }
 
-    /// Delete a host and drop its sessions (mutation).
-    pub fn delete_host(&self, id: &str) -> Result<(), ExecError> {
-        self.inner.hosts.delete(id).map_err(map_host_store_error)?;
-        self.inner
-            .exec_sessions
-            .drop_host(id)
-            .map_err(map_sessions_store_error)
-    }
-
     /// Test a host's execution service and record the observation.
     ///
     /// The probe is a bounded, read-only connection to an already-listening
@@ -529,54 +532,19 @@ impl AppState {
         Ok(self.host_view(updated, now_ms()))
     }
 
-    /// The sessions on a host, refreshing them from a live inventory when the
-    /// host speaks a transport the daemon can read.
-    ///
-    /// Only terminals within the host's A2A scope are ingested and returned, so
-    /// a terminal listed by the core but outside the scope never becomes a
-    /// session. When the inventory cannot be taken the stored sessions are kept
-    /// unchanged and returned as the last known set.
-    pub async fn host_sessions(&self, id: &str) -> Result<Vec<ExecSession>, ExecError> {
-        let host = self.inner.hosts.get(id).ok_or(ExecError::UnknownHost)?;
-        // Only a local Herdr host has a session inventory transport here.
-        if !(host.kind == HostKind::Local && host.executor == Executor::Herdr) {
-            return Ok(self.inner.exec_sessions.by_host(id));
+    /// Every session currently within scope, across all hosts. A session whose
+    /// host no longer authorizes it is not listed.
+    pub fn list_sessions(&self) -> Vec<ExecSession> {
+        let mut out = Vec::new();
+        for host in self.inner.hosts.hosts() {
+            out.extend(self.in_scope_sessions(&host));
         }
-        let herdr = self.inner.herdr.clone();
-        let listed = tokio::task::spawn_blocking(move || herdr.list())
-            .await
-            .map_err(|e| ExecError::CoreUnavailable(e.to_string()))?;
-        let observations = match listed {
-            Ok(observations) => observations,
-            // Inventory unavailable: keep the last known set and its freshness.
-            Err(_) => return Ok(self.inner.exec_sessions.by_host(id)),
-        };
-        let scope = host.a2a_scope.as_deref();
-        let authorized: Vec<_> = observations
-            .into_iter()
-            .filter(|o| in_scope(scope, &o.labels))
-            .collect();
-        let prior = self.inner.exec_sessions.by_host(id);
-        let reconciled = reconcile(id, now_ms(), &prior, &authorized);
-        self.inner
-            .exec_sessions
-            .replace_host(id, reconciled.clone())
-            .map_err(map_sessions_store_error)?;
-        Ok(reconciled)
+        out
     }
 
-    /// A bounded, redacted read of a session's terminal output.
-    ///
-    /// The session is resolved by id, so a terminal outside the host's scope,
-    /// which was never ingested, has no session and cannot be read. Before the
-    /// read the terminal's labels are re-checked against the host's scope, so a
-    /// terminal that has drifted out of scope is refused. The output is redacted
-    /// and size bounded before it leaves the daemon.
-    pub async fn session_logs(
-        &self,
-        session_id: &str,
-        lines: u32,
-    ) -> Result<SessionLogView, ExecError> {
+    /// One session by id, only if its host still authorizes it. An unknown or
+    /// out-of-scope id is reported the same way, so the boundary stays opaque.
+    pub fn get_session(&self, session_id: &str) -> Result<ExecSession, ExecError> {
         let session = self
             .inner
             .exec_sessions
@@ -586,16 +554,99 @@ impl AppState {
             .inner
             .hosts
             .get(&session.host_id)
-            .ok_or(ExecError::UnknownHost)?;
+            .ok_or(ExecError::UnknownSession)?;
+        if !session_in_scope(host.a2a_scope.as_deref(), &session) {
+            return Err(ExecError::UnknownSession);
+        }
+        Ok(session)
+    }
+
+    /// The sessions on a host, refreshing them from a live inventory when the
+    /// host speaks a transport the daemon can read.
+    ///
+    /// Only terminals within the host's current A2A scope are ingested and
+    /// returned, so a terminal the core lists outside the scope never becomes a
+    /// session, and a scope change drops the sessions it no longer authorizes.
+    /// A successful inventory records the host as connected; a failed one records
+    /// it as unreachable and keeps the last known sessions, their last-seen times
+    /// frozen, so the refresh reflects the loss without inventing fresh detail.
+    pub async fn host_sessions(&self, id: &str) -> Result<Vec<ExecSession>, ExecError> {
+        let host = self.inner.hosts.get(id).ok_or(ExecError::UnknownHost)?;
+        // Only a local Herdr host has a session inventory transport here.
+        if !(host.kind == HostKind::Local && host.executor == Executor::Herdr) {
+            return Ok(self.in_scope_sessions(&host));
+        }
+        let herdr = self.inner.herdr.clone();
+        let listed = tokio::task::spawn_blocking(move || herdr.list())
+            .await
+            .map_err(|e| ExecError::CoreUnavailable(e.to_string()))?;
+        let observations = match listed {
+            Ok(observations) => observations,
+            Err(_) => {
+                // Inventory unavailable: publish the loss on the host, keep the
+                // last known in-scope sessions and freeze their freshness.
+                let _ = self.inner.hosts.record_observation(
+                    id,
+                    HostHealth::Unreachable,
+                    None,
+                    now_ms(),
+                );
+                return Ok(self.in_scope_sessions(&host));
+            }
+        };
+        let scope = host.a2a_scope.as_deref();
+        let authorized: Vec<_> = observations
+            .into_iter()
+            .filter(|o| in_scope(scope, &o.labels))
+            .collect();
+        // Reconcile only over the prior sessions still in scope, so a narrowed
+        // scope cannot carry a now-foreign session forward.
+        let prior = self.in_scope_sessions(&host);
+        let reconciled = reconcile(id, now_ms(), &prior, &authorized);
+        self.inner
+            .exec_sessions
+            .replace_host(id, reconciled.clone())
+            .map_err(map_sessions_store_error)?;
+        // A read that reached the core is also an observation the core is up.
+        let _ = self
+            .inner
+            .hosts
+            .record_observation(id, HostHealth::Connected, None, now_ms());
+        Ok(reconciled)
+    }
+
+    /// A redacted read of a session's visible terminal screen.
+    ///
+    /// The session is resolved by id, so a terminal outside the host's scope,
+    /// which was never ingested, has no session and cannot be read. The stored
+    /// session is re-checked against the host's current scope, and before the
+    /// read the live terminal's labels are re-checked too, so a terminal that has
+    /// drifted out of scope is refused. The read is fixed to the visible screen
+    /// by the transport; the output is redacted and size bounded, and any
+    /// transport failure is reported with a controlled message that never carries
+    /// core-side text.
+    pub async fn session_logs(&self, session_id: &str) -> Result<SessionLogView, ExecError> {
+        let session = self
+            .inner
+            .exec_sessions
+            .get(session_id)
+            .ok_or(ExecError::UnknownSession)?;
+        let host = self
+            .inner
+            .hosts
+            .get(&session.host_id)
+            .ok_or(ExecError::UnknownSession)?;
+        if !session_in_scope(host.a2a_scope.as_deref(), &session) {
+            return Err(ExecError::UnknownSession);
+        }
         if !(host.kind == HostKind::Local && host.executor == Executor::Herdr) {
             return Err(ExecError::LogsUnsupported);
         }
-        let lines = lines.min(MAX_LOG_LINES);
         let scope = host.a2a_scope.clone();
         let address = session.terminal_address.clone();
         let herdr = self.inner.herdr.clone();
         let text = tokio::task::spawn_blocking(move || {
-            read_in_scope(herdr.as_ref(), &address, scope.as_deref(), lines)
+            read_in_scope(herdr.as_ref(), &address, scope.as_deref())
         })
         .await
         .map_err(|e| ExecError::CoreUnavailable(e.to_string()))??;
@@ -632,38 +683,43 @@ fn probe_host(host: &Host, herdr: &dyn HerdrControl) -> ProbeOutcome {
     }
 }
 
-/// A bounded, read-only TCP reachability check for a remote address. A resolved
-/// address that accepts a connection is reachable; a refusal or timeout means
-/// the service is not answering. An address that cannot be resolved has no
-/// verification path.
+/// A bounded, read-only TCP reachability check for a remote address. The whole
+/// check, name resolution included, runs under one deadline so a slow resolver
+/// cannot hang the probe. A resolved address that accepts a connection is
+/// reachable; a refusal or timeout means the service is not answering. An
+/// address that cannot be resolved has no verification path.
 fn probe_remote(address: &str) -> ProbeOutcome {
-    use std::net::ToSocketAddrs;
-    let Ok(mut addrs) = address.to_socket_addrs() else {
-        return ProbeOutcome::NoVerificationPath;
-    };
-    let Some(addr) = addrs.next() else {
-        return ProbeOutcome::NoVerificationPath;
-    };
-    match std::net::TcpStream::connect_timeout(&addr, REMOTE_PROBE_TIMEOUT) {
-        Ok(_) => ProbeOutcome::Reachable { version: None },
-        Err(_) => ProbeOutcome::ExecutorStopped,
-    }
+    let address = address.to_string();
+    run_bounded(REMOTE_PROBE_TIMEOUT, move || {
+        use std::net::ToSocketAddrs;
+        let Ok(mut addrs) = address.to_socket_addrs() else {
+            return Ok(ProbeOutcome::NoVerificationPath);
+        };
+        let Some(addr) = addrs.next() else {
+            return Ok(ProbeOutcome::NoVerificationPath);
+        };
+        match std::net::TcpStream::connect_timeout(&addr, REMOTE_PROBE_TIMEOUT) {
+            Ok(_) => Ok(ProbeOutcome::Reachable { version: None }),
+            Err(_) => Ok(ProbeOutcome::ExecutorStopped),
+        }
+    })
+    // A timeout in resolution or connect means the service did not answer.
+    .unwrap_or(ProbeOutcome::ExecutorStopped)
 }
 
-/// Read a terminal only after re-checking that it is still within the host's
-/// scope. A terminal that cannot be fetched or has drifted out of scope is
-/// refused rather than read.
+/// Read a terminal's visible screen only after re-checking that it is still
+/// within the host's scope. A terminal that cannot be fetched or has drifted out
+/// of scope is refused rather than read.
 fn read_in_scope(
     herdr: &dyn HerdrControl,
     address: &str,
     scope: Option<&str>,
-    lines: u32,
 ) -> Result<String, ExecError> {
     let terminal = herdr.get(address).map_err(map_herdr_error)?;
     if !in_scope(scope, &terminal.labels) {
         return Err(ExecError::OutOfScope);
     }
-    herdr.read(address, lines).map_err(map_herdr_error)
+    herdr.read(address).map_err(map_herdr_error)
 }
 
 fn bound_text(text: String) -> (String, bool) {
@@ -701,10 +757,21 @@ fn map_sessions_store_error(err: sessions_store::StoreError) -> ExecError {
     }
 }
 
+/// Map a transport failure to a controlled, public reason. The core's own error
+/// text is never forwarded, so terminal content cannot leak through an error
+/// path that bypasses redaction.
 fn map_herdr_error(err: HerdrError) -> ExecError {
     match err {
         HerdrError::NotFound => ExecError::UnknownSession,
-        other => ExecError::CoreUnavailable(other.to_string()),
+        HerdrError::Absent => {
+            ExecError::CoreUnavailable("the execution core is not reachable".to_string())
+        }
+        HerdrError::Transport(_) => {
+            ExecError::CoreUnavailable("the execution core did not respond".to_string())
+        }
+        HerdrError::Protocol(_) => ExecError::CoreUnavailable(
+            "the execution core returned an unexpected response".to_string(),
+        ),
     }
 }
 
@@ -745,4 +812,118 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         exec_sessions,
         Arc::new(SocketHerdrControl::from_env()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::herdr::{HerdrInfo, MemoryHerdr};
+    use a2a_core::sessions::TerminalObservation;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A transport whose inventory can be switched off at runtime, to drive the
+    /// host_sessions failure branch after sessions have been seeded.
+    struct FlippableHerdr {
+        inner: MemoryHerdr,
+        list_ok: AtomicBool,
+    }
+
+    impl HerdrControl for FlippableHerdr {
+        fn hello(&self) -> Result<HerdrInfo, HerdrError> {
+            self.inner.hello()
+        }
+        fn list(&self) -> Result<Vec<TerminalObservation>, HerdrError> {
+            if self.list_ok.load(Ordering::SeqCst) {
+                self.inner.list()
+            } else {
+                Err(HerdrError::Absent)
+            }
+        }
+        fn get(&self, terminal_address: &str) -> Result<TerminalObservation, HerdrError> {
+            self.inner.get(terminal_address)
+        }
+        fn read(&self, terminal_address: &str) -> Result<String, HerdrError> {
+            self.inner.read(terminal_address)
+        }
+    }
+
+    fn obs(addr: &str) -> TerminalObservation {
+        let mut labels = BTreeMap::new();
+        labels.insert("a2a.us".to_string(), "A2A-US-011".to_string());
+        TerminalObservation {
+            terminal_address: addr.to_string(),
+            labels,
+            finished: false,
+            exit_reason: None,
+            agent_word: Some("working".to_string()),
+            worktree: Some("/ws/wt".to_string()),
+        }
+    }
+
+    fn host_input() -> HostInput {
+        HostInput {
+            name: "Local".to_string(),
+            kind: HostKind::Local,
+            executor: Executor::Herdr,
+            address: "This device".to_string(),
+            os: Some("Linux".to_string()),
+            worktrees_root: "/ws/wt".to_string(),
+            concurrency_limit: 4,
+            a2a_scope: Some("A2A-US-011".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_inventory_marks_the_host_unreachable_and_keeps_the_last_sessions() {
+        let herdr = Arc::new(FlippableHerdr {
+            inner: MemoryHerdr::reachable("0.1.23", vec![obs("t1")]),
+            list_ok: AtomicBool::new(true),
+        });
+        let hosts = HostsStore::in_memory();
+        let id = hosts.create(host_input()).unwrap().id;
+        let store = Arc::new(EventLogStub);
+        let engine = Engine::default();
+        let state = AppState::with_execution(
+            engine,
+            store,
+            hosts,
+            SessionsStore::in_memory(),
+            herdr.clone(),
+        );
+
+        // A first refresh seeds one session and records the host connected.
+        let seeded = state.host_sessions(&id).await.unwrap();
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(
+            state.get_host_view(&id).unwrap().host.health,
+            HostHealth::Connected
+        );
+
+        // The core goes away: the next inventory fails. The host is published as
+        // unreachable, and the last known session is kept, not dropped.
+        herdr.list_ok.store(false, Ordering::SeqCst);
+        let kept = state.host_sessions(&id).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, format!("{id}:t1"));
+        assert_eq!(
+            state.get_host_view(&id).unwrap().host.health,
+            HostHealth::Unreachable
+        );
+    }
+
+    /// A minimal event store for state tests that do not exercise the journal.
+    struct EventLogStub;
+
+    impl EventStore for EventLogStub {
+        fn append(&self, _event: &Event) -> io::Result<()> {
+            Ok(())
+        }
+        fn load(&self) -> io::Result<Vec<Event>> {
+            Ok(Vec::new())
+        }
+        fn load_from(&self, _after_seq: u64, _limit: usize) -> io::Result<Vec<Event>> {
+            Ok(Vec::new())
+        }
+    }
 }

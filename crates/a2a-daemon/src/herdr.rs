@@ -10,15 +10,17 @@
 //! `terminal.get` and `terminal.read` are used. All socket I/O is time bounded.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use a2a_core::sessions::TerminalObservation;
 use serde_json::{json, Value};
 
-/// Maximum time any single socket operation may take.
+/// The whole control exchange, connection included, is bounded by this budget.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum bytes read for one JSON-RPC response line, a guard against a
 /// runaway or hostile peer. Terminal screens are far smaller than this.
@@ -68,26 +70,46 @@ pub trait HerdrControl: Send + Sync {
     fn list(&self) -> Result<Vec<TerminalObservation>, HerdrError>;
     /// One terminal's facts, for a defense-in-depth scope re-check before a read.
     fn get(&self, terminal_address: &str) -> Result<TerminalObservation, HerdrError>;
-    /// The terminal screen plus `lines` of history as text. `lines` of 0 reads
-    /// the visible screen only, with no scrolling input.
-    fn read(&self, terminal_address: &str, lines: u32) -> Result<String, HerdrError>;
+    /// The visible terminal screen as text. The read is fixed to the visible
+    /// screen so it never scrolls history, which the tool warns can inject
+    /// scrolling input into a full-screen program. No caller can widen it.
+    fn read(&self, terminal_address: &str) -> Result<String, HerdrError>;
 }
 
 /// Resolve the core control socket path.
 ///
-/// `HERDR_CORE_SOCK` is an explicit override and wins. Otherwise the path is
-/// `<runtime>/herdr-core/<session>.sock`, where the session is `HERDR_CORE_SESSION`
-/// or `default`, and the runtime base is `XDG_RUNTIME_DIR` on Linux or `TMPDIR`
-/// as a fallback (where macOS places per-user runtime files). When no base can
-/// be resolved the path is unknown and probing reports the core as not running.
+/// The installed tool's own settings win: `HC_SOCKET` is an explicit path, and
+/// `HC_SESSION` names the session. We also honour the longer `HERDR_CORE_SOCK`
+/// and `HERDR_CORE_SESSION` names as a fallback. Otherwise the path is
+/// `<runtime>/herdr-core/<session>.sock`, where the session defaults to
+/// `default` and the runtime base is `XDG_RUNTIME_DIR` on Linux or `TMPDIR`
+/// (where macOS places per-user runtime files). When no base can be resolved
+/// the path is unknown and probing reports the core as not running.
 pub fn default_socket_path() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("HERDR_CORE_SOCK") {
+    socket_path(
+        std::env::var_os("HC_SOCKET").or_else(|| std::env::var_os("HERDR_CORE_SOCK")),
+        std::env::var("HC_SESSION")
+            .ok()
+            .or_else(|| std::env::var("HERDR_CORE_SESSION").ok()),
+        std::env::var_os("XDG_RUNTIME_DIR").or_else(|| std::env::var_os("TMPDIR")),
+    )
+}
+
+/// The pure resolution rule behind [`default_socket_path`], split out so the
+/// precedence can be tested without touching process environment.
+fn socket_path(
+    explicit: Option<OsString>,
+    session: Option<String>,
+    base: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit {
         return Some(PathBuf::from(explicit));
     }
-    let session = std::env::var("HERDR_CORE_SESSION").unwrap_or_else(|_| "default".to_string());
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .or_else(|| std::env::var_os("TMPDIR"))
-        .map(PathBuf::from)?;
+    let session = session
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let base = base.map(PathBuf::from)?;
     Some(base.join("herdr-core").join(format!("{session}.sock")))
 }
 
@@ -111,6 +133,7 @@ pub fn executor_installed() -> bool {
 /// holds the core's socket open between reads.
 pub struct SocketHerdrControl {
     socket: Option<PathBuf>,
+    timeout: Duration,
 }
 
 impl SocketHerdrControl {
@@ -118,6 +141,7 @@ impl SocketHerdrControl {
     pub fn from_env() -> Self {
         Self {
             socket: default_socket_path(),
+            timeout: IO_TIMEOUT,
         }
     }
 
@@ -125,39 +149,81 @@ impl SocketHerdrControl {
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
             socket: Some(path.into()),
+            timeout: IO_TIMEOUT,
         }
     }
 
-    fn connect(&self) -> Result<UnixStream, HerdrError> {
-        let Some(path) = &self.socket else {
-            return Err(HerdrError::Absent);
-        };
-        connect_bounded(path)
+    /// Build a client with a specific end-to-end budget, used to exercise the
+    /// timeout path without waiting the production budget.
+    #[cfg(test)]
+    fn at_with_timeout(path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            socket: Some(path.into()),
+            timeout,
+        }
     }
 
-    /// Open a connection, perform the handshake, then one call, and return the
-    /// `result` value. The handshake runs on every connection because the core
-    /// expects it before any method.
-    fn call(&self, method: &str, params: Value) -> Result<Value, HerdrError> {
-        let stream = self.connect()?;
-        let mut reader = BufReader::new(stream);
-        request(reader.get_mut(), 1, "hello", json!({}))?;
-        let _ = read_result(&mut reader, 1)?;
-        request(reader.get_mut(), 2, method, params)?;
-        read_result(&mut reader, 2)
+    /// Run the handshake and, when `method` is set, one call after it, returning
+    /// the relevant `result` value. The connection, handshake and call share one
+    /// deadline, and the whole thing runs under an overall bound so a hung
+    /// connect or a silent peer cannot block the caller.
+    fn exchange(&self, method: Option<&str>, params: Value) -> Result<Value, HerdrError> {
+        let Some(path) = self.socket.clone() else {
+            return Err(HerdrError::Absent);
+        };
+        let timeout = self.timeout;
+        let method = method.map(str::to_string);
+        run_bounded(timeout, move || {
+            do_exchange(&path, timeout, method.as_deref(), params)
+        })
     }
 }
 
-fn connect_bounded(path: &Path) -> Result<UnixStream, HerdrError> {
-    match UnixStream::connect(path) {
-        Ok(stream) => {
-            // Bound both directions so a stalled peer cannot hang a request.
-            stream
-                .set_read_timeout(Some(IO_TIMEOUT))
-                .and_then(|_| stream.set_write_timeout(Some(IO_TIMEOUT)))
-                .map_err(|e| HerdrError::Transport(e.to_string()))?;
-            Ok(stream)
+/// Run a blocking socket exchange under an overall deadline. The worker carries
+/// its own per-operation timeouts so it cannot outlive the budget, and it is
+/// detached: once the caller's bound elapses the caller returns while the worker
+/// finishes closing its own connection.
+pub(crate) fn run_bounded<T, F>(timeout: Duration, f: F) -> Result<T, HerdrError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HerdrError> + Send + 'static,
+{
+    let (tx, rx) = sync_channel::<Result<T, HerdrError>>(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(HerdrError::Transport("timed out".to_string())),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(HerdrError::Transport("worker terminated".to_string()))
         }
+    }
+}
+
+fn do_exchange(
+    path: &Path,
+    timeout: Duration,
+    method: Option<&str>,
+    params: Value,
+) -> Result<Value, HerdrError> {
+    let deadline = Instant::now() + timeout;
+    let stream = connect(path)?;
+    let mut reader = BufReader::new(stream);
+    request(reader.get_mut(), deadline, 1, "hello", json!({}))?;
+    let hello = read_result(&mut reader, deadline, 1)?;
+    match method {
+        None => Ok(hello),
+        Some(method) => {
+            request(reader.get_mut(), deadline, 2, method, params)?;
+            read_result(&mut reader, deadline, 2)
+        }
+    }
+}
+
+fn connect(path: &Path) -> Result<UnixStream, HerdrError> {
+    match UnixStream::connect(path) {
+        Ok(stream) => Ok(stream),
         // An absent or refused socket means the core is not running.
         Err(e)
             if matches!(
@@ -171,12 +237,27 @@ fn connect_bounded(path: &Path) -> Result<UnixStream, HerdrError> {
     }
 }
 
+/// Arm both socket directions with the time left before the shared deadline, so
+/// the handshake and the call together stay within one budget rather than each
+/// read resetting a fresh timeout.
+fn arm(stream: &UnixStream, deadline: Instant) -> Result<(), HerdrError> {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    stream
+        .set_read_timeout(Some(remaining))
+        .and_then(|_| stream.set_write_timeout(Some(remaining)))
+        .map_err(|e| HerdrError::Transport(e.to_string()))
+}
+
 fn request(
     stream: &mut UnixStream,
+    deadline: Instant,
     id: u64,
     method: &str,
     params: Value,
 ) -> Result<(), HerdrError> {
+    arm(stream, deadline)?;
     let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
     let mut line = serde_json::to_vec(&body).map_err(|e| HerdrError::Protocol(e.to_string()))?;
     line.push(b'\n');
@@ -186,7 +267,12 @@ fn request(
         .map_err(|e| HerdrError::Transport(e.to_string()))
 }
 
-fn read_result(reader: &mut BufReader<UnixStream>, id: u64) -> Result<Value, HerdrError> {
+fn read_result(
+    reader: &mut BufReader<UnixStream>,
+    deadline: Instant,
+    id: u64,
+) -> Result<Value, HerdrError> {
+    arm(reader.get_ref(), deadline)?;
     let mut line = String::new();
     let read = reader
         .take(MAX_RESPONSE_BYTES)
@@ -217,10 +303,7 @@ fn read_result(reader: &mut BufReader<UnixStream>, id: u64) -> Result<Value, Her
 
 impl HerdrControl for SocketHerdrControl {
     fn hello(&self) -> Result<HerdrInfo, HerdrError> {
-        let stream = self.connect()?;
-        let mut reader = BufReader::new(stream);
-        request(reader.get_mut(), 1, "hello", json!({}))?;
-        let result = read_result(&mut reader, 1)?;
+        let result = self.exchange(None, json!({}))?;
         let version = result
             .get("version")
             .and_then(Value::as_str)
@@ -230,7 +313,7 @@ impl HerdrControl for SocketHerdrControl {
     }
 
     fn list(&self) -> Result<Vec<TerminalObservation>, HerdrError> {
-        let result = self.call("terminal.list", json!({"all": true}))?;
+        let result = self.exchange(Some("terminal.list"), json!({"all": true}))?;
         let terminals = result
             .get("terminals")
             .and_then(Value::as_array)
@@ -242,14 +325,16 @@ impl HerdrControl for SocketHerdrControl {
     }
 
     fn get(&self, terminal_address: &str) -> Result<TerminalObservation, HerdrError> {
-        let result = self.call("terminal.get", json!({"terminal": terminal_address}))?;
+        let result = self.exchange(Some("terminal.get"), json!({"terminal": terminal_address}))?;
         observation_from_terminal(&result).ok_or(HerdrError::NotFound)
     }
 
-    fn read(&self, terminal_address: &str, lines: u32) -> Result<String, HerdrError> {
-        let result = self.call(
-            "terminal.read",
-            json!({"terminal": terminal_address, "lines": lines}),
+    fn read(&self, terminal_address: &str) -> Result<String, HerdrError> {
+        // `lines: 0` is the visible screen with no scrolling. It is fixed here,
+        // never taken from a caller, so no path can request history.
+        let result = self.exchange(
+            Some("terminal.read"),
+            json!({"terminal": terminal_address, "lines": 0}),
         )?;
         result
             .get("text")
@@ -338,7 +423,7 @@ impl HerdrControl for OfflineHerdr {
     fn get(&self, _terminal_address: &str) -> Result<TerminalObservation, HerdrError> {
         Err(HerdrError::Absent)
     }
-    fn read(&self, _terminal_address: &str, _lines: u32) -> Result<String, HerdrError> {
+    fn read(&self, _terminal_address: &str) -> Result<String, HerdrError> {
         Err(HerdrError::Absent)
     }
 }
@@ -405,7 +490,7 @@ impl HerdrControl for MemoryHerdr {
             .cloned()
             .ok_or(HerdrError::NotFound)
     }
-    fn read(&self, terminal_address: &str, _lines: u32) -> Result<String, HerdrError> {
+    fn read(&self, terminal_address: &str) -> Result<String, HerdrError> {
         if !self.reachable {
             return Err(HerdrError::Absent);
         }
@@ -527,7 +612,100 @@ mod tests {
             json!({"text": "cargo test\nok", "complete": true, "how": "screen"}),
         );
         let client = SocketHerdrControl::at(&path);
-        assert_eq!(client.read("t1", 0).unwrap(), "cargo test\nok");
+        assert_eq!(client.read("t1").unwrap(), "cargo test\nok");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_asks_for_the_visible_screen_only() {
+        let dir = socket_dir();
+        let path = dir.join("default.sock");
+        // Capture the method request the real adapter sends and assert it pins
+        // lines to zero, so no path can request scrolling history.
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream);
+                for id in 1..=2u64 {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(line.trim_end()).unwrap();
+                    if id == 2 {
+                        tx.send(req.get("params").cloned().unwrap_or(Value::Null))
+                            .unwrap();
+                    }
+                    let mut out = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"version": "0.1.23", "text": "screen"},
+                    }))
+                    .unwrap();
+                    out.push(b'\n');
+                    reader.get_mut().write_all(&out).unwrap();
+                    reader.get_mut().flush().unwrap();
+                }
+            }
+        });
+        let client = SocketHerdrControl::at(&path);
+        assert_eq!(client.read("t1").unwrap(), "screen");
+        let params = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(params.get("lines").and_then(Value::as_u64), Some(0));
+        assert_eq!(params.get("terminal").and_then(Value::as_str), Some("t1"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn socket_path_precedence_follows_the_tool_settings() {
+        // An explicit socket path wins over everything.
+        assert_eq!(
+            socket_path(
+                Some(OsString::from("/custom/herdr.sock")),
+                Some("ignored".to_string()),
+                Some(OsString::from("/run/user/1001")),
+            ),
+            Some(PathBuf::from("/custom/herdr.sock"))
+        );
+        // A named session composes under the runtime base.
+        assert_eq!(
+            socket_path(
+                None,
+                Some("review".to_string()),
+                Some(OsString::from("/run/user/1001")),
+            ),
+            Some(PathBuf::from("/run/user/1001/herdr-core/review.sock"))
+        );
+        // No session falls back to `default`.
+        assert_eq!(
+            socket_path(None, None, Some(OsString::from("/tmp/x"))),
+            Some(PathBuf::from("/tmp/x/herdr-core/default.sock"))
+        );
+        // No runtime base leaves the path unknown.
+        assert_eq!(socket_path(None, Some("s".to_string()), None), None);
+    }
+
+    #[test]
+    fn a_silent_server_times_out_within_the_bound_and_releases() {
+        let dir = socket_dir();
+        let path = dir.join("default.sock");
+        // Accept the connection but never reply. The end-to-end bound must fire
+        // and the call must return well inside a generous ceiling.
+        let listener = UnixListener::bind(&path).unwrap();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = held.clone();
+        thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                keep.lock().unwrap().push(stream);
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let client = SocketHerdrControl::at_with_timeout(&path, Duration::from_millis(200));
+        let started = Instant::now();
+        assert!(matches!(client.hello(), Err(HerdrError::Transport(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(held);
         std::fs::remove_dir_all(&dir).ok();
     }
 

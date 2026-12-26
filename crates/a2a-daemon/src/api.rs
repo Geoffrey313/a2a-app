@@ -100,12 +100,11 @@ pub fn router(state: AppState) -> Router {
             post(post_workflow_validate),
         )
         .route("/api/v1/hosts", get(get_hosts).post(post_host))
-        .route(
-            "/api/v1/hosts/{id}",
-            get(get_host).put(put_host).delete(delete_host),
-        )
+        .route("/api/v1/hosts/{id}", get(get_host).patch(patch_host))
         .route("/api/v1/hosts/{id}/test", post(post_host_test))
         .route("/api/v1/hosts/{id}/sessions", get(get_host_sessions))
+        .route("/api/v1/sessions", get(get_sessions))
+        .route("/api/v1/sessions/{id}", get(get_session))
         .route("/api/v1/sessions/{id}/logs", get(get_session_logs))
         .with_state(state)
 }
@@ -1015,11 +1014,6 @@ fn template_store_error(e: TemplateStoreError) -> Response {
 
 // --- Execution hosts and sessions ---
 
-#[derive(Deserialize)]
-struct LogQuery {
-    lines: Option<u32>,
-}
-
 async fn get_hosts(State(app): State<AppState>) -> Response {
     (StatusCode::OK, Json(app.list_host_views())).into_response()
 }
@@ -1045,7 +1039,7 @@ async fn post_host(
     }
 }
 
-async fn put_host(
+async fn patch_host(
     State(app): State<AppState>,
     Path(id): Path<String>,
     body: Result<Json<HostInput>, JsonRejection>,
@@ -1057,13 +1051,6 @@ async fn put_host(
     match app.update_host(&id, input) {
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
         Err(e) => host_store_error(e),
-    }
-}
-
-async fn delete_host(State(app): State<AppState>, Path(id): Path<String>) -> Response {
-    match app.delete_host(&id) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => exec_error(e),
     }
 }
 
@@ -1081,12 +1068,19 @@ async fn get_host_sessions(State(app): State<AppState>, Path(id): Path<String>) 
     }
 }
 
-async fn get_session_logs(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-    Query(q): Query<LogQuery>,
-) -> Response {
-    match app.session_logs(&id, q.lines.unwrap_or(0)).await {
+async fn get_sessions(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.list_sessions())).into_response()
+}
+
+async fn get_session(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.get_session(&id) {
+        Ok(session) => (StatusCode::OK, Json(session)).into_response(),
+        Err(e) => exec_error(e),
+    }
+}
+
+async fn get_session_logs(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.session_logs(&id).await {
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
         Err(e) => exec_error(e),
     }

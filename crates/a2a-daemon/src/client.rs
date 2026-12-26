@@ -632,20 +632,11 @@ pub async fn update_host(
     input: &HostInput,
 ) -> Result<HostView, ClientError> {
     let resp = client
-        .put(format!("{base}/api/v1/hosts/{id}"))
+        .patch(format!("{base}/api/v1/hosts/{id}"))
         .json(input)
         .send()
         .await?;
     decode_json(resp).await
-}
-
-/// Delete a host and its sessions.
-pub async fn delete_host(client: &Client, base: &str, id: &str) -> Result<(), ClientError> {
-    let resp = client
-        .delete(format!("{base}/api/v1/hosts/{id}"))
-        .send()
-        .await?;
-    decode_empty(resp).await
 }
 
 /// Test a host's execution service and return the updated view.
@@ -670,15 +661,33 @@ pub async fn host_sessions(
     decode_json(resp).await
 }
 
-/// A bounded, redacted read of a session's terminal output.
+/// Every session currently within scope, across all hosts.
+pub async fn list_sessions(client: &Client, base: &str) -> Result<Vec<ExecSession>, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/sessions")).send().await?;
+    decode_json(resp).await
+}
+
+/// One session by id, when its host still authorizes it.
+pub async fn get_session(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<ExecSession, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/sessions/{id}"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// A redacted read of a session's visible terminal screen.
 pub async fn session_logs(
     client: &Client,
     base: &str,
     id: &str,
-    lines: u32,
 ) -> Result<SessionLogView, ClientError> {
     let resp = client
-        .get(format!("{base}/api/v1/sessions/{id}/logs?lines={lines}"))
+        .get(format!("{base}/api/v1/sessions/{id}/logs"))
         .send()
         .await?;
     decode_json(resp).await

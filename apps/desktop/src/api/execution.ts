@@ -22,10 +22,6 @@ export function updateHost(id: string, input: HostInput): Promise<HostView> {
   return invoke<HostView>('update_host', { id, input });
 }
 
-export function deleteHost(id: string): Promise<void> {
-  return invoke<void>('delete_host', { id });
-}
-
 export function testHost(id: string): Promise<HostView> {
   return invoke<HostView>('test_host', { id });
 }
@@ -34,6 +30,16 @@ export function hostSessions(id: string): Promise<ExecSession[]> {
   return invoke<ExecSession[]>('host_sessions', { id });
 }
 
-export function sessionLogs(id: string, lines: number): Promise<SessionLogView> {
-  return invoke<SessionLogView>('session_logs', { id, lines });
+export function listSessions(): Promise<ExecSession[]> {
+  return invoke<ExecSession[]>('list_sessions');
+}
+
+export function getSession(id: string): Promise<ExecSession> {
+  return invoke<ExecSession>('get_session', { id });
+}
+
+// The read is fixed to the visible screen on the daemon side, so there is no
+// line count to pass: no caller can request scrolling history.
+export function sessionLogs(id: string): Promise<SessionLogView> {
+  return invoke<SessionLogView>('session_logs', { id });
 }

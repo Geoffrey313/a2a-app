@@ -140,6 +140,48 @@ it('lists the sessions of the selected host and reads a redacted log', async () 
   await user.click(screen.getAllByText('claude · implementer · A2A-US-011')[0]);
   await waitFor(() => expect(screen.getByText(/cargo test running/)).toBeInTheDocument());
   expect(screen.getByText(/«redacted»/)).toBeInTheDocument();
+
+  // The inspector renders the session detail, including model and worktree.
+  const inspector = screen.getByRole('complementary');
+  expect(within(inspector).getByText('claude-opus-4-8')).toBeInTheDocument();
+  expect(within(inspector).getByText('/ws/wt/a2a-us-011')).toBeInTheDocument();
+});
+
+it('discards a late session response for a host that is no longer selected', async () => {
+  const user = userEvent.setup();
+  let resolveLocal: (v: ExecSession[]) => void = () => {};
+  const localPending = new Promise<ExecSession[]>((resolve) => {
+    resolveLocal = resolve;
+  });
+  h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+    switch (cmd) {
+      case 'list_hosts':
+        return Promise.resolve(hosts);
+      case 'get_host':
+        return Promise.resolve(hosts.find((x) => x.id === args?.id));
+      case 'host_sessions':
+        return args?.id === 'local' ? localPending : Promise.resolve([]);
+      default:
+        return Promise.reject(new Error(`unexpected command ${cmd}`));
+    }
+  });
+  renderScreen();
+  await waitFor(() => expect(screen.getByText('studio-linux')).toBeInTheDocument());
+
+  // Switch to the remote host while the local inventory is still in flight.
+  await user.click(screen.getByRole('button', { name: /studio-linux/ }));
+  await waitFor(() =>
+    expect(
+      screen.getByText('No sessions are currently registered on this host.'),
+    ).toBeInTheDocument(),
+  );
+
+  // The late local response arrives but must not overwrite the remote view.
+  resolveLocal(sessions.local);
+  await Promise.resolve();
+  expect(
+    screen.queryByText('claude · implementer · A2A-US-011'),
+  ).not.toBeInTheDocument();
 });
 
 it('shows the retained-state and scope-absent notices for a disconnected host', async () => {

@@ -128,6 +128,23 @@ pub fn in_scope(a2a_scope: Option<&str>, labels: &BTreeMap<String, String>) -> b
     run.is_some_and(|v| v.starts_with(scope))
 }
 
+/// Whether a stored session still falls within a host's current A2A scope.
+///
+/// This mirrors [`in_scope`] but reads a session's own run and user-story
+/// fields, so the current scope governs sessions already in the registry, not
+/// only freshly observed terminals. With no configured scope, nothing is
+/// authorized.
+pub fn session_in_scope(a2a_scope: Option<&str>, session: &Session) -> bool {
+    let mut labels = BTreeMap::new();
+    if let Some(us) = &session.us {
+        labels.insert(LABEL_US.to_string(), us.clone());
+    }
+    if let Some(run) = &session.run_id {
+        labels.insert(LABEL_RUN_ID.to_string(), run.clone());
+    }
+    in_scope(a2a_scope, &labels)
+}
+
 /// Map a terminal observation to a live or finished session state. Absence from
 /// an inventory is handled by [`reconcile`], not here.
 pub fn state_from_observation(obs: &TerminalObservation) -> SessionState {
@@ -265,12 +282,25 @@ const SECRET_HINTS: [&str; 8] = [
     "credential",
     "bearer",
 ];
+const AUTH_SCHEMES: [&str; 5] = ["bearer", "basic", "digest", "token", "apikey"];
+
+/// What the previous token asks of the next one. The pass is token based but a
+/// secret is often split across tokens (`Authorization: Bearer <cred>` or
+/// `password = <cred>`), so one token can arm the redaction of what follows.
+#[derive(PartialEq)]
+enum Carry {
+    None,
+    /// Redact the next value token (an auth scheme word is passed through).
+    RedactNext,
+    /// Expect a separator token, then redact the value (`key = value`).
+    SepThenRedact,
+}
 
 fn redact_line(line: &str) -> String {
     // Split on whitespace while preserving it, so layout is kept.
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    let mut carry_bearer = false;
+    let mut carry = Carry::None;
     while !rest.is_empty() {
         let ws_end = rest
             .find(|c: char| !c.is_whitespace())
@@ -284,31 +314,62 @@ fn redact_line(line: &str) -> String {
         let token = &rest[..tok_end];
         rest = &rest[tok_end..];
 
-        if carry_bearer {
-            out.push_str(REDACTED);
-            carry_bearer = false;
-            continue;
+        match carry {
+            Carry::RedactNext => {
+                // Keep an auth scheme word visible and redact the credential
+                // that follows it.
+                if is_auth_scheme(token) {
+                    out.push_str(token);
+                    continue;
+                }
+                out.push_str(REDACTED);
+                carry = Carry::None;
+                continue;
+            }
+            Carry::SepThenRedact => {
+                if token == ":" || token == "=" {
+                    out.push_str(token);
+                    carry = Carry::RedactNext;
+                    continue;
+                }
+                carry = Carry::None;
+            }
+            Carry::None => {}
         }
-        out.push_str(&redact_token(token, &mut carry_bearer));
+        out.push_str(&redact_token(token, &mut carry));
     }
     out
 }
 
-fn redact_token(token: &str, carry_bearer: &mut bool) -> String {
+fn redact_token(token: &str, carry: &mut Carry) -> String {
     // `Bearer <token>`: mask the following token too.
     if token.eq_ignore_ascii_case("bearer") {
-        *carry_bearer = true;
+        *carry = Carry::RedactNext;
         return token.to_string();
     }
-    // key=value or key: value where the key hints at a secret.
+    // key=value or key:value where the key hints at a secret. An empty value
+    // means the value is the next token.
     for sep in ['=', ':'] {
         if let Some(idx) = token.find(sep) {
             let (k, v) = token.split_at(idx);
             let value = &v[1..];
-            if !value.is_empty() && hints_secret(k) {
+            if hints_secret(k) {
+                if value.is_empty() {
+                    *carry = Carry::RedactNext;
+                    return token.to_string();
+                }
                 return format!("{k}{sep}{REDACTED}");
             }
         }
+    }
+    // A bare secret-hint key word expects a separator then its value.
+    if hints_secret_word(token) {
+        *carry = Carry::SepThenRedact;
+        return token.to_string();
+    }
+    // A URL that carries credentials in its userinfo.
+    if let Some(redacted) = redact_url_userinfo(token) {
+        return redacted;
     }
     // A long opaque run is treated as a credential.
     if is_opaque_secret(token) {
@@ -320,6 +381,35 @@ fn redact_token(token: &str, carry_bearer: &mut bool) -> String {
 fn hints_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     SECRET_HINTS.iter().any(|h| key.contains(h))
+}
+
+fn hints_secret_word(token: &str) -> bool {
+    token.len() <= 24 && !token.contains('=') && !token.contains(':') && hints_secret(token)
+}
+
+fn is_auth_scheme(token: &str) -> bool {
+    let token = token.to_ascii_lowercase();
+    AUTH_SCHEMES.contains(&token.as_str())
+}
+
+/// Replace the userinfo of a `scheme://user:pass@host/...` URL token with the
+/// redaction marker, leaving the scheme, host and path intact. Returns `None`
+/// when the token is not such a URL.
+fn redact_url_userinfo(token: &str) -> Option<String> {
+    let scheme_end = token.find("://")?;
+    let rest = &token[scheme_end + 3..];
+    let at = rest.find('@')?;
+    let path = rest.find('/').unwrap_or(rest.len());
+    // An '@' after the first path separator is not userinfo.
+    if at >= path {
+        return None;
+    }
+    Some(format!(
+        "{}://{}{}",
+        &token[..scheme_end],
+        REDACTED,
+        &rest[at..]
+    ))
 }
 
 fn is_opaque_secret(token: &str) -> bool {
@@ -462,6 +552,61 @@ mod tests {
         assert!(out.contains("running tests now"));
         // A long opaque hash is masked.
         assert!(!out.contains("0123456789abcdef0123456789abcdef0123"));
+    }
+
+    #[test]
+    fn redaction_covers_split_separators_and_url_credentials() {
+        // A value after `:` and a space, as a separate token.
+        let colon = redact_secrets("password: hunter2SuperSecret");
+        assert!(colon.contains("password: «redacted»"));
+        assert!(!colon.contains("hunter2SuperSecret"));
+
+        // A value after ` = ` across three tokens.
+        let spaced = redact_secrets("api_key = hunter2SuperSecret");
+        assert!(spaced.contains("api_key = «redacted»"));
+        assert!(!spaced.contains("hunter2SuperSecret"));
+
+        // An auth scheme stays visible, the credential after it does not.
+        let auth = redact_secrets("Authorization: Bearer abcdefGHIJKL0123456789");
+        assert!(auth.contains("Bearer «redacted»"));
+        assert!(!auth.contains("abcdefGHIJKL0123456789"));
+
+        // Credentials embedded in a URL userinfo are removed, host kept.
+        let url = redact_secrets("clone https://alice:s3cr3tTokenValue@git.example.com/repo.git");
+        assert!(url.contains("https://«redacted»@git.example.com/repo.git"));
+        assert!(!url.contains("s3cr3tTokenValue"));
+
+        // Ordinary prose that merely mentions a hint word is left alone.
+        let prose = redact_secrets("the password is too weak to keep");
+        assert_eq!(prose, "the password is too weak to keep");
+    }
+
+    #[test]
+    fn session_scope_governs_stored_sessions() {
+        let mut s = Session {
+            id: "h1:t1".to_string(),
+            host_id: "h1".to_string(),
+            terminal_address: "t1".to_string(),
+            run_id: Some("A2A-US-011-6071".to_string()),
+            us: Some("A2A-US-011".to_string()),
+            role: None,
+            engine: None,
+            model: None,
+            state: SessionState::Exited,
+            last_seen_at_ms: 1,
+            exit_reason: None,
+            generation: 1,
+            worktree: None,
+            synthetic_command: None,
+        };
+        assert!(session_in_scope(Some("A2A-US-011"), &s));
+        // Scope narrowed to another user story drops the stored session.
+        assert!(!session_in_scope(Some("A2A-US-010"), &s));
+        // Scope removed authorizes nothing, even for a known session.
+        assert!(!session_in_scope(None, &s));
+        s.us = None;
+        s.run_id = None;
+        assert!(!session_in_scope(Some("A2A-US-011"), &s));
     }
 
     #[test]

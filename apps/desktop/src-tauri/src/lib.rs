@@ -492,13 +492,6 @@ async fn update_host(
 }
 
 #[tauri::command]
-async fn delete_host(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
-    client::delete_host(&state.client, &state.base, &id)
-        .await
-        .map_err(to_message)
-}
-
-#[tauri::command]
 async fn test_host(state: State<'_, DesktopState>, id: String) -> Result<HostView, String> {
     client::test_host(&state.client, &state.base, &id)
         .await
@@ -516,12 +509,25 @@ async fn host_sessions(
 }
 
 #[tauri::command]
+async fn list_sessions(state: State<'_, DesktopState>) -> Result<Vec<ExecSession>, String> {
+    client::list_sessions(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_session(state: State<'_, DesktopState>, id: String) -> Result<ExecSession, String> {
+    client::get_session(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
 async fn session_logs(
     state: State<'_, DesktopState>,
     id: String,
-    lines: u32,
 ) -> Result<SessionLogView, String> {
-    client::session_logs(&state.client, &state.base, &id, lines)
+    client::session_logs(&state.client, &state.base, &id)
         .await
         .map_err(to_message)
 }
@@ -588,9 +594,10 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             get_host,
             create_host,
             update_host,
-            delete_host,
             test_host,
             host_sessions,
+            list_sessions,
+            get_session,
             session_logs
         ])
 }
@@ -1137,11 +1144,31 @@ states:
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, format!("{host_id}:t1"));
 
+        // The cross-host session list and one-session fetch honour the same
+        // scope: only the in-scope terminal is visible.
+        let all: Vec<ExecSession> = serde_json::from_value(body_json(
+            invoke(&webview, "list_sessions", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, format!("{host_id}:t1"));
+        let one: ExecSession = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "get_session",
+                json!({ "id": format!("{host_id}:t1") }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(one.model.as_deref(), None);
+        assert_eq!(one.engine.as_deref(), Some("claude"));
+
         let log: SessionLogView = serde_json::from_value(body_json(
             invoke(
                 &webview,
                 "session_logs",
-                json!({ "id": format!("{host_id}:t1"), "lines": 0 }),
+                json!({ "id": format!("{host_id}:t1") }),
             )
             .unwrap(),
         ))
@@ -1149,11 +1176,19 @@ states:
         assert!(log.text.contains("cargo test running"));
         assert!(!log.text.contains("sk-abcdef0123456789ABCDEF"));
 
-        // The foreign terminal has no session, so its logs cannot be read.
+        // The foreign terminal has no session, so it is refused by both the
+        // one-session fetch and the log read.
+        let refused_get = invoke(
+            &webview,
+            "get_session",
+            json!({ "id": format!("{host_id}:t2") }),
+        )
+        .unwrap_err();
+        assert!(refused_get.to_string().contains("unknown_session"));
         let refused = invoke(
             &webview,
             "session_logs",
-            json!({ "id": format!("{host_id}:t2"), "lines": 0 }),
+            json!({ "id": format!("{host_id}:t2") }),
         )
         .unwrap_err();
         assert!(refused.to_string().contains("unknown_session"));
