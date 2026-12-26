@@ -136,6 +136,8 @@ function tauriStub(fixture) {
               }
             : null;
         }
+        case 'confirm_workspace_folder':
+          return { root: args.path };
         case 'select_workspace_target':
           return {
             root: args.path,

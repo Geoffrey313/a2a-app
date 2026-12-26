@@ -61,6 +61,7 @@ function importOutcome(): ImportOutcome {
 
 function stubGateway(overrides: Partial<OnboardingGateway> = {}): OnboardingGateway {
   return {
+    confirm: vi.fn().mockResolvedValue({ root: '/home/you/ws' }),
     select: vi.fn().mockResolvedValue(selectionInfo(false)),
     preview: vi.fn().mockResolvedValue(importPreview()),
     importWorkspace: vi.fn().mockResolvedValue(importOutcome()),
@@ -180,6 +181,10 @@ describe('OnboardingView', () => {
     await waitFor(() => expect(gateway.preview).toHaveBeenCalled());
     expect(screen.getByText(/version 0 \(migrates on import\)/)).toBeInTheDocument();
     expect(screen.getByText(/resumes at 7/)).toBeInTheDocument();
+    // The stored settings are read back on preview, consultable without a
+    // mutation (the reopen path).
+    await waitFor(() => expect(gateway.readSettings).toHaveBeenCalled());
+    expect(screen.getByTestId('stored-settings')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Import workspace' }));
     await waitFor(() => expect(screen.getByText('Workspace ready')).toBeInTheDocument());

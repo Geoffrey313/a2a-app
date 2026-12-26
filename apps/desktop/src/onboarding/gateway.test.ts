@@ -12,6 +12,13 @@ beforeEach(() => {
 });
 
 describe('onboarding ipcGateway', () => {
+  it('maps confirm to the native confirmation command with its path', async () => {
+    await ipcGateway.confirm('/home/you/ws');
+    expect(h.invoke).toHaveBeenCalledWith('confirm_workspace_folder', {
+      path: '/home/you/ws',
+    });
+  });
+
   it('maps select to the native selection command with its path, mode and config', async () => {
     await ipcGateway.select('/home/you/ws', 'create');
     expect(h.invoke).toHaveBeenCalledWith('select_workspace_target', {

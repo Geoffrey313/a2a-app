@@ -55,7 +55,12 @@ export function useOnboarding(gateway: OnboardingGateway): UseOnboarding {
 
   const select = useCallback(
     async (path: string, mode: SelectionMode, configPath?: string) => {
-      const info = await run(() => gateway.select(path, mode, configPath));
+      // The folder is confirmed natively before it is selected; a failed
+      // confirmation leaves no selection to act on.
+      const info = await run(async () => {
+        await gateway.confirm(path);
+        return gateway.select(path, mode, configPath);
+      });
       // A fresh selection, or a failed one, invalidates any earlier target and
       // its results: a stale selection must never drive a later create/import.
       setSelection(info);
@@ -68,17 +73,9 @@ export function useOnboarding(gateway: OnboardingGateway): UseOnboarding {
     [gateway, run],
   );
 
-  const runPreview = useCallback(async () => {
-    const result = await run(() => gateway.preview());
-    if (result) {
-      setPreview(result);
-    }
-    return result;
-  }, [gateway, run]);
-
-  // After a successful create or import, read the persisted settings back, so
-  // the review and reopening show the stored choices. A failed read-back is not
-  // fatal to the create/import that succeeded.
+  // Read the persisted settings back, so a reopened workspace and the review
+  // show the stored choices. A failed read-back is not fatal to the operation
+  // that triggered it.
   const loadSettings = useCallback(async () => {
     try {
       setSettings(await gateway.readSettings());
@@ -86,6 +83,17 @@ export function useOnboarding(gateway: OnboardingGateway): UseOnboarding {
       setSettings(null);
     }
   }, [gateway]);
+
+  const runPreview = useCallback(async () => {
+    const result = await run(() => gateway.preview());
+    if (result) {
+      setPreview(result);
+      // Previewing an existing workspace makes its stored settings consultable
+      // on reopen, without any migration or mutation.
+      await loadSettings();
+    }
+    return result;
+  }, [gateway, run, loadSettings]);
 
   const runImport = useCallback(async () => {
     const result = await run(() => gateway.importWorkspace());

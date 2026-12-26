@@ -229,6 +229,27 @@ fn resolve_absolute(candidate: &Path) -> Result<PathBuf, OnboardingError> {
             candidate.display()
         )));
     }
+    // A symbolic link at the path itself, including a dangling one whose target
+    // `canonicalize` would not follow, is resolved to its target and confined,
+    // so a link planted at a state file cannot redirect a write outside.
+    if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(candidate).map_err(|e| {
+                OnboardingError::InvalidPath(format!("{}: {e}", candidate.display()))
+            })?;
+            let target = if target.is_absolute() {
+                target
+            } else {
+                candidate
+                    .parent()
+                    .ok_or_else(|| {
+                        OnboardingError::InvalidPath(format!("{}", candidate.display()))
+                    })?
+                    .join(target)
+            };
+            return resolve_absolute(&target);
+        }
+    }
     let mut ancestor = candidate;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let canon_existing = loop {
@@ -316,44 +337,54 @@ struct JournalState {
 /// Inspect the journal at `journal_path` without modifying it.
 ///
 /// Reads the raw bytes (never opening the locked, self-repairing event log, so
-/// nothing is written) and distinguishes two things the daemon treats
-/// differently: the last sequence number that merely appears in the file, and
-/// whether the whole history is a contiguous, consistent one the daemon could
-/// replay on open. A trailing partial line, a line that does not parse, or a
-/// history the engine rejects all leave `resume_verified` false.
+/// nothing is written) and mirrors the daemon's recovery rules exactly, so the
+/// verdict matches what opening the workspace would do:
+///
+/// - Only newline-terminated lines are complete records. Bytes after the last
+///   newline are a partial trailing line the daemon truncates on open, so they
+///   never block a resume.
+/// - A zero-length line (a blank line) is skipped, as the daemon skips it.
+/// - A complete, non-empty line that does not parse (whitespace-only included)
+///   is a record the daemon rejects: the history is not openable, so the resume
+///   is not verified.
+///
+/// `last_cursor` reports the last sequence number that appears, verified or
+/// not; `resume_verified` is true only when every complete record parses, the
+/// engine replays them, and the history contains a started flow.
 fn analyze_journal(journal_path: &Path) -> JournalState {
-    let unverified = |has: bool, last: Option<u64>| JournalState {
-        has_started_flow: has,
-        last_cursor: last,
-        resume_verified: false,
-    };
     let Ok(bytes) = std::fs::read(journal_path) else {
-        return unverified(false, None);
+        return JournalState {
+            has_started_flow: false,
+            last_cursor: None,
+            resume_verified: false,
+        };
     };
-    let text = String::from_utf8_lossy(&bytes);
+    let complete_end = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
     let mut events = Vec::new();
     let mut last = None;
-    let mut clean = bytes.is_empty() || bytes.ends_with(b"\n");
-    for line in text.lines() {
-        let line = line.trim();
+    let mut parse_ok = true;
+    for line in bytes[..complete_end].split(|b| *b == b'\n') {
         if line.is_empty() {
             continue;
         }
-        match serde_json::from_str::<crate::workflow::Event>(line) {
+        match serde_json::from_slice::<crate::workflow::Event>(line) {
             Ok(ev) => {
                 last = Some(ev.seq);
                 events.push(ev);
             }
-            // A line that does not parse is a damaged record; the history is no
-            // longer a clean one, so a resume cannot be claimed.
-            Err(_) => clean = false,
+            Err(_) => {
+                parse_ok = false;
+                break;
+            }
         }
     }
     let has_started_flow = last.is_some();
-    // The daemon replays the history on open and refuses an inconsistent one;
-    // mirror that check so a verified resume means the same thing here.
     let resume_verified =
-        clean && has_started_flow && crate::workflow::Engine::replay(&events).is_ok();
+        parse_ok && has_started_flow && crate::workflow::Engine::replay(&events).is_ok();
     JournalState {
         has_started_flow,
         last_cursor: last,
@@ -523,7 +554,7 @@ pub fn create_workspace(
     config::validate(&cfg)?;
     config::create_new(&config_path, &cfg)?;
 
-    let project = persist_first_project(&root, &data_dir, &draft.first_project)?;
+    let project = persist_first_project(auth, &root, &data_dir, &draft.first_project)?;
     Ok(CreateOutcome {
         config_path,
         data_dir,
@@ -533,12 +564,17 @@ pub fn create_workspace(
 
 /// Persist the first project through the project registry, reusing its
 /// validation of the repository, base branch, scope and host permission.
+///
+/// The project store file is confined before the store opens, so a symlink
+/// planted at `projects.json` cannot redirect the write outside the workspace.
 fn persist_first_project(
+    auth: &AuthorizedWorkspace,
     root: &Path,
     data_dir: &Path,
     draft: &FirstProjectDraft,
 ) -> Result<Project, OnboardingError> {
     std::fs::create_dir_all(data_dir).map_err(ConfigError::Io)?;
+    auth.authorize_path(&data_dir.join(PROJECTS_FILE))?;
     let host = HostPolicy {
         allowed_root: Some(root.to_path_buf()),
         worktrees_root: Some(root.join("worktrees")),
@@ -672,6 +708,33 @@ mod tests {
     }
 
     #[test]
+    fn create_refuses_a_project_store_symlink_escaping_the_root() {
+        let root = scratch();
+        let outside = scratch();
+        init_repo(&root.join("repo"));
+        let data_dir = derived_data_dir(&root);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // A link planted at the project store points outside the workspace; its
+        // target does not exist yet, so only a symlink-aware check catches it.
+        std::os::unix::fs::symlink(outside.join("projects.json"), data_dir.join(PROJECTS_FILE))
+            .unwrap();
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        let draft = sample_draft(&root.join("repo"));
+
+        let outcome = create_workspace(&auth, &draft, &data_dir);
+        assert!(
+            matches!(outcome, Err(OnboardingError::OutsideWorkspace)),
+            "the escaping project store must be refused, got {outcome:?}"
+        );
+        assert!(
+            !outside.join("projects.json").exists(),
+            "nothing was written through the escaping link"
+        );
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
     fn remote_choice_is_recorded_and_read_back() {
         let root = scratch();
         init_repo(&root.join("repo"));
@@ -723,24 +786,30 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    #[test]
-    fn preview_distinguishes_an_observed_cursor_from_a_verified_resume() {
-        let root = scratch();
+    fn current_config(root: &Path) -> PathBuf {
         let config_path = root.join("config.yaml");
         std::fs::write(
             &config_path,
             b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n",
         )
         .unwrap();
+        config_path
+    }
+
+    #[test]
+    fn preview_distinguishes_an_observed_cursor_from_a_verified_resume() {
+        let root = scratch();
+        let config_path = current_config(&root);
         let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
 
-        // A valid history followed by a torn trailing record: the cursor is
-        // still observed, but the journal is not one the daemon would resume.
+        // A valid record followed by a complete record the daemon cannot parse:
+        // the cursor is still observed, but the daemon would refuse to open the
+        // journal, so the resume is not verified.
         let data_dir = root.join("state");
         let cursor = seed_flow(&data_dir, &[Command::Start]);
         let journal = data_dir.join(crate::event_log::JOURNAL_FILE);
         let mut bytes = std::fs::read(&journal).unwrap();
-        bytes.extend_from_slice(b"{\"schema_version\":1,\"seq\":2");
+        bytes.extend_from_slice(b"not-json\n");
         std::fs::write(&journal, &bytes).unwrap();
 
         let preview = preview_import(&auth, &config_path, &data_dir).unwrap();
@@ -748,7 +817,55 @@ mod tests {
         assert_eq!(preview.last_cursor, Some(cursor));
         assert!(
             !preview.resume_verified,
-            "a torn trailing record is not a verified resume"
+            "a complete unparseable record is not a verified resume"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn preview_treats_a_repairable_trailing_partial_as_resumable() {
+        let root = scratch();
+        let config_path = current_config(&root);
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+
+        // A clean history with a torn trailing record and no newline: the daemon
+        // truncates that partial line on open and resumes the complete prefix,
+        // so the preview must report the same resumable verdict.
+        let data_dir = root.join("state");
+        let cursor = seed_flow(&data_dir, &[Command::Start, Command::Pause]);
+        let journal = data_dir.join(crate::event_log::JOURNAL_FILE);
+        let mut bytes = std::fs::read(&journal).unwrap();
+        bytes.extend_from_slice(b"{\"schema_version\":1,\"seq\":3");
+        std::fs::write(&journal, &bytes).unwrap();
+
+        let preview = preview_import(&auth, &config_path, &data_dir).unwrap();
+        assert_eq!(preview.last_cursor, Some(cursor));
+        assert!(
+            preview.resume_verified,
+            "a repairable trailing partial still resumes, as the daemon does"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn preview_refuses_a_whitespace_only_record_like_the_daemon() {
+        let root = scratch();
+        let config_path = current_config(&root);
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+
+        // A complete, non-empty whitespace line is a record the daemon's parser
+        // rejects; the preview must not silently skip it and claim a resume.
+        let data_dir = root.join("state");
+        seed_flow(&data_dir, &[Command::Start]);
+        let journal = data_dir.join(crate::event_log::JOURNAL_FILE);
+        let mut bytes = std::fs::read(&journal).unwrap();
+        bytes.extend_from_slice(b"   \n");
+        std::fs::write(&journal, &bytes).unwrap();
+
+        let preview = preview_import(&auth, &config_path, &data_dir).unwrap();
+        assert!(
+            !preview.resume_verified,
+            "a whitespace-only record is rejected by the daemon, so it is not resumable"
         );
         std::fs::remove_dir_all(&root).ok();
     }

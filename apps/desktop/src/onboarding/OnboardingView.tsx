@@ -3,7 +3,8 @@ import { Check, FolderGit2 } from 'lucide-react';
 import { Badge, Button, Card, Input, Select } from '../primitives';
 import type { OnboardingGateway } from './gateway';
 import { useOnboarding } from './useOnboarding';
-import type { SelectionMode, WorkspaceDraft } from './types';
+import { buildOpenCommand } from './openCommand';
+import type { SelectionMode, WorkspaceDraft, WorkspaceSettings } from './types';
 import styles from './OnboardingView.module.css';
 
 const STEPS = ['Workspace', 'Execution', 'Providers', 'Project', 'Review'] as const;
@@ -143,30 +144,12 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
             )}
           </dl>
 
-          {onb.settings && (
-            <>
-              <h3 className={styles.subhead}>Stored settings</h3>
-              <dl className={styles.summary}>
-                <Row label="Implementer" value={onb.settings.implementer ?? '(default)'} />
-                <Row label="Auditor" value={onb.settings.auditor ?? '(default)'} />
-                <Row label="Spec provider" value={onb.settings.spec_provider ?? '(default)'} />
-                <Row label="Tracker" value={onb.settings.tracker ?? '(default)'} />
-                <Row
-                  label="Execution"
-                  value={
-                    onb.settings.execution?.kind === 'remote'
-                      ? `Remote · ${onb.settings.execution.host}`
-                      : 'Local'
-                  }
-                />
-              </dl>
-            </>
-          )}
+          {onb.settings && <StoredSettings settings={onb.settings} />}
 
           <h3 className={styles.subhead}>Open the workspace</h3>
           <p className={styles.sub}>Start the daemon with these aligned, then point the app at it:</p>
           <pre className={styles.command} data-testid="open-command">
-            A2A_CONFIG=&quot;{configOut}&quot; A2AD_DATA_DIR=&quot;{dataOut}&quot; a2ad
+            {buildOpenCommand(configOut, dataOut)}
           </pre>
         </Card>
       </section>
@@ -307,7 +290,7 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
     const preview = onb.preview;
     return (
       <div className={styles.importPanel}>
-        {preview ? (
+        {preview && (
           <dl className={styles.summary}>
             <Row label="Configuration" value={selection.config_path} mono />
             <Row label="State directory" value={preview.data_dir} mono />
@@ -332,7 +315,9 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
             />
             <Row label="Preserved sections" value={preview.preserved_sections.join(', ') || '(none)'} />
           </dl>
-        ) : (
+        )}
+        {preview && onb.settings && <StoredSettings settings={onb.settings} />}
+        {!preview && (
           <Button variant="default" onClick={() => void onb.runPreview()} loading={onb.busy}>
             Preview installation
           </Button>
@@ -422,6 +407,28 @@ export function OnboardingView({ gateway }: OnboardingViewProps) {
       </dl>
     );
   }
+}
+
+function StoredSettings({ settings }: { settings: WorkspaceSettings }) {
+  return (
+    <div data-testid="stored-settings">
+      <h3 className={styles.subhead}>Stored settings</h3>
+      <dl className={styles.summary}>
+        <Row label="Implementer" value={settings.implementer ?? '(default)'} />
+        <Row label="Auditor" value={settings.auditor ?? '(default)'} />
+        <Row label="Spec provider" value={settings.spec_provider ?? '(default)'} />
+        <Row label="Tracker" value={settings.tracker ?? '(default)'} />
+        <Row
+          label="Execution"
+          value={
+            settings.execution?.kind === 'remote'
+              ? `Remote · ${settings.execution.host}`
+              : 'Local'
+          }
+        />
+      </dl>
+    </div>
+  );
 }
 
 function Row({ label, value, mono }: { label: string; value: string; mono?: boolean }) {

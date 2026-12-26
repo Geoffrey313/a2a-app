@@ -51,6 +51,10 @@ pub struct DesktopState {
     /// operations derive their paths from here, never from a WebView argument,
     /// so the WebView cannot name an arbitrary path to read or write.
     selection: Mutex<Option<WorkspaceSelection>>,
+    /// The folder the operator confirmed natively, canonicalized. A selection is
+    /// recorded or read only after the folder is confirmed here, so a path is
+    /// never memorized or read without a confirmation step in the native layer.
+    confirmed: Mutex<Option<PathBuf>>,
 }
 
 impl DesktopState {
@@ -61,6 +65,7 @@ impl DesktopState {
             client: local_client(),
             base,
             selection: Mutex::new(None),
+            confirmed: Mutex::new(None),
         })
     }
 }
@@ -100,6 +105,7 @@ struct SelectionInfo {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum OnboardingIpcError {
     NoSelection,
+    NotConfirmed,
     AlreadyExists,
     OutsideWorkspace,
     InvalidPath { message: String },
@@ -132,8 +138,8 @@ impl From<OnboardingError> for OnboardingIpcError {
 fn resolve_import_data_dir(
     root: &Path,
     config_path: &Path,
+    override_dir: Option<String>,
 ) -> Result<(PathBuf, Option<PathBuf>), OnboardingIpcError> {
-    let override_dir = std::env::var("A2AD_DATA_DIR").ok();
     let env = EnvInputs {
         addr: None,
         data_dir: override_dir.clone(),
@@ -162,12 +168,36 @@ fn authorize(selection: &WorkspaceSelection) -> Result<AuthorizedWorkspace, Onbo
         .map_err(OnboardingIpcError::from)
 }
 
+/// What `confirm_workspace_folder` reports back once a folder is confirmed.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ConfirmedFolder {
+    root: PathBuf,
+}
+
+/// Confirm a workspace folder in the native layer before it can be selected.
+///
+/// This is the confirmation step the WebView cannot skip: in production it is
+/// driven by the operator's explicit action (the OS folder picker when one is
+/// available, otherwise a typed path confirmed in the wizard), and it records
+/// the canonical folder so a later `select_workspace_target` can act only on a
+/// folder confirmed here. The folder must be an existing directory.
+#[tauri::command]
+fn confirm_workspace_folder(
+    state: State<'_, DesktopState>,
+    path: String,
+) -> Result<ConfirmedFolder, OnboardingIpcError> {
+    let auth = AuthorizedWorkspace::authorize(Path::new(&path), None)?;
+    let root = auth.root().to_path_buf();
+    *state.confirmed.lock().unwrap() = Some(root.clone());
+    Ok(ConfirmedFolder { root })
+}
+
 /// Record the operator's native workspace selection, deriving every path from
-/// it now. The folder (and, for import, an optional configuration path within
-/// it) comes from the native selection; the stored selection, not a later
-/// WebView argument, drives all onboarding file access. For import the
-/// configuration path is confined to the root before its data directory is
-/// resolved, so the resolver never reads a file outside the selection.
+/// it now. The folder must have been confirmed natively by
+/// `confirm_workspace_folder` first; the stored selection, not a later WebView
+/// argument, drives all onboarding file access. For import the configuration
+/// path is confined to the root before its data directory is resolved, so the
+/// resolver never reads a file outside the selection.
 #[tauri::command]
 fn select_workspace_target(
     state: State<'_, DesktopState>,
@@ -179,6 +209,12 @@ fn select_workspace_target(
     // is read, so a non-existent or non-directory selection is refused here.
     let auth = AuthorizedWorkspace::authorize(Path::new(&path), None)?;
     let root = auth.root().to_path_buf();
+    // The folder must have been confirmed natively; a selection is never
+    // memorized or read from a path that did not pass the confirmation step.
+    match state.confirmed.lock().unwrap().as_deref() {
+        Some(confirmed) if confirmed == root => {}
+        _ => return Err(OnboardingIpcError::NotConfirmed),
+    }
     let (config_path, data_dir, approved_state_dir) = match mode {
         SelectionMode::Create => {
             let config_path = root.join(".a2a").join("config.yaml");
@@ -192,7 +228,10 @@ fn select_workspace_target(
             // Confine the configuration path to the root before the resolver
             // reads it.
             let chosen = auth.authorize_path(&chosen)?;
-            let (data_dir, approved) = resolve_import_data_dir(&root, &chosen)?;
+            // The override comes from the operator's environment (the daemon's
+            // `A2AD_DATA_DIR`), never from the WebView.
+            let override_dir = std::env::var("A2AD_DATA_DIR").ok();
+            let (data_dir, approved) = resolve_import_data_dir(&root, &chosen, override_dir)?;
             (chosen, data_dir, approved)
         }
     };
@@ -726,6 +765,7 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             delete_project,
             validate_project,
             project_launch_intent,
+            confirm_workspace_folder,
             add_worktree,
             remove_worktree,
             select_workspace_target,
@@ -828,6 +868,7 @@ mod tests {
                 client: local_client(),
                 base: base.clone(),
                 selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -932,6 +973,7 @@ mod tests {
                 client: local_client(),
                 base: base.clone(),
                 selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -999,6 +1041,7 @@ mod tests {
                 client: local_client(),
                 base: base.clone(),
                 selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1059,6 +1102,7 @@ mod tests {
                 client: local_client(),
                 base: base.clone(),
                 selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1143,6 +1187,7 @@ states:
                 client: local_client(),
                 base: base.clone(),
                 selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1222,6 +1267,7 @@ states:
                 client: local_client(),
                 base: DEFAULT_BASE.to_string(),
                 selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1239,7 +1285,24 @@ states:
         let err = invoke(&webview, "preview_workspace_import", json!({})).unwrap_err();
         assert_eq!(err["kind"], "no_selection");
 
-        // Selecting the root for creation reports no existing config.
+        // Selecting a folder that was not confirmed natively is refused before
+        // anything about it is memorized or read.
+        let refused = invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": root.to_string_lossy(), "mode": "create" }),
+        )
+        .unwrap_err();
+        assert_eq!(refused["kind"], "not_confirmed");
+
+        // Confirming the folder natively, then selecting it for creation,
+        // reports no existing config.
+        invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": root.to_string_lossy() }),
+        )
+        .unwrap();
         let info: SelectionInfo = serde_json::from_value(body_json(
             invoke(
                 &webview,
@@ -1311,13 +1374,14 @@ states:
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn onboarding_ipc_create_opens_in_daemon_and_import_resumes() {
         use a2a_core::event_log::{EventStore, FileEventLog};
-        use a2a_core::workflow::{Command, Engine};
+        use a2a_core::workflow::{Command, Engine, FlowState};
 
         let app = configure(mock_builder())
             .manage(DesktopState {
                 client: local_client(),
                 base: DEFAULT_BASE.to_string(),
                 selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1331,6 +1395,12 @@ states:
         let root = root.canonicalize().unwrap();
         init_repo(&root.join("repo"));
         let repo = root.join("repo").to_string_lossy().to_string();
+        invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": root.to_string_lossy() }),
+        )
+        .unwrap();
         invoke(
             &webview,
             "select_workspace_target",
@@ -1417,6 +1487,12 @@ states:
 
         invoke(
             &webview,
+            "confirm_workspace_folder",
+            json!({ "path": ws.to_string_lossy() }),
+        )
+        .unwrap();
+        invoke(
+            &webview,
             "select_workspace_target",
             json!({ "path": ws.to_string_lossy(), "mode": "import" }),
         )
@@ -1429,17 +1505,31 @@ states:
         // The import does not rewrite the journal.
         assert_eq!(std::fs::read(&journal).unwrap(), before);
 
-        let resume_base = spawn_daemon_on(DaemonConfig {
-            addr: "127.0.0.1:0".parse().unwrap(),
-            data_dir: outcome.data_dir.clone(),
-            allowed_root: Some(ws.clone()),
-            worktrees_root: Some(ws.join("worktrees")),
-        })
-        .await;
+        // Open the daemon the way the operator would: resolve the daemon
+        // configuration from the imported config itself, so the resume proves
+        // the same paths the resolver yields are the ones that open.
+        let resolved = DaemonConfig::resolve(
+            EnvInputs {
+                addr: Some("127.0.0.1:0".into()),
+                data_dir: None,
+                config_path: None,
+            },
+            &outcome.config_path,
+            &outcome.data_dir,
+        )
+        .unwrap();
+        assert_eq!(resolved.data_dir, outcome.data_dir);
+        assert_eq!(resolved.allowed_root.as_deref(), Some(ws.as_path()));
+        let resume_base = spawn_daemon_on(resolved).await;
         let view = client::get_state(&local_client(), &resume_base)
             .await
             .unwrap();
         assert_eq!(view.cursor, seeded_cursor, "the preserved cursor resumes");
+        assert_eq!(
+            view.state,
+            FlowState::Paused,
+            "the paused flow resumes in its paused state"
+        );
         let events = client::events_since(&local_client(), &resume_base, 0)
             .await
             .unwrap();
@@ -1447,6 +1537,159 @@ states:
 
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    // The effective data directory of an import honors an external
+    // `A2AD_DATA_DIR` the operator set, and authorizes that one directory even
+    // outside the root; with no override it stays inside the root, unapproved.
+    #[test]
+    fn import_data_dir_honors_and_authorizes_an_external_override() {
+        let root = std::env::temp_dir().join(format!("a2a-onb-ovr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let config_path = root.join(".a2a").join("config.yaml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "version: 1\nworkspace:\n  root: {root}\n  worktrees: {root}/worktrees\n  a2a: {root}/.a2a\n  workflows: {root}/.a2a/workflows\n",
+                root = root.display()
+            ),
+        )
+        .unwrap();
+
+        let external = std::env::temp_dir().join(format!("a2a-onb-ext-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&external).unwrap();
+        let external = external.canonicalize().unwrap();
+        let (data_dir, approved) = resolve_import_data_dir(
+            &root,
+            &config_path,
+            Some(external.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(data_dir, external, "the operator override is honored");
+        assert_eq!(
+            approved.as_deref(),
+            Some(external.as_path()),
+            "the external override directory is the one authorized"
+        );
+
+        let (within, approved_none) = resolve_import_data_dir(&root, &config_path, None).unwrap();
+        assert!(
+            within.starts_with(&root),
+            "with no override the data directory stays within the root"
+        );
+        assert!(
+            approved_none.is_none(),
+            "no external directory is authorized without an override"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&external).ok();
+    }
+
+    // CA-02 with migration: a legacy installation with a started flow, imported
+    // through the command, migrates its configuration with a backup while
+    // leaving the journal untouched, and a daemon opened on the resolved,
+    // migrated configuration resumes the preserved state and cursor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboarding_ipc_import_migrates_then_resumes() {
+        use a2a_core::event_log::{EventStore, FileEventLog};
+        use a2a_core::workflow::{Command, Engine, FlowState};
+
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: DEFAULT_BASE.to_string(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let ws = std::env::temp_dir().join(format!("a2a-onb-migr-{}", uuid::Uuid::new_v4()));
+        let a2a = ws.join(".a2a");
+        let data_dir = a2a.join("daemon-state");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let a2a = ws.join(".a2a");
+        let data_dir = a2a.join("daemon-state");
+        // A legacy document with no version: import must migrate it.
+        std::fs::write(
+            a2a.join("config.yaml"),
+            format!(
+                "workspace:\n  root: {ws}\n  worktrees: {ws}/worktrees\n  a2a: {a2a}\n  workflows: {a2a}/workflows\n",
+                ws = ws.display(),
+                a2a = a2a.display()
+            ),
+        )
+        .unwrap();
+        let mut engine = Engine::new();
+        let opened = FileEventLog::open(&data_dir).unwrap();
+        let seeded_cursor = {
+            let mut cursor = 0;
+            for command in [Command::Start, Command::Pause] {
+                let event = engine.prepare(command, 0).unwrap();
+                opened.log.append(&event).unwrap();
+                engine.commit(&event).unwrap();
+                cursor = event.seq;
+            }
+            cursor
+        };
+        drop(opened);
+        let journal = data_dir.join("events.jsonl");
+        let before = std::fs::read(&journal).unwrap();
+
+        invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": ws.to_string_lossy() }),
+        )
+        .unwrap();
+        invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": ws.to_string_lossy(), "mode": "import" }),
+        )
+        .unwrap();
+        let outcome: ImportOutcome = serde_json::from_value(body_json(
+            invoke(&webview, "import_workspace", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert!(outcome.migrated, "a legacy config is migrated on import");
+        let backup = outcome.backup_path.expect("migration keeps a backup");
+        assert!(std::path::Path::new(&backup).is_file());
+        // The migration rewrites the configuration, not the journal.
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+
+        let resolved = DaemonConfig::resolve(
+            EnvInputs {
+                addr: Some("127.0.0.1:0".into()),
+                data_dir: None,
+                config_path: None,
+            },
+            &outcome.config_path,
+            &outcome.data_dir,
+        )
+        .unwrap();
+        let resume_base = spawn_daemon_on(resolved).await;
+        let view = client::get_state(&local_client(), &resume_base)
+            .await
+            .unwrap();
+        assert_eq!(
+            view.cursor, seeded_cursor,
+            "the cursor resumes after migration"
+        );
+        assert_eq!(
+            view.state,
+            FlowState::Paused,
+            "the paused state is preserved"
+        );
+
         std::fs::remove_dir_all(&ws).ok();
     }
 }

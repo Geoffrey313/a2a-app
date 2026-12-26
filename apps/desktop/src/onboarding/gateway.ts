@@ -19,7 +19,12 @@ import type {
 
 export { describeError };
 
+export interface ConfirmedFolder {
+  root: string;
+}
+
 export interface OnboardingGateway {
+  confirm(path: string): Promise<ConfirmedFolder>;
   select(path: string, mode: SelectionMode, configPath?: string): Promise<SelectionInfo>;
   preview(): Promise<ImportPreview>;
   importWorkspace(): Promise<ImportOutcome>;
@@ -28,6 +33,7 @@ export interface OnboardingGateway {
 }
 
 export const ipcGateway: OnboardingGateway = {
+  confirm: (path) => invoke<ConfirmedFolder>('confirm_workspace_folder', { path }),
   select: (path, mode, configPath) =>
     invoke<SelectionInfo>('select_workspace_target', { path, mode, configPath }),
   preview: () => invoke<ImportPreview>('preview_workspace_import'),
