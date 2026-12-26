@@ -216,9 +216,14 @@ impl TicketsStore {
     }
 }
 
-/// Trim a supplied flow id, treating an empty or blank value as "detached".
+/// Canonicalise a supplied flow id: trim surrounding whitespace and treat an
+/// empty or blank value as "detached". Storing the trimmed form keeps the id
+/// identical to the one the daemon validates and lists by, so a padded value
+/// can never be persisted in a shape the exact-match filter cannot find.
 fn normalize_run_id(run_id: Option<String>) -> Option<String> {
-    run_id.filter(|r| !r.trim().is_empty())
+    run_id
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
 }
 
 /// Load and validate a stored document, rejecting an inconsistent graph on

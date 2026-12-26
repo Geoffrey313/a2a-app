@@ -678,7 +678,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     }
     case 'create_ticket': {
       const input = args?.input as TicketInput;
-      const runId = input.run_id && input.run_id.trim() !== '' ? input.run_id : null;
+      const runId = input.run_id && input.run_id.trim() !== '' ? input.run_id.trim() : null;
       if (runId && runId !== PREVIEW_FLOW_ID) return Promise.reject(new Error('unknown_flow'));
       const created: Ticket = {
         id: `preview-${Math.random().toString(36).slice(2, 8)}`,
@@ -707,7 +707,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         patch.run_id === undefined
           ? current.run_id
           : patch.run_id && patch.run_id.trim() !== ''
-            ? patch.run_id
+            ? patch.run_id.trim()
             : null;
       if (nextRunId && nextRunId !== PREVIEW_FLOW_ID) {
         return Promise.reject(new Error('unknown_flow'));

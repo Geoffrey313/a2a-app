@@ -78,27 +78,49 @@ export function TicketsScreen() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
+  // A failed scoped read keeps the last confirmed scope and reports here, so the
+  // selector never shows a scope whose rows did not load.
+  const [scopeError, setScopeError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Mutations of a ticket run one at a time on this chain, so a slower response
   // can never arrive after a later one and overwrite a confirmed state.
   const mutationChain = useRef<Promise<unknown>>(Promise.resolve());
+  // Reserves the create submission from the first click until it completes, so a
+  // double click while an earlier mutation is pending cannot create twice.
+  const creatingRef = useRef(false);
   const catalogRef = useRef<Ticket[]>([]);
   const scopeRef = useRef<Scope>('all');
   const flowIdRef = useRef<string | null>(null);
 
-  // Load the catalog and, in flow scope, the flow's own tickets by asking the
-  // daemon for that subset (a real consultation by flow, not a local filter).
-  const reload = useCallback(async (scopeArg: Scope) => {
+  // Fetch the full catalog and, in flow scope, the flow's own tickets by asking
+  // the daemon for that subset (a real consultation by flow, not a local filter).
+  const load = useCallback(async (scopeArg: Scope) => {
     const full = await listTickets();
-    catalogRef.current = full;
-    setCatalog(full);
-    if (scopeArg === 'flow' && flowIdRef.current) {
-      setRows(await listTickets(flowIdRef.current));
-    } else {
-      setRows(full);
-    }
+    const view = scopeArg === 'flow' && flowIdRef.current ? await listTickets(flowIdRef.current) : full;
+    return { full, view };
   }, []);
+
+  // Commit a scope and its rows together, only after both reads succeeded.
+  const publish = useCallback((scopeArg: Scope, full: Ticket[], view: Ticket[]) => {
+    catalogRef.current = full;
+    scopeRef.current = scopeArg;
+    setCatalog(full);
+    setRows(view);
+    setScope(scopeArg);
+    setScopeError(null);
+  }, []);
+
+  // Re-read the confirmed scope after a mutation. A failed read keeps the last
+  // confirmed view and surfaces the error rather than leaving a stale filter.
+  const resync = useCallback(async () => {
+    try {
+      const { full, view } = await load(scopeRef.current);
+      publish(scopeRef.current, full, view);
+    } catch (e) {
+      setScopeError(describeError(e));
+    }
+  }, [load, publish]);
 
   const enqueue = useCallback((task: () => Promise<void>) => {
     const next = mutationChain.current.then(() => task());
@@ -121,8 +143,11 @@ export function TicketsScreen() {
         } catch {
           /* attach and flow scope stay unavailable */
         }
-        await reload('all');
-        if (active) setSelectedId((cur) => cur ?? catalogRef.current[0]?.id ?? null);
+        const { full, view } = await load('all');
+        if (active) {
+          publish('all', full, view);
+          setSelectedId((cur) => cur ?? full[0]?.id ?? null);
+        }
       } catch (e) {
         if (active) setLoadError(describeError(e));
       } finally {
@@ -132,7 +157,7 @@ export function TicketsScreen() {
     return () => {
       active = false;
     };
-  }, [enqueue, reload]);
+  }, [enqueue, load, publish]);
 
   const selected = useMemo(
     () => catalog.find((t) => t.id === selectedId) ?? null,
@@ -154,16 +179,27 @@ export function TicketsScreen() {
 
   const changeScope = useCallback(
     (next: Scope) => {
-      scopeRef.current = next;
-      setScope(next);
-      void enqueue(() => reload(next));
+      // The selector stays on the confirmed scope until the new scope's rows
+      // load; a failed read reports and leaves the previous scope in place.
+      void enqueue(async () => {
+        try {
+          const { full, view } = await load(next);
+          publish(next, full, view);
+        } catch (e) {
+          setScopeError(describeError(e));
+        }
+      });
     },
-    [enqueue, reload],
+    [enqueue, load, publish],
   );
 
   const create = useCallback(() => {
+    // Reserve the submission synchronously on the first click, so a second
+    // click while the create is queued or in flight is ignored.
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    setBusy(true);
     void enqueue(async () => {
-      setBusy(true);
       try {
         const input: TicketInput = {
           title: form.title,
@@ -181,12 +217,13 @@ export function TicketsScreen() {
         }
         setSelectedId(created.id);
         setDialogOpen(false);
-        await reload(scopeRef.current);
+        await resync();
       } finally {
+        creatingRef.current = false;
         setBusy(false);
       }
     });
-  }, [enqueue, reload, form]);
+  }, [enqueue, resync, form]);
 
   const changeState = useCallback(
     (id: string, state: TicketState) => {
@@ -194,13 +231,13 @@ export function TicketsScreen() {
         setActionError(null);
         try {
           await updateTicket(id, { state });
-          await reload(scopeRef.current);
+          await resync();
         } catch (e) {
           setActionError({ id, message: describeError(e) });
         }
       });
     },
-    [enqueue, reload],
+    [enqueue, resync],
   );
 
   const toggleDep = useCallback(
@@ -214,7 +251,7 @@ export function TicketsScreen() {
         setActionError(null);
         try {
           await updateTicket(id, { deps: next });
-          await reload(scopeRef.current);
+          await resync();
         } catch (e) {
           // A refused edit (e.g. a cycle) keeps the stored dependencies; surface
           // the daemon's reason against this ticket.
@@ -222,7 +259,7 @@ export function TicketsScreen() {
         }
       });
     },
-    [enqueue, reload],
+    [enqueue, resync],
   );
 
   const toggleAttach = useCallback(
@@ -231,13 +268,13 @@ export function TicketsScreen() {
         setActionError(null);
         try {
           await updateTicket(id, { run_id: attach ? flowIdRef.current : '' });
-          await reload(scopeRef.current);
+          await resync();
         } catch (e) {
           setActionError({ id, message: describeError(e) });
         }
       });
     },
-    [enqueue, reload],
+    [enqueue, resync],
   );
 
   const remove = useCallback(
@@ -247,13 +284,13 @@ export function TicketsScreen() {
         try {
           await deleteTicket(id);
           setSelectedId((cur) => (cur === id ? null : cur));
-          await reload(scopeRef.current);
+          await resync();
         } catch (e) {
           setActionError({ id, message: describeError(e) });
         }
       });
     },
-    [enqueue, reload],
+    [enqueue, resync],
   );
 
   if (loadError) {
@@ -306,6 +343,11 @@ export function TicketsScreen() {
               ]}
               onChange={(e) => changeScope(e.target.value as Scope)}
             />
+          )}
+          {scopeError && (
+            <p role="alert" className={styles.error}>
+              {scopeError}
+            </p>
           )}
           <ul className={styles.list} aria-label="Tickets catalog">
             {rows.length === 0 ? (

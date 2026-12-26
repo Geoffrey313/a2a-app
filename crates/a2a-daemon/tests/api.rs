@@ -1389,5 +1389,24 @@ async fn ca020_flow_attachment_is_restricted_to_the_served_flow() {
     .await
     .unwrap();
     assert!(detached.run_id.is_none());
+
+    // A padded form of the served id is accepted and stored canonically, so the
+    // exact-match flow filter still finds it, now and after a reload.
+    let padded_flow = format!("  {flow_id}  ");
+    let padded = client::create_ticket(
+        &client,
+        &base,
+        &ticket_input("z", vec![], Some(&padded_flow)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(padded.run_id.as_deref(), Some(flow_id.as_str()));
+    assert!(client::list_tickets(&client, &base, Some(&flow_id))
+        .await
+        .unwrap()
+        .iter()
+        .any(|t| t.id == padded.id));
+    let reloaded = TicketsStore::open(&dir).unwrap().list(Some(&flow_id));
+    assert!(reloaded.iter().any(|t| t.id == padded.id));
     std::fs::remove_dir_all(&dir).ok();
 }

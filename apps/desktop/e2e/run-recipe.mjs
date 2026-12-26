@@ -98,7 +98,7 @@ function tauriStub(fixture) {
     };
     return set.some((t) => visit(t.id));
   };
-  const normRun = (v) => (v && String(v).trim() !== '' ? v : null);
+  const normRun = (v) => (v && String(v).trim() !== '' ? String(v).trim() : null);
   window.__TAURI_INTERNALS__ = {
     transformCallback(cb) {
       const id = (nextId += 1);

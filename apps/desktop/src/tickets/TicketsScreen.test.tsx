@@ -14,6 +14,8 @@ const FLOW = 'local';
 let tickets: Ticket[];
 // A hook to delay the next update_ticket response, to exercise overlap.
 let updateGate: Promise<void> | null = null;
+// When set, a flow-filtered list read fails, to exercise a scoped read failure.
+let failFlowList = false;
 
 function seed(
   id: string,
@@ -52,6 +54,7 @@ function hasCycle(set: Ticket[]): boolean {
 beforeEach(() => {
   (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
   updateGate = null;
+  failFlowList = false;
   // Base is attached to the flow; Dependent is unattached and depends on Base.
   tickets = [
     seed('t1', 'Base', [], 'todo', FLOW),
@@ -65,6 +68,7 @@ beforeEach(() => {
         return { state: 'idle', cursor: 0, flow_id: FLOW };
       case 'list_tickets': {
         const runId = (args?.runId as string | null) ?? null;
+        if (runId && failFlowList) throw 'read_failed';
         return runId ? tickets.filter((t) => t.run_id === runId) : tickets.slice();
       }
       case 'get_ticket': {
@@ -237,6 +241,41 @@ describe('TicketsScreen', () => {
         (within(inspector).getByLabelText(`Attach to flow ${FLOW}`) as HTMLInputElement).checked,
       ).toBe(true),
     );
+  });
+
+  it('creates only once when the button is double-clicked during a pending mutation (C020-05)', async () => {
+    renderScreen();
+    const list = await screen.findByLabelText('Tickets catalog');
+    // Hold a prior mutation so the queued create cannot start yet.
+    await userEvent.click(within(list).getByText('Base'));
+    const inspector = await screen.findByLabelText('Inspector');
+    let release!: () => void;
+    updateGate = new Promise<void>((r) => (release = r));
+    fireEvent.change(within(inspector).getByLabelText('State'), { target: { value: 'done' } });
+    // Open the form and double-click Create while the update is pending.
+    await userEvent.click(screen.getByRole('button', { name: 'New ticket' }));
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Once' } });
+    const createBtn = screen.getByRole('button', { name: 'Create' });
+    fireEvent.click(createBtn);
+    fireEvent.click(createBtn);
+    release();
+    await waitFor(() => expect(tickets.some((t) => t.title === 'Once')).toBe(true));
+    const creates = h.invoke.mock.calls.filter(([cmd]) => cmd === 'create_ticket');
+    expect(creates).toHaveLength(1);
+    expect(tickets.filter((t) => t.title === 'Once')).toHaveLength(1);
+  });
+
+  it('keeps the confirmed scope and reports when a flow read fails (C020-06)', async () => {
+    renderScreen();
+    const list = await screen.findByLabelText('Tickets catalog');
+    await within(list).findByText('Dependent');
+    failFlowList = true;
+    fireEvent.change(screen.getByLabelText('Show'), { target: { value: 'flow' } });
+    // The failed read is reported and the previous scope is kept, so the
+    // unattached ticket stays visible rather than lingering under a flow filter.
+    expect(await screen.findByRole('alert')).toHaveTextContent('read_failed');
+    expect((screen.getByLabelText('Show') as HTMLSelectElement).value).toBe('all');
+    expect(within(list).getByText('Dependent')).toBeInTheDocument();
   });
 
   it('has no accessibility violations', async () => {
