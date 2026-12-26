@@ -15,17 +15,20 @@
 use std::collections::BTreeSet;
 
 use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
+use a2a_core::hosts::HostInput;
 use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
+use a2a_core::sessions::Session as ExecSession;
 use a2a_core::skills::SkillValidation;
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
 use a2a_daemon::dto::{
-    AttachedSpec, AttachedSpecView, EngineProfileDto, ImportWorkflowRequest, NewVersionRequest,
-    ResolvedSpec, SessionHandshake, SkillDetail, SkillSummary, StateView, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    AttachedSpec, AttachedSpecView, EngineProfileDto, HostView, ImportWorkflowRequest,
+    NewVersionRequest, ResolvedSpec, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
+    StateView, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary,
+    WorkflowVersionMeta,
 };
 use a2a_daemon::skills_store::SkillInput;
 use reqwest::Client;
@@ -456,6 +459,73 @@ async fn validate_workflow(
         .map_err(to_message)
 }
 
+#[tauri::command]
+async fn list_hosts(state: State<'_, DesktopState>) -> Result<Vec<HostView>, String> {
+    client::list_hosts(&state.client, &state.base)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn get_host(state: State<'_, DesktopState>, id: String) -> Result<HostView, String> {
+    client::get_host(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn create_host(state: State<'_, DesktopState>, input: HostInput) -> Result<HostView, String> {
+    client::create_host(&state.client, &state.base, &input)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn update_host(
+    state: State<'_, DesktopState>,
+    id: String,
+    input: HostInput,
+) -> Result<HostView, String> {
+    client::update_host(&state.client, &state.base, &id, &input)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn delete_host(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
+    client::delete_host(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn test_host(state: State<'_, DesktopState>, id: String) -> Result<HostView, String> {
+    client::test_host(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn host_sessions(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<Vec<ExecSession>, String> {
+    client::host_sessions(&state.client, &state.base, &id)
+        .await
+        .map_err(to_message)
+}
+
+#[tauri::command]
+async fn session_logs(
+    state: State<'_, DesktopState>,
+    id: String,
+    lines: u32,
+) -> Result<SessionLogView, String> {
+    client::session_logs(&state.client, &state.base, &id, lines)
+        .await
+        .map_err(to_message)
+}
+
 /// Relay live daemon events to the WebView, reconnecting from the last
 /// delivered seq. Runs for the lifetime of the shell.
 async fn relay<R: tauri::Runtime>(app: AppHandle<R>, client: Client, base: String) {
@@ -513,7 +583,15 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             validate_project,
             project_launch_intent,
             add_worktree,
-            remove_worktree
+            remove_worktree,
+            list_hosts,
+            get_host,
+            create_host,
+            update_host,
+            delete_host,
+            test_host,
+            host_sessions,
+            session_logs
         ])
 }
 
@@ -958,5 +1036,126 @@ states:
         ))
         .unwrap();
         assert_eq!(read_back.revision, 2);
+    }
+
+    /// Serve a daemon with one Herdr host and an injected transport carrying one
+    /// in-scope and one foreign terminal, returning the base URL and host id.
+    async fn spawn_exec_daemon() -> (String, String) {
+        use a2a_core::event_log::FileEventLog;
+        use a2a_core::hosts::{Executor, HostKind};
+        use a2a_core::sessions::TerminalObservation;
+        use a2a_core::workflow::Engine;
+        use a2a_daemon::herdr::MemoryHerdr;
+        use a2a_daemon::hosts_store::HostsStore;
+        use a2a_daemon::sessions_store::SessionsStore;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("a2a-shell-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opened = FileEventLog::open(&dir).unwrap();
+        let engine = Engine::replay(&opened.events).unwrap();
+        let hosts = HostsStore::open(&dir).unwrap();
+        let host = hosts
+            .create(HostInput {
+                name: "Local".to_string(),
+                kind: HostKind::Local,
+                executor: Executor::Herdr,
+                address: "This device".to_string(),
+                os: Some("Linux".to_string()),
+                worktrees_root: "/ws/wt".to_string(),
+                concurrency_limit: 4,
+                a2a_scope: Some("A2A-US-011".to_string()),
+            })
+            .unwrap();
+        let labels = |us: &str| {
+            let mut m = BTreeMap::new();
+            m.insert("a2a.us".to_string(), us.to_string());
+            m.insert("a2a.engine".to_string(), "claude".to_string());
+            m
+        };
+        let mk = |addr: &str, us: &str| TerminalObservation {
+            terminal_address: addr.to_string(),
+            labels: labels(us),
+            finished: false,
+            exit_reason: None,
+            agent_word: Some("working".to_string()),
+            worktree: Some("/ws/wt/a2a-us-011".to_string()),
+        };
+        let herdr = MemoryHerdr::reachable(
+            "0.1.23",
+            vec![mk("t1", "A2A-US-011"), mk("t2", "A2A-US-010")],
+        )
+        .with_screen(
+            "t1",
+            "TOKEN=sk-abcdef0123456789ABCDEF\ncargo test running\n",
+        );
+        let state = a2a_daemon::AppState::with_execution(
+            engine,
+            Arc::new(opened.log),
+            hosts,
+            SessionsStore::open(&dir).unwrap(),
+            Arc::new(herdr),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, a2a_daemon::api::router(state))
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), host.id)
+    }
+
+    // The execution IPC commands reach the daemon across the real boundary: a
+    // host test records reachability, the session inventory keeps only in-scope
+    // terminals, a log read is redacted, and a foreign terminal is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execution_ipc_commands_drive_the_daemon() {
+        let (base, host_id) = spawn_exec_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let tested: HostView = serde_json::from_value(body_json(
+            invoke(&webview, "test_host", json!({ "id": host_id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(tested.host.executor_version.as_deref(), Some("0.1.23"));
+
+        let sessions: Vec<ExecSession> = serde_json::from_value(body_json(
+            invoke(&webview, "host_sessions", json!({ "id": host_id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, format!("{host_id}:t1"));
+
+        let log: SessionLogView = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "session_logs",
+                json!({ "id": format!("{host_id}:t1"), "lines": 0 }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(log.text.contains("cargo test running"));
+        assert!(!log.text.contains("sk-abcdef0123456789ABCDEF"));
+
+        // The foreign terminal has no session, so its logs cannot be read.
+        let refused = invoke(
+            &webview,
+            "session_logs",
+            json!({ "id": format!("{host_id}:t2"), "lines": 0 }),
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("unknown_session"));
     }
 }

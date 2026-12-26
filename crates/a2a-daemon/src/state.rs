@@ -8,10 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use a2a_core::agents::EngineKind;
 use a2a_core::event_log::{EventStore, FileEventLog};
+use a2a_core::hosts::{
+    health_from_probe, is_stale, Executor, Host, HostInput, HostKind, ProbeOutcome,
+};
 use a2a_core::projects::{
     HostPolicy, LaunchIntent, Project, ProjectError, ProjectInput, ProjectPatch, ProjectRegistry,
     ProjectStore, Worktree, WorktreeInput, WorktreeOwner,
 };
+use a2a_core::sessions::{in_scope, reconcile, redact_secrets, used_slots, Session as ExecSession};
 use a2a_core::spec::{LocalSpecProvider, SpecDocument, SpecError, SpecProvider};
 use a2a_core::workflow::{Command, CommandError, Engine, Event};
 use tokio::sync::broadcast;
@@ -19,11 +23,32 @@ use uuid::Uuid;
 
 use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
-use crate::dto::{AttachedSpec, SessionHandshake, StateView, PROTOCOL_VERSION};
+use crate::dto::{
+    AttachedSpec, HostView, SessionHandshake, SessionLogView, StateView, PROTOCOL_VERSION,
+};
+use crate::herdr::{
+    executor_installed, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
+};
+use crate::hosts_store::{self, HostsStore};
+use crate::sessions_store::{self, SessionsStore};
 use crate::skills_store::SkillsStore;
 use crate::templates_store::TemplatesStore;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// How long a host observation is considered current before it is shown as last
+/// known (stale). Beyond this window the UI marks the state accordingly.
+const HOST_FRESHNESS_TTL_MS: u64 = 60_000;
+
+/// The maximum number of history lines a single log read may request.
+const MAX_LOG_LINES: u32 = 2_000;
+
+/// The maximum size, in bytes, of a served log read after redaction. A longer
+/// read is truncated and flagged, so the response stays bounded.
+const MAX_LOG_BYTES: usize = 256 * 1024;
+
+/// How long a remote TCP reachability probe may take.
+const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// An opened UI session.
 #[derive(Debug, Clone)]
@@ -36,6 +61,23 @@ pub struct Session {
 pub enum SubmitError {
     UnknownSession,
     Rejected(CommandError),
+    Persist(io::Error),
+}
+
+/// Why an execution host or session operation did not complete.
+#[derive(Debug)]
+pub enum ExecError {
+    /// No host has the requested id.
+    UnknownHost,
+    /// No session has the requested id (an out-of-scope terminal has none).
+    UnknownSession,
+    /// The session's terminal is no longer within the host's A2A scope.
+    OutOfScope,
+    /// The host's executor has no log transport in this delivery.
+    LogsUnsupported,
+    /// The execution core could not be reached for a live read.
+    CoreUnavailable(String),
+    /// The candidate state could not be persisted; memory is unchanged.
     Persist(io::Error),
 }
 
@@ -56,6 +98,9 @@ struct Inner {
     projects: Mutex<ProjectRegistry>,
     skills: SkillsStore,
     templates: TemplatesStore,
+    hosts: HostsStore,
+    exec_sessions: SessionsStore,
+    herdr: Arc<dyn HerdrControl>,
 }
 
 impl AppState {
@@ -113,7 +158,9 @@ impl AppState {
         )
     }
 
-    /// Assemble the shared state from its fully resolved parts.
+    /// Assemble the shared state with in-memory execution stores and no
+    /// reachable execution core. Callers that need persistent execution stores
+    /// or a real transport use [`AppState::build_full`].
     fn build(
         engine: Engine,
         store: Arc<dyn EventStore>,
@@ -121,6 +168,33 @@ impl AppState {
         projects: ProjectRegistry,
         skills: SkillsStore,
         templates: TemplatesStore,
+    ) -> Self {
+        Self::build_full(
+            engine,
+            store,
+            agents,
+            projects,
+            skills,
+            templates,
+            HostsStore::in_memory(),
+            SessionsStore::in_memory(),
+            Arc::new(OfflineHerdr),
+        )
+    }
+
+    /// Assemble the shared state from its fully resolved parts, execution
+    /// included.
+    #[allow(clippy::too_many_arguments)]
+    fn build_full(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        agents: AgentsStore,
+        projects: ProjectRegistry,
+        skills: SkillsStore,
+        templates: TemplatesStore,
+        hosts: HostsStore,
+        exec_sessions: SessionsStore,
+        herdr: Arc<dyn HerdrControl>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -135,8 +209,36 @@ impl AppState {
                 projects: Mutex::new(projects),
                 skills,
                 templates,
+                hosts,
+                exec_sessions,
+                herdr,
             }),
         }
+    }
+
+    /// Build state with explicit execution stores and transport, used by tests
+    /// that exercise host probing, session reconciliation and log reads.
+    pub fn with_execution(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        hosts: HostsStore,
+        exec_sessions: SessionsStore,
+        herdr: Arc<dyn HerdrControl>,
+    ) -> Self {
+        let available = [EngineKind::Claude, EngineKind::Codex, EngineKind::Qwen]
+            .into_iter()
+            .collect();
+        Self::build_full(
+            engine,
+            store,
+            AgentsStore::in_memory(available),
+            ProjectRegistry::in_memory(),
+            SkillsStore::in_memory(),
+            TemplatesStore::in_memory(),
+            hosts,
+            exec_sessions,
+            herdr,
+        )
     }
 
     /// The editable engine profiles and role assignments.
@@ -342,6 +444,268 @@ impl AppState {
     ) -> Result<(), ProjectError> {
         self.projects().remove_worktree(id, name, owner)
     }
+
+    // --- Execution hosts and sessions ---
+
+    /// Build the UI view of a host: its record plus derived capacity. The used
+    /// slots are counted from the host's stored sessions.
+    fn host_view(&self, host: Host, now: u64) -> HostView {
+        let used = used_slots(&self.inner.exec_sessions.by_host(&host.id));
+        let stale = is_stale(host.observed_at_ms, now, HOST_FRESHNESS_TTL_MS);
+        HostView {
+            host,
+            used_slots: used,
+            stale,
+        }
+    }
+
+    /// Every host with its derived capacity.
+    pub fn list_host_views(&self) -> Vec<HostView> {
+        let now = now_ms();
+        self.inner
+            .hosts
+            .hosts()
+            .into_iter()
+            .map(|h| self.host_view(h, now))
+            .collect()
+    }
+
+    /// One host view by id.
+    pub fn get_host_view(&self, id: &str) -> Option<HostView> {
+        self.inner
+            .hosts
+            .get(id)
+            .map(|h| self.host_view(h, now_ms()))
+    }
+
+    /// Register a host (mutation).
+    pub fn create_host(&self, input: HostInput) -> Result<HostView, hosts_store::StoreError> {
+        let host = self.inner.hosts.create(input)?;
+        Ok(self.host_view(host, now_ms()))
+    }
+
+    /// Replace a host's configuration (mutation).
+    pub fn update_host(
+        &self,
+        id: &str,
+        input: HostInput,
+    ) -> Result<HostView, hosts_store::StoreError> {
+        let host = self.inner.hosts.update(id, input)?;
+        Ok(self.host_view(host, now_ms()))
+    }
+
+    /// Delete a host and drop its sessions (mutation).
+    pub fn delete_host(&self, id: &str) -> Result<(), ExecError> {
+        self.inner.hosts.delete(id).map_err(map_host_store_error)?;
+        self.inner
+            .exec_sessions
+            .drop_host(id)
+            .map_err(map_sessions_store_error)
+    }
+
+    /// Test a host's execution service and record the observation.
+    ///
+    /// The probe is a bounded, read-only connection to an already-listening
+    /// service: a local Herdr core's control socket or a remote address. It
+    /// never starts a core and never launches a terminal. A host with no
+    /// verification path is recorded as untested, a state distinct from any
+    /// licensing outcome.
+    pub async fn test_host(&self, id: &str) -> Result<HostView, ExecError> {
+        let host = self.inner.hosts.get(id).ok_or(ExecError::UnknownHost)?;
+        let herdr = self.inner.herdr.clone();
+        let outcome = tokio::task::spawn_blocking(move || probe_host(&host, herdr.as_ref()))
+            .await
+            .map_err(|e| ExecError::CoreUnavailable(e.to_string()))?;
+        let version = match &outcome {
+            ProbeOutcome::Reachable { version } => version.clone(),
+            _ => None,
+        };
+        let health = health_from_probe(&outcome);
+        let updated = self
+            .inner
+            .hosts
+            .record_observation(id, health, version, now_ms())
+            .map_err(map_host_store_error)?;
+        Ok(self.host_view(updated, now_ms()))
+    }
+
+    /// The sessions on a host, refreshing them from a live inventory when the
+    /// host speaks a transport the daemon can read.
+    ///
+    /// Only terminals within the host's A2A scope are ingested and returned, so
+    /// a terminal listed by the core but outside the scope never becomes a
+    /// session. When the inventory cannot be taken the stored sessions are kept
+    /// unchanged and returned as the last known set.
+    pub async fn host_sessions(&self, id: &str) -> Result<Vec<ExecSession>, ExecError> {
+        let host = self.inner.hosts.get(id).ok_or(ExecError::UnknownHost)?;
+        // Only a local Herdr host has a session inventory transport here.
+        if !(host.kind == HostKind::Local && host.executor == Executor::Herdr) {
+            return Ok(self.inner.exec_sessions.by_host(id));
+        }
+        let herdr = self.inner.herdr.clone();
+        let listed = tokio::task::spawn_blocking(move || herdr.list())
+            .await
+            .map_err(|e| ExecError::CoreUnavailable(e.to_string()))?;
+        let observations = match listed {
+            Ok(observations) => observations,
+            // Inventory unavailable: keep the last known set and its freshness.
+            Err(_) => return Ok(self.inner.exec_sessions.by_host(id)),
+        };
+        let scope = host.a2a_scope.as_deref();
+        let authorized: Vec<_> = observations
+            .into_iter()
+            .filter(|o| in_scope(scope, &o.labels))
+            .collect();
+        let prior = self.inner.exec_sessions.by_host(id);
+        let reconciled = reconcile(id, now_ms(), &prior, &authorized);
+        self.inner
+            .exec_sessions
+            .replace_host(id, reconciled.clone())
+            .map_err(map_sessions_store_error)?;
+        Ok(reconciled)
+    }
+
+    /// A bounded, redacted read of a session's terminal output.
+    ///
+    /// The session is resolved by id, so a terminal outside the host's scope,
+    /// which was never ingested, has no session and cannot be read. Before the
+    /// read the terminal's labels are re-checked against the host's scope, so a
+    /// terminal that has drifted out of scope is refused. The output is redacted
+    /// and size bounded before it leaves the daemon.
+    pub async fn session_logs(
+        &self,
+        session_id: &str,
+        lines: u32,
+    ) -> Result<SessionLogView, ExecError> {
+        let session = self
+            .inner
+            .exec_sessions
+            .get(session_id)
+            .ok_or(ExecError::UnknownSession)?;
+        let host = self
+            .inner
+            .hosts
+            .get(&session.host_id)
+            .ok_or(ExecError::UnknownHost)?;
+        if !(host.kind == HostKind::Local && host.executor == Executor::Herdr) {
+            return Err(ExecError::LogsUnsupported);
+        }
+        let lines = lines.min(MAX_LOG_LINES);
+        let scope = host.a2a_scope.clone();
+        let address = session.terminal_address.clone();
+        let herdr = self.inner.herdr.clone();
+        let text = tokio::task::spawn_blocking(move || {
+            read_in_scope(herdr.as_ref(), &address, scope.as_deref(), lines)
+        })
+        .await
+        .map_err(|e| ExecError::CoreUnavailable(e.to_string()))??;
+        let redacted = redact_secrets(&text);
+        let (text, truncated) = bound_text(redacted);
+        Ok(SessionLogView { text, truncated })
+    }
+}
+
+/// Probe a host's execution service without side effects. A local Herdr host is
+/// probed by a handshake over its control socket; a remote daemon host by a
+/// bounded TCP connect to its address. Any other combination has no verification
+/// path yet, which is reported as untested, never as a licensing verdict.
+fn probe_host(host: &Host, herdr: &dyn HerdrControl) -> ProbeOutcome {
+    match (host.kind, host.executor) {
+        (HostKind::Local, Executor::Herdr) => match herdr.hello() {
+            Ok(info) => ProbeOutcome::Reachable {
+                version: Some(info.version).filter(|v| !v.is_empty()),
+            },
+            // Socket absent or refused: the executor may be installed but its
+            // core is not running. A missing binary is a distinct, offline state.
+            Err(HerdrError::Absent) => {
+                if executor_installed() {
+                    ProbeOutcome::ExecutorStopped
+                } else {
+                    ProbeOutcome::NotInstalled
+                }
+            }
+            // A connection that failed mid-exchange: the service is not answering.
+            Err(_) => ProbeOutcome::ExecutorStopped,
+        },
+        (HostKind::Remote, Executor::RemoteDaemon) => probe_remote(&host.address),
+        _ => ProbeOutcome::NoVerificationPath,
+    }
+}
+
+/// A bounded, read-only TCP reachability check for a remote address. A resolved
+/// address that accepts a connection is reachable; a refusal or timeout means
+/// the service is not answering. An address that cannot be resolved has no
+/// verification path.
+fn probe_remote(address: &str) -> ProbeOutcome {
+    use std::net::ToSocketAddrs;
+    let Ok(mut addrs) = address.to_socket_addrs() else {
+        return ProbeOutcome::NoVerificationPath;
+    };
+    let Some(addr) = addrs.next() else {
+        return ProbeOutcome::NoVerificationPath;
+    };
+    match std::net::TcpStream::connect_timeout(&addr, REMOTE_PROBE_TIMEOUT) {
+        Ok(_) => ProbeOutcome::Reachable { version: None },
+        Err(_) => ProbeOutcome::ExecutorStopped,
+    }
+}
+
+/// Read a terminal only after re-checking that it is still within the host's
+/// scope. A terminal that cannot be fetched or has drifted out of scope is
+/// refused rather than read.
+fn read_in_scope(
+    herdr: &dyn HerdrControl,
+    address: &str,
+    scope: Option<&str>,
+    lines: u32,
+) -> Result<String, ExecError> {
+    let terminal = herdr.get(address).map_err(map_herdr_error)?;
+    if !in_scope(scope, &terminal.labels) {
+        return Err(ExecError::OutOfScope);
+    }
+    herdr.read(address, lines).map_err(map_herdr_error)
+}
+
+fn bound_text(text: String) -> (String, bool) {
+    if text.len() <= MAX_LOG_BYTES {
+        return (text, false);
+    }
+    // Keep the tail, which holds the most recent output, on a char boundary.
+    let start = text.len() - MAX_LOG_BYTES;
+    let start = (start..text.len())
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(text.len());
+    (text[start..].to_string(), true)
+}
+
+fn map_host_store_error(err: hosts_store::StoreError) -> ExecError {
+    match err {
+        hosts_store::StoreError::UnknownHost => ExecError::UnknownHost,
+        hosts_store::StoreError::Invalid(_) => {
+            ExecError::Persist(io::Error::new(io::ErrorKind::InvalidData, err_text(&err)))
+        }
+        hosts_store::StoreError::Io(e) => ExecError::Persist(e),
+    }
+}
+
+fn err_text(err: &hosts_store::StoreError) -> String {
+    match err {
+        hosts_store::StoreError::Invalid(e) => e.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn map_sessions_store_error(err: sessions_store::StoreError) -> ExecError {
+    match err {
+        sessions_store::StoreError::Io(e) => ExecError::Persist(e),
+    }
+}
+
+fn map_herdr_error(err: HerdrError) -> ExecError {
+    match err {
+        HerdrError::NotFound => ExecError::UnknownSession,
+        other => ExecError::CoreUnavailable(other.to_string()),
+    }
 }
 
 /// Current UNIX time in milliseconds.
@@ -368,12 +732,17 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         .map_err(|e| io::Error::other(e.to_string()))?;
     let skills = SkillsStore::open(&config.data_dir)?;
     let templates = TemplatesStore::open(&config.data_dir)?;
-    Ok(AppState::build(
+    let hosts = HostsStore::open(&config.data_dir)?;
+    let exec_sessions = SessionsStore::open(&config.data_dir)?;
+    Ok(AppState::build_full(
         engine,
         Arc::new(opened.log),
         agents,
         projects,
         skills,
         templates,
+        hosts,
+        exec_sessions,
+        Arc::new(SocketHerdrControl::from_env()),
     ))
 }

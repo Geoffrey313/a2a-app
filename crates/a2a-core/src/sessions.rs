@@ -1,0 +1,472 @@
+//! Execution sessions: durable identity, reconciliation and log redaction.
+//!
+//! Pure domain logic with no I/O. A session is the daemon's durable record of
+//! one terminal observed on a host. Its identity is stable: the host id and the
+//! terminal address. The daemon observes terminals through its Herdr transport
+//! and hands the authorized observations here; [`reconcile`] folds them into the
+//! prior session set so a reload or a core restart keeps the same identities and
+//! the last known detail. Authorization is a boundary: only terminals whose
+//! labels match the host's A2A scope are sessions at all. Log text is redacted
+//! here before it ever leaves the process.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// The lifecycle state of a session.
+///
+/// Live, Idle and Working are occupied states derived from a live terminal and
+/// its agent word. Exited is a terminal state backed by positive proof of
+/// finish. Unavailable means a previously known session was missing from an
+/// otherwise successful inventory, so its last detail is kept but it no longer
+/// holds a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Live,
+    Idle,
+    Working,
+    Exited,
+    Unavailable,
+}
+
+impl SessionState {
+    /// Whether the state occupies a capacity slot.
+    pub fn occupies_slot(self) -> bool {
+        matches!(self, Self::Live | Self::Idle | Self::Working)
+    }
+
+    /// Whether the state is terminal (finished and not reusable in place).
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Exited)
+    }
+}
+
+/// A durable session record.
+///
+/// `id` is the stable composite `host_id:terminal_address`. The run, user story,
+/// role, engine and model come from the terminal's A2A labels. `synthetic_command`
+/// is a neutral description built from whitelisted labels only, never from the
+/// terminal's raw argv.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub host_id: String,
+    pub terminal_address: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub us: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub state: SessionState,
+    pub last_seen_at_ms: u64,
+    #[serde(default)]
+    pub exit_reason: Option<String>,
+    pub generation: u32,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub synthetic_command: Option<String>,
+}
+
+/// A2A label keys read from a terminal. Only these labels are ever consulted.
+pub const LABEL_RUN_ID: &str = "a2a.run_id";
+pub const LABEL_US: &str = "a2a.us";
+pub const LABEL_ROLE: &str = "a2a.role";
+pub const LABEL_ENGINE: &str = "a2a.engine";
+pub const LABEL_MODEL: &str = "a2a.model";
+
+/// One terminal as observed by the daemon's Herdr transport, already reduced to
+/// the facts this module needs. The daemon builds it from a `terminal.list` or
+/// `terminal.get` result; this module never sees raw transport frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalObservation {
+    pub terminal_address: String,
+    pub labels: BTreeMap<String, String>,
+    /// True when the terminal has finished (positive proof of finish).
+    pub finished: bool,
+    /// The finish reason or exit summary, when finished.
+    pub exit_reason: Option<String>,
+    /// The agent's own status word on a live terminal (OSC 7501 root), if any.
+    pub agent_word: Option<String>,
+    /// The terminal working directory, used as the session worktree.
+    pub worktree: Option<String>,
+}
+
+/// The stable session id for a host and terminal address.
+pub fn session_id(host_id: &str, terminal_address: &str) -> String {
+    format!("{host_id}:{terminal_address}")
+}
+
+/// Whether a terminal's labels fall within a host's A2A scope.
+///
+/// Authorization requires a configured scope. A terminal is in scope when its
+/// user-story label equals the scope, or its run-id or user-story label begins
+/// with the scope, so a scope may name a single run or a whole user story. With
+/// no configured scope, nothing is authorized.
+pub fn in_scope(a2a_scope: Option<&str>, labels: &BTreeMap<String, String>) -> bool {
+    let Some(scope) = a2a_scope else {
+        return false;
+    };
+    let scope = scope.trim();
+    if scope.is_empty() {
+        return false;
+    }
+    let us = labels.get(LABEL_US).map(String::as_str);
+    let run = labels.get(LABEL_RUN_ID).map(String::as_str);
+    if us == Some(scope) {
+        return true;
+    }
+    if us.is_some_and(|v| v.starts_with(scope)) {
+        return true;
+    }
+    run.is_some_and(|v| v.starts_with(scope))
+}
+
+/// Map a terminal observation to a live or finished session state. Absence from
+/// an inventory is handled by [`reconcile`], not here.
+pub fn state_from_observation(obs: &TerminalObservation) -> SessionState {
+    if obs.finished {
+        return SessionState::Exited;
+    }
+    match obs.agent_word.as_deref().map(str::trim) {
+        Some("working") => SessionState::Working,
+        Some("idle") | Some("done") | Some("blocked") | Some("waiting") => SessionState::Idle,
+        _ => SessionState::Live,
+    }
+}
+
+/// Build the neutral synthetic command shown for a session, from whitelisted
+/// labels only. The terminal's raw argv is never read into this string.
+pub fn synthetic_command(labels: &BTreeMap<String, String>) -> Option<String> {
+    let parts: Vec<&str> = [LABEL_ENGINE, LABEL_ROLE, LABEL_US]
+        .iter()
+        .filter_map(|k| labels.get(*k).map(String::as_str))
+        .filter(|v| !v.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// The number of sessions that currently occupy a capacity slot.
+pub fn used_slots(sessions: &[Session]) -> u32 {
+    sessions.iter().filter(|s| s.state.occupies_slot()).count() as u32
+}
+
+fn label(labels: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    labels
+        .get(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Fold a successful, authorized inventory into the prior session set.
+///
+/// `observations` must already be restricted to terminals in the host's scope;
+/// this function assumes authorization was enforced at the transport boundary.
+/// Rules: an observed terminal upserts its session by stable identity, keeping
+/// the generation unless a terminal reuses an address that had exited, which
+/// bumps it. A prior occupied session absent from this inventory becomes
+/// Unavailable with its last detail kept. A prior Exited session stays in the
+/// set as history. Callers that could not complete an inventory must not call
+/// this function: they keep the prior set and its freshness unchanged.
+pub fn reconcile(
+    host_id: &str,
+    now_ms: u64,
+    prior: &[Session],
+    observations: &[TerminalObservation],
+) -> Vec<Session> {
+    let mut prior_by_addr: BTreeMap<&str, &Session> = BTreeMap::new();
+    for s in prior {
+        prior_by_addr.insert(s.terminal_address.as_str(), s);
+    }
+    let observed_addrs: std::collections::BTreeSet<&str> = observations
+        .iter()
+        .map(|o| o.terminal_address.as_str())
+        .collect();
+
+    let mut out: Vec<Session> = Vec::new();
+
+    // Upsert every observed terminal.
+    for obs in observations {
+        let state = state_from_observation(obs);
+        let previous = prior_by_addr.get(obs.terminal_address.as_str()).copied();
+        let generation = match previous {
+            // A terminal address reused after a terminal state is a new run in
+            // place: bump the generation so the reuse is not mistaken for the
+            // prior exited session.
+            Some(p) if p.state.is_terminal() && !state.is_terminal() => p.generation + 1,
+            Some(p) => p.generation,
+            None => 1,
+        };
+        out.push(Session {
+            id: session_id(host_id, &obs.terminal_address),
+            host_id: host_id.to_string(),
+            terminal_address: obs.terminal_address.clone(),
+            run_id: label(&obs.labels, LABEL_RUN_ID),
+            us: label(&obs.labels, LABEL_US),
+            role: label(&obs.labels, LABEL_ROLE),
+            engine: label(&obs.labels, LABEL_ENGINE),
+            model: label(&obs.labels, LABEL_MODEL),
+            state,
+            last_seen_at_ms: now_ms,
+            exit_reason: obs.exit_reason.clone(),
+            generation,
+            worktree: obs.worktree.clone(),
+            synthetic_command: synthetic_command(&obs.labels),
+        });
+    }
+
+    // Carry prior sessions that this inventory did not observe.
+    for s in prior {
+        if observed_addrs.contains(s.terminal_address.as_str()) {
+            continue;
+        }
+        if s.state.is_terminal() {
+            // Exited sessions stay as history, unchanged.
+            out.push(s.clone());
+        } else {
+            // A previously occupied session missing from a successful inventory
+            // is no longer running; keep its last detail and free its slot.
+            let mut gone = s.clone();
+            gone.state = SessionState::Unavailable;
+            out.push(gone);
+        }
+    }
+
+    out.sort_by(|a, b| a.terminal_address.cmp(&b.terminal_address));
+    out
+}
+
+/// Redact likely secrets from a block of terminal text before it leaves the
+/// process. The pass is conservative and token based: it masks the value side
+/// of secret-bearing assignments, bearer credentials, and long opaque tokens.
+/// It never adds content and preserves the surrounding layout.
+pub fn redact_secrets(text: &str) -> String {
+    text.lines().map(redact_line).collect::<Vec<_>>().join("\n")
+}
+
+const REDACTED: &str = "«redacted»";
+const SECRET_HINTS: [&str; 8] = [
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "auth",
+    "credential",
+    "bearer",
+];
+
+fn redact_line(line: &str) -> String {
+    // Split on whitespace while preserving it, so layout is kept.
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    let mut carry_bearer = false;
+    while !rest.is_empty() {
+        let ws_end = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..ws_end]);
+        rest = &rest[ws_end..];
+        if rest.is_empty() {
+            break;
+        }
+        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..tok_end];
+        rest = &rest[tok_end..];
+
+        if carry_bearer {
+            out.push_str(REDACTED);
+            carry_bearer = false;
+            continue;
+        }
+        out.push_str(&redact_token(token, &mut carry_bearer));
+    }
+    out
+}
+
+fn redact_token(token: &str, carry_bearer: &mut bool) -> String {
+    // `Bearer <token>`: mask the following token too.
+    if token.eq_ignore_ascii_case("bearer") {
+        *carry_bearer = true;
+        return token.to_string();
+    }
+    // key=value or key: value where the key hints at a secret.
+    for sep in ['=', ':'] {
+        if let Some(idx) = token.find(sep) {
+            let (k, v) = token.split_at(idx);
+            let value = &v[1..];
+            if !value.is_empty() && hints_secret(k) {
+                return format!("{k}{sep}{REDACTED}");
+            }
+        }
+    }
+    // A long opaque run is treated as a credential.
+    if is_opaque_secret(token) {
+        return REDACTED.to_string();
+    }
+    token.to_string()
+}
+
+fn hints_secret(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SECRET_HINTS.iter().any(|h| key.contains(h))
+}
+
+fn is_opaque_secret(token: &str) -> bool {
+    // Common credential prefixes with a payload are always masked.
+    let known_prefix = ["sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "AKIA"]
+        .iter()
+        .any(|p| token.starts_with(p) && token.len() > p.len() + 8);
+    if known_prefix {
+        return true;
+    }
+    // Otherwise, a long run of base64/hex-like characters with no spacing.
+    if token.len() < 32 {
+        return false;
+    }
+    token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-' | '='))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn obs(addr: &str, pairs: &[(&str, &str)]) -> TerminalObservation {
+        TerminalObservation {
+            terminal_address: addr.to_string(),
+            labels: labels(pairs),
+            finished: false,
+            exit_reason: None,
+            agent_word: None,
+            worktree: Some("/ws/wt/a2a-us-011".to_string()),
+        }
+    }
+
+    #[test]
+    fn scope_authorizes_only_matching_labels() {
+        let scope = Some("A2A-US-011");
+        assert!(in_scope(scope, &labels(&[(LABEL_US, "A2A-US-011")])));
+        assert!(in_scope(
+            scope,
+            &labels(&[(LABEL_RUN_ID, "A2A-US-011-6071bcb1bd48")])
+        ));
+        // A different user story is refused.
+        assert!(!in_scope(scope, &labels(&[(LABEL_US, "A2A-US-010")])));
+        // No configured scope authorizes nothing.
+        assert!(!in_scope(None, &labels(&[(LABEL_US, "A2A-US-011")])));
+        assert!(!in_scope(Some("  "), &labels(&[(LABEL_US, "A2A-US-011")])));
+    }
+
+    #[test]
+    fn state_maps_from_finish_and_agent_word() {
+        let mut o = obs("t1", &[]);
+        o.finished = true;
+        assert_eq!(state_from_observation(&o), SessionState::Exited);
+        let mut w = obs("t1", &[]);
+        w.agent_word = Some("working".to_string());
+        assert_eq!(state_from_observation(&w), SessionState::Working);
+        let mut i = obs("t1", &[]);
+        i.agent_word = Some("idle".to_string());
+        assert_eq!(state_from_observation(&i), SessionState::Idle);
+        // A live terminal with no agent word is Live, not Unavailable.
+        assert_eq!(state_from_observation(&obs("t1", &[])), SessionState::Live);
+    }
+
+    #[test]
+    fn synthetic_command_uses_whitelisted_labels_only() {
+        let cmd = synthetic_command(&labels(&[
+            (LABEL_ENGINE, "claude"),
+            (LABEL_ROLE, "implementer"),
+            (LABEL_US, "A2A-US-011"),
+            ("argv", "secret --token xyz"),
+        ]));
+        assert_eq!(cmd.as_deref(), Some("claude · implementer · A2A-US-011"));
+        assert!(synthetic_command(&labels(&[])).is_none());
+    }
+
+    #[test]
+    fn reconcile_keeps_identity_and_frees_absent_slots() {
+        let prior = reconcile(
+            "h1",
+            100,
+            &[],
+            &[
+                obs("t1", &[(LABEL_US, "A2A-US-011")]),
+                obs("t2", &[(LABEL_US, "A2A-US-011")]),
+            ],
+        );
+        assert_eq!(prior.len(), 2);
+        assert_eq!(used_slots(&prior), 2);
+        assert_eq!(prior[0].id, "h1:t1");
+
+        // A later inventory sees only t1: t2 becomes Unavailable but is kept.
+        let next = reconcile("h1", 200, &prior, &[obs("t1", &[(LABEL_US, "A2A-US-011")])]);
+        assert_eq!(next.len(), 2);
+        let t2 = next.iter().find(|s| s.terminal_address == "t2").unwrap();
+        assert_eq!(t2.state, SessionState::Unavailable);
+        // t1 keeps its identity and refreshed last-seen.
+        let t1 = next.iter().find(|s| s.terminal_address == "t1").unwrap();
+        assert_eq!(t1.id, "h1:t1");
+        assert_eq!(t1.last_seen_at_ms, 200);
+        assert_eq!(used_slots(&next), 1);
+    }
+
+    #[test]
+    fn a_finished_terminal_stays_as_history_and_reuse_bumps_generation() {
+        let mut finished = obs("t1", &[(LABEL_US, "A2A-US-011")]);
+        finished.finished = true;
+        finished.exit_reason = Some("exited 0".to_string());
+        let first = reconcile("h1", 100, &[], &[finished]);
+        assert_eq!(first[0].state, SessionState::Exited);
+        assert_eq!(first[0].generation, 1);
+
+        // Inventory no longer lists it: the exited session stays as history.
+        let kept = reconcile("h1", 150, &first, &[]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].state, SessionState::Exited);
+
+        // The same address comes back live: a new generation in place.
+        let reused = reconcile("h1", 200, &kept, &[obs("t1", &[(LABEL_US, "A2A-US-011")])]);
+        assert_eq!(reused[0].state, SessionState::Live);
+        assert_eq!(reused[0].generation, 2);
+    }
+
+    #[test]
+    fn redaction_masks_secrets_and_keeps_plain_text() {
+        let text = "OPENAI_API_KEY=sk-abcdef0123456789ABCDEF\nAuthorization: Bearer ghp_0123456789abcdefABCDEFxyz\nrunning tests now\nhash 0123456789abcdef0123456789abcdef0123";
+        let out = redact_secrets(text);
+        assert!(!out.contains("sk-abcdef0123456789ABCDEF"));
+        assert!(!out.contains("ghp_0123456789abcdefABCDEFxyz"));
+        assert!(out.contains("OPENAI_API_KEY=«redacted»"));
+        assert!(out.contains("Bearer «redacted»"));
+        // Ordinary output is preserved verbatim.
+        assert!(out.contains("running tests now"));
+        // A long opaque hash is masked.
+        assert!(!out.contains("0123456789abcdef0123456789abcdef0123"));
+    }
+
+    #[test]
+    fn redaction_preserves_line_count() {
+        let text = "line one\nSECRET=sk-abcdefghijklmnop0123\nline three";
+        assert_eq!(redact_secrets(text).lines().count(), 3);
+    }
+}

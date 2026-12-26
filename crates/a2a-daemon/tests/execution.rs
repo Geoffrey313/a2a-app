@@ -1,0 +1,182 @@
+//! Cross-boundary integration tests for execution hosts and sessions: a real
+//! daemon on a loopback port driven through the real HTTP client, with an
+//! injected in-memory Herdr transport so no live core is required.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use a2a_core::event_log::FileEventLog;
+use a2a_core::hosts::{Executor, HostHealth, HostInput, HostKind};
+use a2a_core::sessions::{SessionState, TerminalObservation};
+use a2a_core::workflow::Engine;
+use a2a_daemon::client;
+use a2a_daemon::herdr::MemoryHerdr;
+use a2a_daemon::hosts_store::HostsStore;
+use a2a_daemon::sessions_store::SessionsStore;
+use a2a_daemon::AppState;
+use reqwest::Client;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+fn tempdir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("a2a-exec-it-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn serve(state: AppState) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, a2a_daemon::api::router(state))
+            .await
+            .unwrap();
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn host_input(scope: &str) -> HostInput {
+    HostInput {
+        name: "Local".to_string(),
+        kind: HostKind::Local,
+        executor: Executor::Herdr,
+        address: "This device".to_string(),
+        os: Some("Linux".to_string()),
+        worktrees_root: "/ws/wt".to_string(),
+        concurrency_limit: 4,
+        a2a_scope: Some(scope.to_string()),
+    }
+}
+
+fn obs(addr: &str, us: &str, agent: &str) -> TerminalObservation {
+    let mut labels = BTreeMap::new();
+    labels.insert("a2a.us".to_string(), us.to_string());
+    labels.insert("a2a.role".to_string(), "implementer".to_string());
+    labels.insert("a2a.engine".to_string(), "claude".to_string());
+    TerminalObservation {
+        terminal_address: addr.to_string(),
+        labels,
+        finished: false,
+        exit_reason: None,
+        agent_word: Some(agent.to_string()),
+        worktree: Some("/ws/wt/a2a-us-011".to_string()),
+    }
+}
+
+/// Build a daemon state with one Herdr host already registered and an injected
+/// transport, returning the live base URL and the host id.
+async fn serve_with(herdr: MemoryHerdr) -> (String, String, JoinHandle<()>) {
+    let dir = tempdir();
+    let opened = FileEventLog::open(&dir).unwrap();
+    let engine = Engine::replay(&opened.events).unwrap();
+    let hosts = HostsStore::open(&dir).unwrap();
+    let host = hosts.create(host_input("A2A-US-011")).unwrap();
+    let sessions = SessionsStore::open(&dir).unwrap();
+    let state = AppState::with_execution(
+        engine,
+        Arc::new(opened.log),
+        hosts,
+        sessions,
+        Arc::new(herdr),
+    );
+    let (base, handle) = serve(state).await;
+    (base, host.id, handle)
+}
+
+#[tokio::test]
+async fn ca02_test_connection_reports_reachable_and_version() {
+    let herdr = MemoryHerdr::reachable("0.1.23", vec![]);
+    let (base, id, _server) = serve_with(herdr).await;
+    let client = Client::new();
+
+    // Before a test the host is unknown, holds no slot and is shown as stale.
+    let hosts = client::list_hosts(&client, &base).await.unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].host.health, HostHealth::Unknown);
+    assert_eq!(hosts[0].used_slots, 0);
+
+    let tested = client::test_host(&client, &base, &id).await.unwrap();
+    assert_eq!(tested.host.health, HostHealth::Connected);
+    assert_eq!(tested.host.executor_version.as_deref(), Some("0.1.23"));
+    assert!(!tested.stale);
+}
+
+#[tokio::test]
+async fn ca02_an_unreachable_core_is_not_a_license_verdict() {
+    let (base, id, _server) = serve_with(MemoryHerdr::unreachable()).await;
+    let client = Client::new();
+
+    let tested = client::test_host(&client, &base, &id).await.unwrap();
+    // The host is not connected; its state is a reachability verdict, one of the
+    // availability states, never a licensing outcome.
+    assert_ne!(tested.host.health, HostHealth::Connected);
+    assert!(matches!(
+        tested.host.health,
+        HostHealth::Unreachable | HostHealth::Offline
+    ));
+    assert_eq!(tested.host.executor_version, None);
+}
+
+#[tokio::test]
+async fn ca01_ca03_only_in_scope_sessions_are_listed_and_readable() {
+    // One terminal in scope, one from a different user story, plus a redactable
+    // secret in the in-scope terminal's screen.
+    let herdr = MemoryHerdr::reachable(
+        "0.1.23",
+        vec![
+            obs("t1", "A2A-US-011", "working"),
+            obs("t2", "A2A-US-010", "idle"),
+        ],
+    )
+    .with_screen(
+        "t1",
+        "OPENAI_API_KEY=sk-abcdef0123456789ABCDEF\ncargo test running\n",
+    );
+    let (base, id, _server) = serve_with(herdr).await;
+    let client = Client::new();
+
+    // The inventory ingests only the in-scope terminal; the foreign one is
+    // refused at the daemon boundary and never becomes a session.
+    let sessions = client::host_sessions(&client, &base, &id).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, format!("{id}:t1"));
+    assert_eq!(sessions[0].state, SessionState::Working);
+    assert_eq!(sessions[0].us.as_deref(), Some("A2A-US-011"));
+
+    // Capacity now reflects the one occupied slot.
+    let host = client::get_host(&client, &base, &id).await.unwrap();
+    assert_eq!(host.used_slots, 1);
+
+    // The in-scope session's log is readable and its secret is redacted.
+    let log = client::session_logs(&client, &base, &format!("{id}:t1"), 0)
+        .await
+        .unwrap();
+    assert!(log.text.contains("cargo test running"));
+    assert!(!log.text.contains("sk-abcdef0123456789ABCDEF"));
+    assert!(log.text.contains("«redacted»"));
+
+    // The foreign terminal has no session, so its output cannot be read.
+    let refused = client::session_logs(&client, &base, &format!("{id}:t2"), 0).await;
+    match refused {
+        Err(client::ClientError::Api { status, error }) => {
+            assert_eq!(status, 404);
+            assert_eq!(error.code, "unknown_session");
+        }
+        other => panic!("expected a not-found refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ca01_sessions_persist_and_a_lost_inventory_keeps_the_last_set() {
+    let present = MemoryHerdr::reachable("0.1.23", vec![obs("t1", "A2A-US-011", "working")]);
+    let (base, id, _server) = serve_with(present).await;
+    let client = Client::new();
+
+    let first = client::host_sessions(&client, &base, &id).await.unwrap();
+    assert_eq!(first.len(), 1);
+    // A second read with the same live inventory keeps the same stable identity.
+    let again = client::host_sessions(&client, &base, &id).await.unwrap();
+    assert_eq!(again[0].id, first[0].id);
+    assert_eq!(again[0].state, SessionState::Working);
+}

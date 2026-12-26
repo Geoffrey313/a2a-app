@@ -9,9 +9,11 @@ use std::time::Duration;
 use std::collections::BTreeSet;
 
 use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
+use a2a_core::hosts::HostInput;
 use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
+use a2a_core::sessions::Session as ExecSession;
 use a2a_core::skills::SkillValidation;
 use a2a_core::workflow::{Command, Event};
 use futures_util::StreamExt;
@@ -20,9 +22,9 @@ use reqwest::Client;
 use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, AttachedSpec, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage,
-    ImportWorkflowRequest, NewVersionRequest, ResolvedSpec, SessionHandshake, SkillDetail,
-    SkillSummary, SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    HostView, ImportWorkflowRequest, NewVersionRequest, ResolvedSpec, SessionHandshake,
+    SessionLogView, SkillDetail, SkillSummary, SpecResolveRequest, StateView, TestProfileRequest,
+    ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
     WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
@@ -589,6 +591,97 @@ pub async fn remove_worktree(
         .send()
         .await?;
     decode_empty(resp).await
+}
+
+// --- Execution hosts and sessions ---
+
+/// List the execution hosts with their derived capacity.
+pub async fn list_hosts(client: &Client, base: &str) -> Result<Vec<HostView>, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/hosts")).send().await?;
+    decode_json(resp).await
+}
+
+/// One host by id.
+pub async fn get_host(client: &Client, base: &str, id: &str) -> Result<HostView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/hosts/{id}"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Register a host.
+pub async fn create_host(
+    client: &Client,
+    base: &str,
+    input: &HostInput,
+) -> Result<HostView, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/hosts"))
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Replace a host's configuration.
+pub async fn update_host(
+    client: &Client,
+    base: &str,
+    id: &str,
+    input: &HostInput,
+) -> Result<HostView, ClientError> {
+    let resp = client
+        .put(format!("{base}/api/v1/hosts/{id}"))
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Delete a host and its sessions.
+pub async fn delete_host(client: &Client, base: &str, id: &str) -> Result<(), ClientError> {
+    let resp = client
+        .delete(format!("{base}/api/v1/hosts/{id}"))
+        .send()
+        .await?;
+    decode_empty(resp).await
+}
+
+/// Test a host's execution service and return the updated view.
+pub async fn test_host(client: &Client, base: &str, id: &str) -> Result<HostView, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/hosts/{id}/test"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// The sessions on a host, refreshed from a live inventory when available.
+pub async fn host_sessions(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<Vec<ExecSession>, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/hosts/{id}/sessions"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// A bounded, redacted read of a session's terminal output.
+pub async fn session_logs(
+    client: &Client,
+    base: &str,
+    id: &str,
+    lines: u32,
+) -> Result<SessionLogView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/sessions/{id}/logs?lines={lines}"))
+        .send()
+        .await?;
+    decode_json(resp).await
 }
 
 async fn decode_json<T: serde::de::DeserializeOwned>(

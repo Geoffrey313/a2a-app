@@ -235,3 +235,84 @@ export interface ValidationOutcome {
   valid: boolean;
   message?: string;
 }
+
+// --- Execution hosts and sessions ---
+
+export type HostKind = 'local' | 'remote';
+export type Executor = 'herdr' | 'local_runner' | 'remote_daemon';
+
+// Observed availability of a host. No variant encodes a licensing verdict:
+// licensing is an engine concern, kept separate by design.
+export type HostHealth =
+  | 'unknown'
+  | 'connected'
+  | 'unreachable'
+  | 'offline'
+  | 'stale'
+  | 'untested';
+
+export interface Host {
+  id: string;
+  name: string;
+  kind: HostKind;
+  executor: Executor;
+  address: string;
+  os?: string | null;
+  worktrees_root: string;
+  concurrency_limit: number;
+  // The single source of the host's A2A authorization scope. Sessions are
+  // ingested and readable only for terminals whose labels match it.
+  a2a_scope?: string | null;
+  executor_version?: string | null;
+  health: HostHealth;
+  observed_at_ms?: number | null;
+}
+
+// A host as returned by the daemon: its record plus derived capacity. The host
+// fields are flattened alongside used_slots and the staleness flag.
+export interface HostView extends Host {
+  used_slots: number;
+  stale: boolean;
+}
+
+// The mutable fields sent to create or replace a host.
+export interface HostInput {
+  name: string;
+  kind: HostKind;
+  executor: Executor;
+  address: string;
+  os?: string | null;
+  worktrees_root: string;
+  concurrency_limit: number;
+  a2a_scope?: string | null;
+}
+
+export type SessionState = 'live' | 'idle' | 'working' | 'exited' | 'unavailable';
+
+// A durable execution session: one terminal observed on a host, keyed by a
+// stable composite id. Run, user story, role, engine and model come from the
+// terminal's A2A labels; synthetic_command is built from whitelisted labels
+// only, never from the terminal's raw argv.
+export interface ExecSession {
+  id: string;
+  host_id: string;
+  terminal_address: string;
+  run_id?: string | null;
+  us?: string | null;
+  role?: string | null;
+  engine?: string | null;
+  model?: string | null;
+  state: SessionState;
+  last_seen_at_ms: number;
+  exit_reason?: string | null;
+  generation: number;
+  worktree?: string | null;
+  synthetic_command?: string | null;
+}
+
+// A bounded, redacted read of a session's terminal output. The text has been
+// passed through secret redaction on the daemon before crossing the boundary.
+export interface SessionLogView {
+  text: string;
+  truncated: boolean;
+}

@@ -18,6 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use a2a_core::agents::{EngineProfile, RoleAssignments};
+use a2a_core::hosts::HostInput;
 use a2a_core::projects::{ProjectError, ProjectInput, ProjectPatch, WorktreeInput};
 use a2a_core::spec::{SpecError, DEFAULT_PREVIEW_BYTES, DEFAULT_PREVIEW_LINES};
 use a2a_core::templates::{self, TemplateBody, VersionedTemplate};
@@ -30,8 +31,9 @@ use crate::dto::{
     SpecResolveRequest, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail,
     WorkflowSummary, WorkflowVersionMeta, WorktreeRemoveRequest,
 };
+use crate::hosts_store::StoreError as HostStoreError;
 use crate::skills_store::{RolesInput, SkillInput, StoreError as SkillStoreError};
-use crate::state::{AppState, SubmitError};
+use crate::state::{AppState, ExecError, SubmitError};
 use crate::templates_store::StoreError as TemplateStoreError;
 
 const SESSION_HEADER: &str = "x-a2a-session";
@@ -97,6 +99,14 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/workflows/{id}/validate",
             post(post_workflow_validate),
         )
+        .route("/api/v1/hosts", get(get_hosts).post(post_host))
+        .route(
+            "/api/v1/hosts/{id}",
+            get(get_host).put(put_host).delete(delete_host),
+        )
+        .route("/api/v1/hosts/{id}/test", post(post_host_test))
+        .route("/api/v1/hosts/{id}/sessions", get(get_host_sessions))
+        .route("/api/v1/sessions/{id}/logs", get(get_session_logs))
         .with_state(state)
 }
 
@@ -996,6 +1006,136 @@ fn template_store_error(e: TemplateStoreError) -> Response {
             &format!("expected base revision {expected}, got {got}"),
         ),
         TemplateStoreError::Io(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
+    }
+}
+
+// --- Execution hosts and sessions ---
+
+#[derive(Deserialize)]
+struct LogQuery {
+    lines: Option<u32>,
+}
+
+async fn get_hosts(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.list_host_views())).into_response()
+}
+
+async fn get_host(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.get_host_view(&id) {
+        Some(view) => (StatusCode::OK, Json(view)).into_response(),
+        None => error(StatusCode::NOT_FOUND, "unknown_host", "no host has that id"),
+    }
+}
+
+async fn post_host(
+    State(app): State<AppState>,
+    body: Result<Json<HostInput>, JsonRejection>,
+) -> Response {
+    let input = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.create_host(input) {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(e) => host_store_error(e),
+    }
+}
+
+async fn put_host(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<HostInput>, JsonRejection>,
+) -> Response {
+    let input = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.update_host(&id, input) {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => host_store_error(e),
+    }
+}
+
+async fn delete_host(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.delete_host(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => exec_error(e),
+    }
+}
+
+async fn post_host_test(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.test_host(&id).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => exec_error(e),
+    }
+}
+
+async fn get_host_sessions(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.host_sessions(&id).await {
+        Ok(sessions) => (StatusCode::OK, Json(sessions)).into_response(),
+        Err(e) => exec_error(e),
+    }
+}
+
+async fn get_session_logs(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<LogQuery>,
+) -> Response {
+    match app.session_logs(&id, q.lines.unwrap_or(0)).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => exec_error(e),
+    }
+}
+
+/// Map a hosts-store failure to the typed HTTP error contract.
+fn host_store_error(e: HostStoreError) -> Response {
+    match e {
+        HostStoreError::UnknownHost => {
+            error(StatusCode::NOT_FOUND, "unknown_host", "no host has that id")
+        }
+        HostStoreError::Invalid(err) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_host",
+            &err.to_string(),
+        ),
+        HostStoreError::Io(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
+    }
+}
+
+/// Map an execution orchestration failure to the typed HTTP error contract.
+fn exec_error(e: ExecError) -> Response {
+    match e {
+        ExecError::UnknownHost => {
+            error(StatusCode::NOT_FOUND, "unknown_host", "no host has that id")
+        }
+        ExecError::UnknownSession => error(
+            StatusCode::NOT_FOUND,
+            "unknown_session",
+            "no session has that id",
+        ),
+        ExecError::OutOfScope => error(
+            StatusCode::FORBIDDEN,
+            "out_of_scope",
+            "the terminal is outside the host's A2A scope",
+        ),
+        ExecError::LogsUnsupported => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "logs_unsupported",
+            "this host's executor has no log transport",
+        ),
+        ExecError::CoreUnavailable(msg) => {
+            error(StatusCode::SERVICE_UNAVAILABLE, "core_unavailable", &msg)
+        }
+        ExecError::Persist(err) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "persist_failed",
             &err.to_string(),

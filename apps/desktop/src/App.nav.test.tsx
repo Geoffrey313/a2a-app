@@ -31,6 +31,10 @@ beforeEach(() => {
         return Promise.resolve({});
       case 'list_skills':
         return Promise.resolve([]);
+      case 'list_hosts':
+        return Promise.resolve([]);
+      case 'host_sessions':
+        return Promise.resolve([]);
       default:
         return Promise.reject(new Error(`unexpected command ${cmd}`));
     }
@@ -65,6 +69,19 @@ it('switches to the Skills screen', async () => {
   await user.click(screen.getByRole('button', { name: /Skills/ }));
   await waitFor(() =>
     expect(screen.getByRole('heading', { name: 'Skills' })).toBeInTheDocument(),
+  );
+  expect(screen.queryByTestId('flow-state')).not.toBeInTheDocument();
+});
+
+it('switches to the Execution screen', async () => {
+  const user = userEvent.setup();
+  render(<App />);
+
+  await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('idle'));
+
+  await user.click(screen.getByRole('button', { name: /Execution/ }));
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Execution' })).toBeInTheDocument(),
   );
   expect(screen.queryByTestId('flow-state')).not.toBeInTheDocument();
 });
