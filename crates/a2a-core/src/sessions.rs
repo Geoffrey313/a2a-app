@@ -381,62 +381,121 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
         out.push_str(token);
         return Carry::RedactNext;
     }
-    // A whole opaque credential (a known prefix, or a long base64/hex run whose
-    // only `=` is trailing padding) is masked before any assignment split, so a
-    // padded encoded token is not mistaken for a `key=value` pair and copied out.
-    if is_padded_opaque(token) {
-        out.push_str(REDACTED);
-        return Carry::None;
+    // Classify the leading element before treating any `:` or `=` as a key/value
+    // separator, so a scheme colon or a quoted array element is never misread as
+    // a key and copied out.
+
+    // A structural delimiter: emit it and re-process the remainder.
+    if let Some(c) = token.chars().next().filter(|c| is_structural(*c)) {
+        out.push(c);
+        return redact_tail(&token[c.len_utf8()..], out);
     }
-    // A URL carrying credentials in its userinfo, recognized before the `:` of
-    // `://` is read as a separator. Only the URL is masked; a later field packed
-    // after it in the same fragment is re-processed, not copied out.
+    // A quoted string. It is a key when a `:`/`=` immediately follows its close;
+    // otherwise it is a standalone string, checked by content format.
+    if let Some(q) = opening_quote(token) {
+        let after = &token[q.len_utf8()..];
+        return match find_closing_quote(after, q) {
+            Some(idx) => {
+                let inner = &after[..idx];
+                let rest = &after[idx + q.len_utf8()..];
+                match leading_kv_separator(rest) {
+                    Some((sep, value)) => {
+                        out.push(q);
+                        out.push_str(inner);
+                        out.push(q);
+                        out.push(sep);
+                        handle_keyed_value(hints_secret(inner), value, out)
+                    }
+                    None => {
+                        out.push(q);
+                        emit_quoted_content(inner, out);
+                        out.push(q);
+                        redact_tail(rest, out)
+                    }
+                }
+            }
+            // Unterminated, and not under a sensitive key: keep as it stands.
+            None => {
+                out.push_str(token);
+                Carry::None
+            }
+        };
+    }
+    // A credential-bearing URL scalar, recognized before the `:` of `://` could
+    // be read as a separator.
     if let Some((redacted, consumed)) = redact_url_prefix(token) {
         out.push_str(&redacted);
         return redact_tail(&token[consumed..], out);
     }
-    // A fragment may pack several `key:value` or `key=value` pairs with no
-    // whitespace between them, as a compact JSON log does. Work from the first
-    // separator and, after masking or passing a field, re-process the remainder
-    // so a later sensitive field is never copied out verbatim.
-    if let Some((idx, sep)) = first_separator(token) {
+    // A whole opaque credential (a known prefix, or a long base64/hex run whose
+    // only `=` is trailing padding).
+    if is_padded_opaque(token) {
+        out.push_str(REDACTED);
+        return Carry::None;
+    }
+    // A bare key: a `:`/`=` separator that occurs before any structural
+    // delimiter. The value's sensitivity follows the key name.
+    if let Some((idx, sep)) = bare_key_separator(token) {
         let k = &token[..idx];
-        let value = &token[idx + 1..];
-        if hints_secret(k) {
-            // An empty value means the value is the next token.
-            if value.is_empty() {
-                out.push_str(token);
-                return Carry::RedactNext;
-            }
-            // A quoted value may hold spaces and span tokens or lines.
-            if let Some(q) = opening_quote(value) {
-                let prefix = format!("{k}{sep}");
-                return begin_quoted_redaction(value, q, &prefix, out);
-            }
-            // A bare value is masked up to the next structural delimiter; the
-            // remainder (further fields of the same record) is re-processed.
-            out.push_str(k);
-            out.push(sep);
-            let end = bare_value_end(value);
-            out.push_str(REDACTED);
-            return redact_tail(&value[end..], out);
-        }
-        // The key is not sensitive. Emit the key and separator, then handle the
-        // value only up to the next field delimiter and re-process the remainder,
-        // so a later sensitive field in the same fragment is still masked.
+        let value = &token[idx + sep.len_utf8()..];
         out.push_str(k);
         out.push(sep);
-        return redact_value_then_tail(value, out);
+        return handle_keyed_value(hints_secret(k), value, out);
     }
     // A bare secret-hint key word expects a separator then its value.
     if hints_secret_word(token) {
         out.push_str(token);
         return Carry::SepThenRedact;
     }
-    // No key separator: the token may still be a quoted scalar, a structured
-    // object or array, or a credential by format. Route it through the same
-    // content handling so a nested or bracketed secret is examined, not copied.
+    // A bare scalar up to the next structural delimiter: content-checked, and the
+    // remainder re-processed.
     redact_value_then_tail(token, out)
+}
+
+/// Handle the value of a `key<sep>value` pair whose key and separator have just
+/// been emitted. A sensitive key masks its value (a quoted value whole, a bare
+/// value up to its delimiter) and re-processes the remainder; a non-sensitive
+/// key runs the value through the content checks.
+fn handle_keyed_value(key_is_sensitive: bool, value: &str, out: &mut String) -> Carry {
+    if !key_is_sensitive {
+        return redact_value_then_tail(value, out);
+    }
+    // An empty value means the value is the next token.
+    if value.is_empty() {
+        return Carry::RedactNext;
+    }
+    // A quoted value may hold spaces and span tokens or lines.
+    if let Some(q) = opening_quote(value) {
+        return begin_quoted_redaction(value, q, "", out);
+    }
+    // A bare value is masked up to the next structural delimiter; the remainder
+    // (further fields of the same record) is re-processed.
+    let end = bare_value_end(value);
+    out.push_str(REDACTED);
+    redact_tail(&value[end..], out)
+}
+
+/// If `rest` begins with a `:` or `=` key/value separator, return it and the
+/// value that follows.
+fn leading_kv_separator(rest: &str) -> Option<(char, &str)> {
+    match rest.chars().next() {
+        Some(c @ (':' | '=')) => Some((c, &rest[c.len_utf8()..])),
+        _ => None,
+    }
+}
+
+/// The byte index and kind of a bare key's `:`/`=` separator: the earliest such
+/// separator, but only when no structural delimiter precedes it. A structural
+/// delimiter first means the leading element is a scalar or nested structure,
+/// not a `key:value` pair.
+fn bare_key_separator(token: &str) -> Option<(usize, char)> {
+    let (sep_idx, sep) = first_separator(token)?;
+    if let Some(s) = token.find(|c: char| is_structural(c)) {
+        if s < sep_idx {
+            return None;
+        }
+    }
+    Some((sep_idx, sep))
 }
 
 /// Whether `c` opens, closes or separates a structured value (JSON object,
@@ -922,6 +981,21 @@ mod tests {
         let deep = redact_secrets(r#"{"a":{"b":{"password":"hunter2"}}}"#);
         assert!(deep.contains("\"password\":\"«redacted»\""));
         assert!(!deep.contains("hunter2"));
+
+        // Scalar array elements are examined by format, not treated as keys: a
+        // quoted URL element keeps host and path but loses its userinfo, even
+        // though its scheme colon is not a field separator.
+        let url_array =
+            redact_secrets(r#"{"urls":["https://alice:s3cr3tTokenValue@git.example.com/r"]}"#);
+        assert!(url_array.contains("\"https://«redacted»@git.example.com/r\""));
+        assert!(!url_array.contains("s3cr3tTokenValue"));
+
+        // An opaque credential as a bare array element is masked, and a following
+        // object's field separator does not pull the element into a key.
+        let mixed = redact_secrets(r#"["sk-abcdef0123456789ABCDEF0123",{"name":"keep"}]"#);
+        assert!(mixed.contains("\"«redacted»\""));
+        assert!(mixed.contains("\"name\":\"keep\""));
+        assert!(!mixed.contains("sk-abcdef0123456789ABCDEF0123"));
     }
 
     #[test]
