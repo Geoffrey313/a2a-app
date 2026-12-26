@@ -17,10 +17,17 @@ const DEFAULT_LOCAL_STATE_DIR: &str = ".a2ad-state";
 const DEFAULT_CONFIG_RELATIVE: &str = ".a2a/config.yaml";
 
 /// Resolved daemon configuration.
+///
+/// `allowed_root` and `worktrees_root` come from the workspace block of a
+/// present `config.yaml`; they bound where project repositories and worktrees
+/// may live on this host. They are `None` when no configuration is read, in
+/// which case path-mutating project operations are refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonConfig {
     pub addr: SocketAddr,
     pub data_dir: PathBuf,
+    pub allowed_root: Option<PathBuf>,
+    pub worktrees_root: Option<PathBuf>,
 }
 
 /// Raw environment inputs, separated so resolution is testable.
@@ -29,6 +36,13 @@ pub struct EnvInputs {
     pub addr: Option<String>,
     pub data_dir: Option<String>,
     pub config_path: Option<String>,
+}
+
+/// The paths resolved from the environment and configuration.
+struct ResolvedPaths {
+    data_dir: PathBuf,
+    allowed_root: Option<PathBuf>,
+    worktrees_root: Option<PathBuf>,
 }
 
 /// A configuration resolution failure.
@@ -87,37 +101,71 @@ impl DaemonConfig {
     ) -> Result<Self, DaemonConfigError> {
         let addr = parse_loopback(env.addr.as_deref().unwrap_or(DEFAULT_ADDR))
             .map_err(DaemonConfigError::Addr)?;
-        let data_dir = Self::resolve_data_dir(&env, default_config_path, default_data_dir)?;
-        Ok(Self { addr, data_dir })
+        let paths = Self::resolve_paths(&env, default_config_path, default_data_dir)?;
+        Ok(Self {
+            addr,
+            data_dir: paths.data_dir,
+            allowed_root: paths.allowed_root,
+            worktrees_root: paths.worktrees_root,
+        })
     }
 
-    fn resolve_data_dir(
+    fn resolve_paths(
         env: &EnvInputs,
         default_config_path: &Path,
         default_data_dir: &Path,
-    ) -> Result<PathBuf, DaemonConfigError> {
-        if let Some(dir) = &env.data_dir {
-            return Ok(PathBuf::from(dir));
-        }
+    ) -> Result<ResolvedPaths, DaemonConfigError> {
         let (config_path, explicit) = match &env.config_path {
             Some(p) => (PathBuf::from(p), true),
             None => (default_config_path.to_path_buf(), false),
         };
-        // An access error is not an absence: only a confirmed non-existent
-        // config may fall back, so a present but unreadable path never
-        // silently switches the daemon to a different journal.
-        match config_path.try_exists() {
+        // A present configuration contributes the host roots and a storage
+        // location regardless of an explicit data directory, so permissions are
+        // never lost when both A2AD_DATA_DIR and A2A_CONFIG are set. An access
+        // error is not an absence: a present but unreadable path never silently
+        // switches the daemon to a different journal.
+        let from_config = match config_path.try_exists() {
             Ok(true) => {
                 let cfg =
                     a2a_core::config::load(&config_path).map_err(DaemonConfigError::Config)?;
                 a2a_core::config::validate(&cfg).map_err(DaemonConfigError::Config)?;
                 let workspace = cfg.workspace().map_err(DaemonConfigError::Config)?;
-                Ok(PathBuf::from(workspace.a2a).join(DAEMON_STATE_DIR))
+                Some((
+                    PathBuf::from(&workspace.a2a).join(DAEMON_STATE_DIR),
+                    PathBuf::from(&workspace.root),
+                    PathBuf::from(&workspace.worktrees),
+                ))
             }
-            Ok(false) if explicit => Err(DaemonConfigError::ConfigPathMissing(config_path)),
-            Ok(false) => Ok(default_data_dir.to_path_buf()),
-            Err(e) => Err(DaemonConfigError::ConfigPathInaccessible(config_path, e)),
-        }
+            // An explicitly named config that is absent is an error, unless an
+            // explicit data directory stands in for storage.
+            Ok(false) if explicit && env.data_dir.is_none() => {
+                return Err(DaemonConfigError::ConfigPathMissing(config_path));
+            }
+            Ok(false) => None,
+            // An inaccessible config is tolerated only when a data directory is
+            // given; otherwise it is a hard error, never a silent fallback.
+            Err(_) if env.data_dir.is_some() => None,
+            Err(e) => return Err(DaemonConfigError::ConfigPathInaccessible(config_path, e)),
+        };
+
+        // Storage: an explicit data directory wins, then a config-derived one,
+        // then the local default.
+        let data_dir = if let Some(dir) = &env.data_dir {
+            PathBuf::from(dir)
+        } else if let Some((data_dir, _, _)) = &from_config {
+            data_dir.clone()
+        } else {
+            default_data_dir.to_path_buf()
+        };
+        let (allowed_root, worktrees_root) = match from_config {
+            Some((_, root, worktrees)) => (Some(root), Some(worktrees)),
+            None => (None, None),
+        };
+        Ok(ResolvedPaths {
+            data_dir,
+            allowed_root,
+            worktrees_root,
+        })
     }
 
     /// Resolve configuration from the process environment and current directory.
@@ -196,6 +244,58 @@ mod tests {
         // The registry was read, not migrated: the file is unchanged.
         assert_eq!(std::fs::read(&config_path).unwrap(), original);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn present_config_loads_host_roots() {
+        let dir = tempdir();
+        let config_path = dir.join("config.yaml");
+        std::fs::write(
+            &config_path,
+            b"version: 1\nworkspace:\n  root: /ws\n  worktrees: /ws/wt\n  a2a: /ws/.a2a\n  workflows: /ws/.a2a/workflows\n",
+        )
+        .unwrap();
+        let env = EnvInputs {
+            config_path: Some(config_path.to_string_lossy().into()),
+            ..Default::default()
+        };
+        let cfg = DaemonConfig::resolve(env, Path::new("/unused"), Path::new("/default")).unwrap();
+        assert_eq!(cfg.allowed_root, Some(PathBuf::from("/ws")));
+        assert_eq!(cfg.worktrees_root, Some(PathBuf::from("/ws/wt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explicit_data_dir_with_present_config_keeps_storage_and_host_roots() {
+        let dir = tempdir();
+        let config_path = dir.join("config.yaml");
+        std::fs::write(
+            &config_path,
+            b"version: 1\nworkspace:\n  root: /ws\n  worktrees: /ws/wt\n  a2a: /ws/.a2a\n  workflows: /ws/.a2a/workflows\n",
+        )
+        .unwrap();
+        let env = EnvInputs {
+            data_dir: Some("/tmp/explicit".into()),
+            config_path: Some(config_path.to_string_lossy().into()),
+            ..Default::default()
+        };
+        let cfg = DaemonConfig::resolve(env, Path::new("/unused"), Path::new("/default")).unwrap();
+        // Storage keeps the explicit data directory; host roots come from config.
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/explicit"));
+        assert_eq!(cfg.allowed_root, Some(PathBuf::from("/ws")));
+        assert_eq!(cfg.worktrees_root, Some(PathBuf::from("/ws/wt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explicit_data_dir_has_no_host_roots() {
+        let env = EnvInputs {
+            data_dir: Some("/tmp/explicit".into()),
+            ..Default::default()
+        };
+        let cfg = DaemonConfig::resolve(env, Path::new("/none"), Path::new("/default")).unwrap();
+        assert_eq!(cfg.allowed_root, None);
+        assert_eq!(cfg.worktrees_root, None);
     }
 
     #[test]

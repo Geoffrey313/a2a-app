@@ -8,6 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use a2a_core::agents::EngineKind;
 use a2a_core::event_log::{EventStore, FileEventLog};
+use a2a_core::projects::{
+    HostPolicy, LaunchIntent, Project, ProjectError, ProjectInput, ProjectPatch, ProjectRegistry,
+    ProjectStore, Worktree, WorktreeInput, WorktreeOwner,
+};
 use a2a_core::spec::{LocalSpecProvider, SpecDocument, SpecError, SpecProvider};
 use a2a_core::workflow::{Command, CommandError, Engine, Event};
 use tokio::sync::broadcast;
@@ -47,25 +51,37 @@ struct Inner {
     agents: AgentsStore,
     provider: LocalSpecProvider,
     attached: Mutex<Option<AttachedSpec>>,
+    projects: Mutex<ProjectRegistry>,
 }
 
 impl AppState {
-    /// Build state around a restored engine and its durable store.
+    /// Build state around a restored engine, its durable store and the project
+    /// registry.
     ///
     /// The agents configuration is kept in memory only; use
     /// [`AppState::new_with_agents`] to attach a persistent agents store.
-    pub fn new(engine: Engine, store: Arc<dyn EventStore>) -> Self {
+    pub fn new(engine: Engine, store: Arc<dyn EventStore>, projects: ProjectRegistry) -> Self {
         let available = [EngineKind::Claude, EngineKind::Codex, EngineKind::Qwen]
             .into_iter()
             .collect();
-        Self::new_with_agents(engine, store, AgentsStore::in_memory(available))
+        Self::build(engine, store, AgentsStore::in_memory(available), projects)
     }
 
-    /// Build state with an explicit agents store.
+    /// Build state with an explicit agents store and an empty project registry.
     pub fn new_with_agents(
         engine: Engine,
         store: Arc<dyn EventStore>,
         agents: AgentsStore,
+    ) -> Self {
+        Self::build(engine, store, agents, ProjectRegistry::in_memory())
+    }
+
+    /// Assemble the shared state from its fully resolved parts.
+    fn build(
+        engine: Engine,
+        store: Arc<dyn EventStore>,
+        agents: AgentsStore,
+        projects: ProjectRegistry,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -77,6 +93,7 @@ impl AppState {
                 agents,
                 provider: LocalSpecProvider::new(),
                 attached: Mutex::new(None),
+                projects: Mutex::new(projects),
             }),
         }
     }
@@ -206,6 +223,74 @@ impl AppState {
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events_tx.subscribe()
     }
+
+    /// Whether a session id is currently open. Project mutations require one.
+    pub fn has_session(&self, session_id: Uuid) -> bool {
+        self.inner
+            .sessions
+            .lock()
+            .expect("sessions mutex poisoned")
+            .contains_key(&session_id)
+    }
+
+    fn projects(&self) -> std::sync::MutexGuard<'_, ProjectRegistry> {
+        self.inner.projects.lock().expect("projects mutex poisoned")
+    }
+
+    /// All projects.
+    pub fn list_projects(&self) -> Vec<Project> {
+        self.projects().list().to_vec()
+    }
+
+    /// One project by id.
+    pub fn get_project(&self, id: &str) -> Result<Project, ProjectError> {
+        self.projects().get(id).cloned()
+    }
+
+    /// Create a project (mutation).
+    pub fn create_project(&self, input: ProjectInput) -> Result<Project, ProjectError> {
+        self.projects().create(input, now_ms())
+    }
+
+    /// Import an existing local repository as a project (mutation).
+    pub fn import_project(&self, input: ProjectInput) -> Result<Project, ProjectError> {
+        self.projects().import(input, now_ms())
+    }
+
+    /// Update a project (mutation).
+    pub fn update_project(&self, id: &str, patch: ProjectPatch) -> Result<Project, ProjectError> {
+        self.projects().update(id, patch, now_ms())
+    }
+
+    /// Delete a project (mutation).
+    pub fn delete_project(&self, id: &str) -> Result<(), ProjectError> {
+        self.projects().delete(id)
+    }
+
+    /// Validate a project without mutating.
+    pub fn validate_project(&self, id: &str) -> Result<(), ProjectError> {
+        self.projects().validate(id)
+    }
+
+    /// Validate and produce the launch handoff for the New Flow entry.
+    pub fn project_launch_intent(&self, id: &str) -> Result<LaunchIntent, ProjectError> {
+        self.projects().launch_intent(id)
+    }
+
+    /// Attach a worktree to a flow or ticket (mutation).
+    pub fn add_worktree(&self, id: &str, input: WorktreeInput) -> Result<Worktree, ProjectError> {
+        self.projects().add_worktree(id, input)
+    }
+
+    /// Remove a worktree attached to the given owner (mutation).
+    pub fn remove_worktree(
+        &self,
+        id: &str,
+        name: &str,
+        owner: &WorktreeOwner,
+    ) -> Result<(), ProjectError> {
+        self.projects().remove_worktree(id, name, owner)
+    }
 }
 
 /// Current UNIX time in milliseconds.
@@ -224,9 +309,16 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let engine = Engine::replay(&opened.events)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let agents = AgentsStore::open(&config.data_dir)?;
-    Ok(AppState::new_with_agents(
+    let host = HostPolicy {
+        allowed_root: config.allowed_root.clone(),
+        worktrees_root: config.worktrees_root.clone(),
+    };
+    let projects = ProjectRegistry::load(ProjectStore::new(&config.data_dir), host)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(AppState::build(
         engine,
         Arc::new(opened.log),
         agents,
+        projects,
     ))
 }

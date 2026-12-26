@@ -1,6 +1,7 @@
 //! Typed wire contracts shared by the HTTP server and the loopback client.
 
 use a2a_core::agents::EngineProfile;
+use a2a_core::projects::WorktreeOwner;
 use a2a_core::spec::SpecPreview;
 use a2a_core::workflow::{Command, Event, FlowState};
 use serde::{Deserialize, Serialize};
@@ -90,4 +91,10 @@ pub struct AttachedSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachedSpecView {
     pub attached: Option<AttachedSpec>,
+}
+
+/// Body of a worktree removal: the owner that must match the attachment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeRemoveRequest {
+    pub owner: WorktreeOwner,
 }

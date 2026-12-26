@@ -269,6 +269,8 @@ mod tests {
         let config = DaemonConfig {
             addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: dir,
+            allowed_root: None,
+            worktrees_root: None,
         };
         let state = a2a_daemon::startup(&config).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -7,6 +7,9 @@
 use std::time::Duration;
 
 use a2a_core::agents::{EngineType, ProfileTest, RoleAssignments};
+use a2a_core::projects::{
+    LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
+};
 use a2a_core::workflow::{Command, Event};
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -15,6 +18,7 @@ use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, AttachedSpec, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage,
     ResolvedSpec, SessionHandshake, SpecResolveRequest, StateView, TestProfileRequest,
+    WorktreeRemoveRequest,
 };
 
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
@@ -302,6 +306,144 @@ where
     }
 }
 
+/// All projects.
+pub async fn list_projects(client: &Client, base: &str) -> Result<Vec<Project>, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/projects")).send().await?;
+    decode_json(resp).await
+}
+
+/// One project by id.
+pub async fn get_project(client: &Client, base: &str, id: &str) -> Result<Project, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/projects/{id}"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Create a project under an opened session.
+pub async fn create_project(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    input: &ProjectInput,
+) -> Result<Project, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/projects"))
+        .header("x-a2a-session", session_id)
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Import an existing local repository as a project under an opened session.
+pub async fn import_project(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    input: &ProjectInput,
+) -> Result<Project, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/projects/import"))
+        .header("x-a2a-session", session_id)
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Update a project under an opened session.
+pub async fn update_project(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    id: &str,
+    patch: &ProjectPatch,
+) -> Result<Project, ClientError> {
+    let resp = client
+        .put(format!("{base}/api/v1/projects/{id}"))
+        .header("x-a2a-session", session_id)
+        .json(patch)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Delete a project under an opened session.
+pub async fn delete_project(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    id: &str,
+) -> Result<(), ClientError> {
+    let resp = client
+        .delete(format!("{base}/api/v1/projects/{id}"))
+        .header("x-a2a-session", session_id)
+        .send()
+        .await?;
+    decode_empty(resp).await
+}
+
+/// Validate a project without mutating.
+pub async fn validate_project(client: &Client, base: &str, id: &str) -> Result<(), ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/projects/{id}/validate"))
+        .send()
+        .await?;
+    decode_empty(resp).await
+}
+
+/// Validate and obtain the launch handoff for the New Flow entry.
+pub async fn project_launch_intent(
+    client: &Client,
+    base: &str,
+    id: &str,
+) -> Result<LaunchIntent, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/projects/{id}/launch-intent"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Attach a worktree to a flow or ticket under an opened session.
+pub async fn add_worktree(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    id: &str,
+    input: &WorktreeInput,
+) -> Result<Worktree, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/projects/{id}/worktrees"))
+        .header("x-a2a-session", session_id)
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Remove a worktree attached to the given owner under an opened session.
+pub async fn remove_worktree(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    id: &str,
+    name: &str,
+    owner: &WorktreeOwner,
+) -> Result<(), ClientError> {
+    let resp = client
+        .delete(format!("{base}/api/v1/projects/{id}/worktrees/{name}"))
+        .header("x-a2a-session", session_id)
+        .json(&WorktreeRemoveRequest {
+            owner: owner.clone(),
+        })
+        .send()
+        .await?;
+    decode_empty(resp).await
+}
+
 async fn decode_json<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<T, ClientError> {
@@ -320,6 +462,22 @@ async fn decode_json<T: serde::de::DeserializeOwned>(
             error,
         })
     }
+}
+
+async fn decode_empty(resp: reqwest::Response) -> Result<(), ClientError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let bytes = resp.bytes().await?;
+    let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or(ApiError {
+        code: "unknown".to_string(),
+        message: format!("status {status}"),
+    });
+    Err(ClientError::Api {
+        status: status.as_u16(),
+        error,
+    })
 }
 
 /// Incremental decoder for the `data:` payloads of an SSE byte stream.

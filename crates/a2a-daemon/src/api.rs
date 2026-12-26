@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -18,13 +18,14 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use a2a_core::agents::{EngineProfile, RoleAssignments};
+use a2a_core::projects::{ProjectError, ProjectInput, ProjectPatch, WorktreeInput};
 use a2a_core::spec::{SpecError, DEFAULT_PREVIEW_BYTES, DEFAULT_PREVIEW_LINES};
 use a2a_core::workflow::{CommandError, Event};
 
 use crate::agents_store::{ProfileInput, StoreError};
 use crate::dto::{
     ApiError, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage, ResolvedSpec,
-    SpecResolveRequest, TestProfileRequest,
+    SpecResolveRequest, TestProfileRequest, WorktreeRemoveRequest,
 };
 use crate::state::{AppState, SubmitError};
 
@@ -64,6 +65,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/spec/resolve", post(post_spec_resolve))
         .route("/api/v1/spec/attach", post(post_spec_attach))
         .route("/api/v1/spec", get(get_spec))
+        .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/projects/import", post(import_project))
+        .route(
+            "/api/v1/projects/{id}",
+            get(get_project).put(update_project).delete(delete_project),
+        )
+        .route("/api/v1/projects/{id}/validate", post(validate_project))
+        .route("/api/v1/projects/{id}/launch-intent", post(launch_intent))
+        .route("/api/v1/projects/{id}/worktrees", post(add_worktree))
+        .route(
+            "/api/v1/projects/{id}/worktrees/{name}",
+            delete(remove_worktree),
+        )
         .with_state(state)
 }
 
@@ -298,6 +312,241 @@ fn spec_error(e: &SpecError) -> Response {
         SpecError::Unreadable { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "spec_unreadable"),
     };
     error(status, code, &e.to_string())
+}
+
+async fn list_projects(State(app): State<AppState>) -> Response {
+    match blocking(move || app.list_projects()).await {
+        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_project(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match blocking(move || app.get_project(&id)).await {
+        Ok(Ok(project)) => (StatusCode::OK, Json(project)).into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn create_project(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<ProjectInput>, JsonRejection>,
+) -> Response {
+    if let Err(resp) = require_session(&headers, &app) {
+        return resp;
+    }
+    let input = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match blocking(move || app.create_project(input)).await {
+        Ok(Ok(project)) => (StatusCode::CREATED, Json(project)).into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn import_project(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<ProjectInput>, JsonRejection>,
+) -> Response {
+    if let Err(resp) = require_session(&headers, &app) {
+        return resp;
+    }
+    let input = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match blocking(move || app.import_project(input)).await {
+        Ok(Ok(project)) => (StatusCode::CREATED, Json(project)).into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn update_project(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<ProjectPatch>, JsonRejection>,
+) -> Response {
+    if let Err(resp) = require_session(&headers, &app) {
+        return resp;
+    }
+    let patch = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match blocking(move || app.update_project(&id, patch)).await {
+        Ok(Ok(project)) => (StatusCode::OK, Json(project)).into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn delete_project(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_session(&headers, &app) {
+        return resp;
+    }
+    match blocking(move || app.delete_project(&id)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn validate_project(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match blocking(move || app.validate_project(&id)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn launch_intent(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match blocking(move || app.project_launch_intent(&id)).await {
+        Ok(Ok(intent)) => (StatusCode::OK, Json(intent)).into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn add_worktree(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<WorktreeInput>, JsonRejection>,
+) -> Response {
+    if let Err(resp) = require_session(&headers, &app) {
+        return resp;
+    }
+    let input = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match blocking(move || app.add_worktree(&id, input)).await {
+        Ok(Ok(worktree)) => (StatusCode::CREATED, Json(worktree)).into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn remove_worktree(
+    State(app): State<AppState>,
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Result<Json<WorktreeRemoveRequest>, JsonRejection>,
+) -> Response {
+    if let Err(resp) = require_session(&headers, &app) {
+        return resp;
+    }
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match blocking(move || app.remove_worktree(&id, &name, &req.owner)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => project_error(e),
+        Err(resp) => resp,
+    }
+}
+
+/// Run a blocking project operation off the async workers. The registry guards
+/// Git I/O behind a mutex; holding it on a Tokio worker would stall unrelated
+/// requests, so every project call is dispatched to the blocking pool.
+async fn blocking<T, F>(f: F) -> Result<T, Response>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "project_worker_failed",
+            "the project operation did not complete",
+        )
+    })
+}
+
+/// Require a valid open session for a project mutation.
+fn require_session(headers: &HeaderMap, app: &AppState) -> Result<Uuid, Response> {
+    match session_from_headers(headers) {
+        None => Err(error(
+            StatusCode::BAD_REQUEST,
+            "missing_session",
+            "a valid X-A2A-Session header is required",
+        )),
+        Some(id) if app.has_session(id) => Ok(id),
+        Some(_) => Err(error(
+            StatusCode::BAD_REQUEST,
+            "unknown_session",
+            "the session is not open",
+        )),
+    }
+}
+
+/// Decode a JSON body, keeping the typed error contract on a malformed body.
+fn parse_body<T: DeserializeOwned>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        Err(rejection) => {
+            let (status, code) = match &rejection {
+                JsonRejection::JsonDataError(_) => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "invalid_body")
+                }
+                JsonRejection::JsonSyntaxError(_) => (StatusCode::BAD_REQUEST, "invalid_body"),
+                JsonRejection::MissingJsonContentType(_) => {
+                    (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+                }
+                _ => (StatusCode::BAD_REQUEST, "invalid_body"),
+            };
+            Err(error(status, code, &rejection.to_string()))
+        }
+    }
+}
+
+/// Map a project-domain error to a typed HTTP response.
+fn project_error(e: ProjectError) -> Response {
+    let message = e.to_string();
+    let (status, code) = match e {
+        ProjectError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        ProjectError::WorktreeNotFound(_) => (StatusCode::NOT_FOUND, "worktree_not_found"),
+        ProjectError::NameEmpty => (StatusCode::UNPROCESSABLE_ENTITY, "name_empty"),
+        ProjectError::RepositoryNotFound(_) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "repository_not_found")
+        }
+        ProjectError::NotAGitRepository(_) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "not_a_git_repository")
+        }
+        ProjectError::BaseBranchMissing { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "base_branch_missing")
+        }
+        ProjectError::ProviderOutOfScope { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "provider_out_of_scope")
+        }
+        ProjectError::PathOutsideHostScope(_) => (StatusCode::FORBIDDEN, "host_scope_denied"),
+        ProjectError::WorktreeOwnerMismatch { .. } => {
+            (StatusCode::FORBIDDEN, "worktree_owner_mismatch")
+        }
+        ProjectError::WorktreeExists(_) => (StatusCode::CONFLICT, "worktree_exists"),
+        ProjectError::WorktreeForeign(_) => (StatusCode::CONFLICT, "worktree_foreign"),
+        ProjectError::WorktreeModified { .. } => (StatusCode::CONFLICT, "worktree_modified"),
+        ProjectError::WorktreeUncertain { .. } => (StatusCode::CONFLICT, "worktree_uncertain"),
+        ProjectError::ProjectHasActiveWorktrees(_) => {
+            (StatusCode::CONFLICT, "project_has_worktrees")
+        }
+        ProjectError::RepositoryLockedByWorktrees => (StatusCode::CONFLICT, "repository_locked"),
+        ProjectError::Git(_) => (StatusCode::INTERNAL_SERVER_ERROR, "git_error"),
+        ProjectError::Store(_) => (StatusCode::SERVICE_UNAVAILABLE, "persist_failed"),
+    };
+    error(status, code, &message)
 }
 
 fn to_sse(event: &Event) -> SseEvent {

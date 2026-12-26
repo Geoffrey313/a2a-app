@@ -31,6 +31,8 @@ fn state_in(dir: &Path) -> AppState {
     let config = DaemonConfig {
         addr: "127.0.0.1:0".parse().unwrap(),
         data_dir: dir.to_path_buf(),
+        allowed_root: None,
+        worktrees_root: None,
     };
     startup(&config).unwrap()
 }

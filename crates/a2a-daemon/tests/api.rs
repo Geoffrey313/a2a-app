@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use a2a_core::event_log::{EventStore, FileEventLog};
+use a2a_core::projects::{HostPolicy, ProjectRegistry, ProjectStore};
 use a2a_core::workflow::{Command, Engine, Event, FlowState};
 use a2a_daemon::api::EVENTS_PAGE_LIMIT;
 use a2a_daemon::config::DaemonConfig;
@@ -38,8 +39,16 @@ fn state_in(dir: &Path) -> AppState {
     let config = DaemonConfig {
         addr: "127.0.0.1:0".parse().unwrap(),
         data_dir: dir.to_path_buf(),
+        allowed_root: None,
+        worktrees_root: None,
     };
     startup(&config).unwrap()
+}
+
+/// A project registry for the direct-construction tests that only exercise the
+/// flow endpoints; no host root is configured, so project mutations are refused.
+fn projects_in(dir: &Path) -> ProjectRegistry {
+    ProjectRegistry::load(ProjectStore::new(dir), HostPolicy::default()).unwrap()
 }
 
 #[tokio::test]
@@ -188,6 +197,8 @@ async fn c005_01_a_second_daemon_on_the_same_directory_is_refused() {
     let config = DaemonConfig {
         addr: "127.0.0.1:0".parse().unwrap(),
         data_dir: dir.clone(),
+        allowed_root: None,
+        worktrees_root: None,
     };
     assert!(
         startup(&config).is_err(),
@@ -203,7 +214,7 @@ async fn c005_03_sse_read_failure_does_not_skip_a_confirmed_event() {
         inner: FileEventLog::open(&dir).unwrap().log,
         fail_reads: AtomicBool::new(false),
     });
-    let state = AppState::new(Engine::new(), store.clone());
+    let state = AppState::new(Engine::new(), store.clone(), projects_in(&dir));
     let (base, _server) = serve(state).await;
     let client = Client::new();
     let handshake = client::open_session(&client, &base).await.unwrap();
@@ -273,7 +284,7 @@ async fn p005_03_failed_persist_is_503_and_next_command_succeeds() {
         inner: FileEventLog::open(&dir).unwrap().log,
         fail_next: AtomicBool::new(true),
     };
-    let state = AppState::new(Engine::new(), Arc::new(store));
+    let state = AppState::new(Engine::new(), Arc::new(store), projects_in(&dir));
     let (base, _server) = serve(state).await;
     let client = Client::new();
     let handshake = client::open_session(&client, &base).await.unwrap();

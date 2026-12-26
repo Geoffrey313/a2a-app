@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod config;
 pub mod event_log;
+pub mod projects;
 pub mod spec;
 pub mod workflow;
 
