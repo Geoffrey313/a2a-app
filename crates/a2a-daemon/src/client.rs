@@ -13,6 +13,7 @@ use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
 use a2a_core::skills::SkillValidation;
+use a2a_core::tickets::Ticket;
 use a2a_core::workflow::{Command, Event};
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -26,6 +27,7 @@ use crate::dto::{
     WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
+use crate::tickets_store::{TicketInput, TicketPatch};
 
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
@@ -586,6 +588,72 @@ pub async fn remove_worktree(
         .json(&WorktreeRemoveRequest {
             owner: owner.clone(),
         })
+        .send()
+        .await?;
+    decode_empty(resp).await
+}
+
+/// Every ticket, or only those attached to one flow when `run_id` is given.
+pub async fn list_tickets(
+    client: &Client,
+    base: &str,
+    run_id: Option<&str>,
+) -> Result<Vec<Ticket>, ClientError> {
+    // Build the URL (and percent-encode the optional filter) through reqwest's
+    // re-exported Url. The base is a validated loopback URL, so parsing the
+    // static path cannot fail.
+    let raw = format!("{base}/api/v1/tickets");
+    let url = match run_id {
+        Some(flow) => reqwest::Url::parse_with_params(&raw, &[("run_id", flow)]),
+        None => reqwest::Url::parse(&raw),
+    }
+    .expect("a validated loopback base yields a valid tickets URL");
+    let resp = client.get(url).send().await?;
+    decode_json(resp).await
+}
+
+/// One ticket by id.
+pub async fn get_ticket(client: &Client, base: &str, id: &str) -> Result<Ticket, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/tickets/{id}"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Create a ticket.
+pub async fn create_ticket(
+    client: &Client,
+    base: &str,
+    input: &TicketInput,
+) -> Result<Ticket, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/tickets"))
+        .json(input)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Apply a patch to a ticket.
+pub async fn update_ticket(
+    client: &Client,
+    base: &str,
+    id: &str,
+    patch: &TicketPatch,
+) -> Result<Ticket, ClientError> {
+    let resp = client
+        .patch(format!("{base}/api/v1/tickets/{id}"))
+        .json(patch)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Delete a ticket.
+pub async fn delete_ticket(client: &Client, base: &str, id: &str) -> Result<(), ClientError> {
+    let resp = client
+        .delete(format!("{base}/api/v1/tickets/{id}"))
         .send()
         .await?;
     decode_empty(resp).await

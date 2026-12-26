@@ -16,6 +16,8 @@ export interface FlowEvent {
 export interface StateView {
   state: FlowState;
   cursor: number;
+  // Stable identity of the flow a ticket can be attached to and listed by.
+  flow_id: string;
 }
 
 export interface SessionHandshake {
@@ -234,4 +236,38 @@ export interface WorkflowBodyRequest {
 export interface ValidationOutcome {
   valid: boolean;
   message?: string;
+}
+
+// --- Local ticket tracker ---
+
+// Ticket lifecycle, kept distinct from FlowState: a ticket's state never mixes
+// with the flow's own state.
+export type TicketState = 'todo' | 'in_progress' | 'blocked' | 'done' | 'cancelled';
+
+export interface Ticket {
+  id: string;
+  title: string;
+  state: TicketState;
+  deps: string[];
+  run_id: string | null;
+  acceptance: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface TicketInput {
+  title: string;
+  state?: TicketState;
+  deps?: string[];
+  run_id?: string | null;
+  acceptance?: string;
+}
+
+// An absent field is left unchanged. A blank run_id detaches the ticket.
+export interface TicketPatch {
+  title?: string;
+  state?: TicketState;
+  deps?: string[];
+  run_id?: string | null;
+  acceptance?: string;
 }

@@ -13,6 +13,7 @@ use a2a_core::projects::{
     ProjectStore, Worktree, WorktreeInput, WorktreeOwner,
 };
 use a2a_core::spec::{LocalSpecProvider, SpecDocument, SpecError, SpecProvider};
+use a2a_core::tickets::Ticket;
 use a2a_core::workflow::{Command, CommandError, Engine, Event};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -22,8 +23,15 @@ use crate::config::DaemonConfig;
 use crate::dto::{AttachedSpec, SessionHandshake, StateView, PROTOCOL_VERSION};
 use crate::skills_store::SkillsStore;
 use crate::templates_store::TemplatesStore;
+use crate::tickets_store::{
+    StoreError as TicketStoreError, TicketInput, TicketPatch, TicketsStore,
+};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Stable identity of the single flow the daemon currently manages, surfaced in
+/// the state view so a ticket can be attached to the flow and listed back by it.
+pub const LOCAL_FLOW_ID: &str = "local";
 
 /// An opened UI session.
 #[derive(Debug, Clone)]
@@ -56,6 +64,7 @@ struct Inner {
     projects: Mutex<ProjectRegistry>,
     skills: SkillsStore,
     templates: TemplatesStore,
+    tickets: TicketsStore,
 }
 
 impl AppState {
@@ -74,6 +83,7 @@ impl AppState {
             ProjectRegistry::in_memory(),
             SkillsStore::in_memory(),
             TemplatesStore::in_memory(),
+            TicketsStore::in_memory(),
         )
     }
 
@@ -91,6 +101,7 @@ impl AppState {
             ProjectRegistry::in_memory(),
             SkillsStore::in_memory(),
             TemplatesStore::in_memory(),
+            TicketsStore::in_memory(),
         )
     }
 
@@ -110,6 +121,7 @@ impl AppState {
             projects,
             SkillsStore::in_memory(),
             TemplatesStore::in_memory(),
+            TicketsStore::in_memory(),
         )
     }
 
@@ -121,6 +133,7 @@ impl AppState {
         projects: ProjectRegistry,
         skills: SkillsStore,
         templates: TemplatesStore,
+        tickets: TicketsStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -135,6 +148,7 @@ impl AppState {
                 projects: Mutex::new(projects),
                 skills,
                 templates,
+                tickets,
             }),
         }
     }
@@ -199,6 +213,31 @@ impl AppState {
         &self.inner.templates
     }
 
+    /// Every ticket, or only those attached to `run_id` when one is given.
+    pub fn list_tickets(&self, run_id: Option<&str>) -> Vec<Ticket> {
+        self.inner.tickets.list(run_id)
+    }
+
+    /// One ticket by id.
+    pub fn get_ticket(&self, id: &str) -> Option<Ticket> {
+        self.inner.tickets.get(id)
+    }
+
+    /// Create a ticket (mutation).
+    pub fn create_ticket(&self, input: TicketInput) -> Result<Ticket, TicketStoreError> {
+        self.inner.tickets.create(input, now_ms())
+    }
+
+    /// Update a ticket (mutation).
+    pub fn update_ticket(&self, id: &str, patch: TicketPatch) -> Result<Ticket, TicketStoreError> {
+        self.inner.tickets.update(id, patch, now_ms())
+    }
+
+    /// Delete a ticket (mutation).
+    pub fn delete_ticket(&self, id: &str) -> Result<(), TicketStoreError> {
+        self.inner.tickets.delete(id)
+    }
+
     /// Register a session and return the initial state snapshot.
     pub fn open_session(&self) -> SessionHandshake {
         let session_id = Uuid::new_v4();
@@ -230,6 +269,7 @@ impl AppState {
         StateView {
             state: engine.state(),
             cursor: engine.cursor(),
+            flow_id: LOCAL_FLOW_ID.to_string(),
         }
     }
 
@@ -368,6 +408,7 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         .map_err(|e| io::Error::other(e.to_string()))?;
     let skills = SkillsStore::open(&config.data_dir)?;
     let templates = TemplatesStore::open(&config.data_dir)?;
+    let tickets = TicketsStore::open(&config.data_dir)?;
     Ok(AppState::build(
         engine,
         Arc::new(opened.log),
@@ -375,5 +416,6 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         projects,
         skills,
         templates,
+        tickets,
     ))
 }

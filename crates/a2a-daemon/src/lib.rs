@@ -9,6 +9,7 @@ pub mod dto;
 pub mod skills_store;
 pub mod state;
 pub mod templates_store;
+pub mod tickets_store;
 
 use std::net::SocketAddr;
 

@@ -21,6 +21,7 @@ use a2a_core::agents::{EngineProfile, RoleAssignments};
 use a2a_core::projects::{ProjectError, ProjectInput, ProjectPatch, WorktreeInput};
 use a2a_core::spec::{SpecError, DEFAULT_PREVIEW_BYTES, DEFAULT_PREVIEW_LINES};
 use a2a_core::templates::{self, TemplateBody, VersionedTemplate};
+use a2a_core::tickets::TicketError;
 use a2a_core::workflow::{CommandError, Event};
 
 use crate::agents_store::{ProfileInput, StoreError};
@@ -33,6 +34,7 @@ use crate::dto::{
 use crate::skills_store::{RolesInput, SkillInput, StoreError as SkillStoreError};
 use crate::state::{AppState, SubmitError};
 use crate::templates_store::StoreError as TemplateStoreError;
+use crate::tickets_store::{StoreError as TicketStoreError, TicketInput, TicketPatch};
 
 const SESSION_HEADER: &str = "x-a2a-session";
 
@@ -96,6 +98,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workflows/{id}/validate",
             post(post_workflow_validate),
+        )
+        .route("/api/v1/tickets", get(get_tickets).post(post_ticket))
+        .route(
+            "/api/v1/tickets/{id}",
+            get(get_ticket).patch(patch_ticket).delete(delete_ticket),
         )
         .with_state(state)
 }
@@ -996,6 +1003,97 @@ fn template_store_error(e: TemplateStoreError) -> Response {
             &format!("expected base revision {expected}, got {got}"),
         ),
         TemplateStoreError::Io(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
+    }
+}
+
+/// Optional filter for the ticket list: restrict to one flow by its identity.
+#[derive(Deserialize)]
+struct TicketsQuery {
+    run_id: Option<String>,
+}
+
+async fn get_tickets(State(app): State<AppState>, Query(q): Query<TicketsQuery>) -> Response {
+    let tickets = app.list_tickets(q.run_id.as_deref());
+    (StatusCode::OK, Json(tickets)).into_response()
+}
+
+async fn post_ticket(
+    State(app): State<AppState>,
+    body: Result<Json<TicketInput>, JsonRejection>,
+) -> Response {
+    let input = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.create_ticket(input) {
+        Ok(ticket) => (StatusCode::OK, Json(ticket)).into_response(),
+        Err(e) => ticket_store_error(e),
+    }
+}
+
+async fn get_ticket(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.get_ticket(&id) {
+        Some(ticket) => (StatusCode::OK, Json(ticket)).into_response(),
+        None => error(
+            StatusCode::NOT_FOUND,
+            "unknown_ticket",
+            "no ticket has that id",
+        ),
+    }
+}
+
+async fn patch_ticket(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<TicketPatch>, JsonRejection>,
+) -> Response {
+    let patch = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.update_ticket(&id, patch) {
+        Ok(ticket) => (StatusCode::OK, Json(ticket)).into_response(),
+        Err(e) => ticket_store_error(e),
+    }
+}
+
+async fn delete_ticket(State(app): State<AppState>, Path(id): Path<String>) -> Response {
+    match app.delete_ticket(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => ticket_store_error(e),
+    }
+}
+
+/// Map a tickets-store failure to the typed HTTP error contract. A cycle or an
+/// unknown dependency is a conflict in the submitted graph; other invalid
+/// fields are unprocessable; a still-referenced delete is a conflict.
+fn ticket_store_error(e: TicketStoreError) -> Response {
+    match e {
+        TicketStoreError::UnknownTicket => error(
+            StatusCode::NOT_FOUND,
+            "unknown_ticket",
+            "no ticket has that id",
+        ),
+        TicketStoreError::Invalid(err) => {
+            let (status, code) = match err {
+                TicketError::DependencyCycle { .. } => (StatusCode::CONFLICT, "dependency_cycle"),
+                TicketError::UnknownDependency { .. } => {
+                    (StatusCode::CONFLICT, "unknown_dependency")
+                }
+                _ => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_ticket"),
+            };
+            error(status, code, &err.to_string())
+        }
+        TicketStoreError::Referenced { by } => error(
+            StatusCode::CONFLICT,
+            "ticket_referenced",
+            &format!("ticket is still a dependency of '{by}'"),
+        ),
+        TicketStoreError::Io(err) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "persist_failed",
             &err.to_string(),

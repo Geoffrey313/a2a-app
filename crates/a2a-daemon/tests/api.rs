@@ -1115,3 +1115,216 @@ async fn validate_reports_an_invalid_candidate_with_a_message() {
     assert!(outcome.message.unwrap().contains("review_mode"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// --- Local ticket tracker: CRUD, dependency graph, flow attachment ---
+
+use a2a_daemon::tickets_store::{TicketInput, TicketPatch, TicketsStore};
+
+fn ticket_input(title: &str, deps: Vec<String>, run_id: Option<&str>) -> TicketInput {
+    TicketInput {
+        title: title.to_string(),
+        state: a2a_core::tickets::TicketState::Todo,
+        deps,
+        run_id: run_id.map(|r| r.to_string()),
+        acceptance: String::new(),
+    }
+}
+
+// CA-01: a ticket is created, changes state and exposes its dependencies.
+#[tokio::test]
+async fn ca020_01_ticket_is_created_changes_state_and_exposes_dependencies() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let a = client::create_ticket(&client, &base, &ticket_input("base", vec![], None))
+        .await
+        .unwrap();
+    assert_eq!(a.state, a2a_core::tickets::TicketState::Todo);
+
+    // A dependent ticket exposes its prerequisite.
+    let b = client::create_ticket(
+        &client,
+        &base,
+        &ticket_input("dependent", vec![a.id.clone()], None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b.deps, vec![a.id.clone()]);
+
+    // Changing state is an explicit mutation surfaced on read-back.
+    let patch = TicketPatch {
+        state: Some(a2a_core::tickets::TicketState::InProgress),
+        ..Default::default()
+    };
+    let moved = client::update_ticket(&client, &base, &a.id, &patch)
+        .await
+        .unwrap();
+    assert_eq!(moved.state, a2a_core::tickets::TicketState::InProgress);
+    let read = client::get_ticket(&client, &base, &a.id).await.unwrap();
+    assert_eq!(read.state, a2a_core::tickets::TicketState::InProgress);
+
+    assert_eq!(
+        client::list_tickets(&client, &base, None)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// CA-02: a cyclic dependency is refused with a typed 409 and the graph is kept.
+#[tokio::test]
+async fn ca020_02_cyclic_dependency_is_refused_and_graph_preserved() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let a = client::create_ticket(&client, &base, &ticket_input("a", vec![], None))
+        .await
+        .unwrap();
+    let b = client::create_ticket(&client, &base, &ticket_input("b", vec![a.id.clone()], None))
+        .await
+        .unwrap();
+
+    // a -> b would close a cycle b -> a -> b: a 409 dependency_cycle.
+    let resp = client
+        .patch(format!("{base}/api/v1/tickets/{}", a.id))
+        .json(&TicketPatch {
+            deps: Some(vec![b.id.clone()]),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 409);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("\"code\":\"dependency_cycle\""));
+
+    // The rejected mutation left the stored graph untouched.
+    assert!(client::get_ticket(&client, &base, &a.id)
+        .await
+        .unwrap()
+        .deps
+        .is_empty());
+    assert_eq!(
+        client::get_ticket(&client, &base, &b.id)
+            .await
+            .unwrap()
+            .deps,
+        vec![a.id]
+    );
+
+    // An unknown dependency is likewise refused as a 409 conflict in the graph.
+    let resp = client
+        .post(format!("{base}/api/v1/tickets"))
+        .json(&ticket_input("c", vec!["ghost".to_string()], None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 409);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("\"code\":\"unknown_dependency\""));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// CA-del: deleting a still-referenced ticket is refused; an unreferenced one is
+// removed. An unknown id is a 404.
+#[tokio::test]
+async fn ca020_del_referenced_delete_refused_unreferenced_delete_succeeds() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    let a = client::create_ticket(&client, &base, &ticket_input("a", vec![], None))
+        .await
+        .unwrap();
+    let b = client::create_ticket(&client, &base, &ticket_input("b", vec![a.id.clone()], None))
+        .await
+        .unwrap();
+
+    // a is referenced by b: a 409 ticket_referenced, a survives.
+    let resp = client
+        .delete(format!("{base}/api/v1/tickets/{}", a.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 409);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("\"code\":\"ticket_referenced\""));
+    assert!(client::get_ticket(&client, &base, &a.id).await.is_ok());
+
+    // b depends on nothing else: delete succeeds with 204, then a can go too.
+    let resp = client
+        .delete(format!("{base}/api/v1/tickets/{}", b.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 204);
+    client::delete_ticket(&client, &base, &a.id).await.unwrap();
+    assert!(client::list_tickets(&client, &base, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Deleting an unknown id is a 404.
+    let resp = client
+        .delete(format!("{base}/api/v1/tickets/does-not-exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 404);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// L3: a ticket is attached to the daemon's single flow by its stable id, is
+// retrieved by that flow after a reload, and the attachment leaves the flow
+// state unchanged.
+#[tokio::test]
+async fn ca020_l3_ticket_attaches_to_the_flow_and_survives_reload() {
+    let dir = tempdir();
+    let (base, _server) = serve(state_in(&dir)).await;
+    let client = Client::new();
+
+    // The flow identity is sourced from the daemon, not hardcoded by callers.
+    let before = client::get_state(&client, &base).await.unwrap();
+    assert_eq!(before.state, FlowState::Idle);
+    let flow_id = before.flow_id.clone();
+    assert!(!flow_id.is_empty());
+
+    client::create_ticket(
+        &client,
+        &base,
+        &ticket_input("attached", vec![], Some(&flow_id)),
+    )
+    .await
+    .unwrap();
+
+    // Attaching a ticket does not move the flow's own state.
+    let after = client::get_state(&client, &base).await.unwrap();
+    assert_eq!(after.state, FlowState::Idle);
+
+    // The flow's tickets are listed by the flow id over the wire.
+    let listed = client::list_tickets(&client, &base, Some(&flow_id))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+
+    // Reload: a fresh store opened on the same data dir still finds the ticket
+    // attached to its flow. The live daemon keeps the journal lock, so the
+    // reload is proven at the persisted store rather than by a second daemon.
+    let reloaded = TicketsStore::open(&dir).unwrap().list(Some(&flow_id));
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded[0].run_id.as_deref(), Some(flow_id.as_str()));
+    std::fs::remove_dir_all(&dir).ok();
+}
