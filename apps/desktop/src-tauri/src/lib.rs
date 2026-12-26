@@ -87,8 +87,14 @@ impl DesktopState {
 
 /// Ask the operator to confirm a workspace folder in a native dialog. The
 /// decision is produced in the native layer, so a WebView cannot grant it.
-fn native_confirm_folder<R: tauri::Runtime>(app: &tauri::AppHandle<R>, root: &Path) -> bool {
+///
+/// The dialog is opened non-blocking: the graphical loop (the main thread)
+/// drives it while the async command awaits the decision over a oneshot
+/// channel. A blocking wait here would deadlock, because opening the dialog
+/// itself needs the main thread.
+async fn native_confirm_folder<R: tauri::Runtime>(app: &tauri::AppHandle<R>, root: &Path) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
     app.dialog()
         .message(format!(
             "Use this folder as your A2A workspace?\n{}",
@@ -96,7 +102,10 @@ fn native_confirm_folder<R: tauri::Runtime>(app: &tauri::AppHandle<R>, root: &Pa
         ))
         .title("Confirm workspace folder")
         .buttons(MessageDialogButtons::OkCancel)
-        .blocking_show()
+        .show(move |decision| {
+            let _ = tx.send(decision);
+        });
+    rx.await.unwrap_or(false)
 }
 
 /// Whether a selection is to create a fresh workspace or import an existing one.
@@ -209,23 +218,32 @@ struct ConfirmedFolder {
 /// native dialog, so the WebView cannot grant the confirmation by itself. Only
 /// on approval is the canonical folder recorded, and a later
 /// `select_workspace_target` can act only on a folder confirmed here. A decline
-/// or cancel clears any prior confirmation, so no usable selection is left
-/// behind. The folder must be an existing directory.
+/// or cancel clears any prior confirmation and the whole selection context, so
+/// no usable selection is left behind. The folder must be an existing directory.
 #[tauri::command]
-fn confirm_workspace_folder<R: tauri::Runtime>(
+async fn confirm_workspace_folder<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, DesktopState>,
     path: String,
 ) -> Result<ConfirmedFolder, OnboardingIpcError> {
     let auth = AuthorizedWorkspace::authorize(Path::new(&path), None)?;
     let root = auth.root().to_path_buf();
-    let approved = match &*state.confirmer.lock().unwrap() {
-        Confirmer::NativeDialog => native_confirm_folder(&app, &root),
+    // Read the decision source and release the lock before awaiting the dialog;
+    // a mutex guard must not be held across an await point.
+    let fixed: Option<bool> = match &*state.confirmer.lock().unwrap() {
+        Confirmer::NativeDialog => None,
         #[cfg(test)]
-        Confirmer::Fixed(decision) => *decision,
+        Confirmer::Fixed(decision) => Some(*decision),
+    };
+    let approved = match fixed {
+        Some(decision) => decision,
+        None => native_confirm_folder(&app, &root).await,
     };
     if !approved {
+        // A refusal invalidates the confirmation and the whole selection
+        // context in the native layer, so no earlier selection stays usable.
         *state.confirmed.lock().unwrap() = None;
+        *state.selection.lock().unwrap() = None;
         return Err(OnboardingIpcError::NotConfirmed);
     }
     *state.confirmed.lock().unwrap() = Some(root.clone());
@@ -290,16 +308,23 @@ fn select_workspace_target(
     })
 }
 
-/// Read the current selection, refusing when none was made natively.
+/// Read the current selection, refusing when none was made natively and when
+/// its folder is no longer the confirmed one. Tying access to an active
+/// confirmation means a refused or cancelled confirmation leaves no earlier
+/// selection usable, even though the field was set by a prior accepted one.
 fn current_selection(
     state: &State<'_, DesktopState>,
 ) -> Result<WorkspaceSelection, OnboardingIpcError> {
-    state
+    let selection = state
         .selection
         .lock()
         .unwrap()
         .clone()
-        .ok_or(OnboardingIpcError::NoSelection)
+        .ok_or(OnboardingIpcError::NoSelection)?;
+    match state.confirmed.lock().unwrap().as_deref() {
+        Some(confirmed) if confirmed == selection.root => Ok(selection),
+        _ => Err(OnboardingIpcError::NotConfirmed),
+    }
 }
 
 /// Preview an existing installation under the selected workspace, read-only.
@@ -1306,8 +1331,8 @@ states:
     // selection drives a real create against the filesystem, and the resulting
     // workspace is then previewed for import and read back, all through the
     // registered commands over the real IPC boundary.
-    #[test]
-    fn onboarding_ipc_creates_selects_and_previews_a_workspace() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboarding_ipc_creates_selects_and_previews_a_workspace() {
         let app = configure(mock_builder())
             .manage(DesktopState {
                 client: local_client(),
@@ -1588,11 +1613,12 @@ states:
         std::fs::remove_dir_all(&ws).ok();
     }
 
-    // The native confirmation gates the selection: a declined confirmation
-    // records nothing and leaves no usable selection, while an approved one
-    // opens the operations. The decision stands in for the native dialog.
-    #[test]
-    fn a_declined_native_confirmation_records_no_usable_selection() {
+    // The native confirmation gates the selection across its whole lifecycle:
+    // an approval opens the operations; confirming a different folder makes the
+    // earlier selection unusable; a decline clears the selection context; and a
+    // later approval reopens it. The decision stands in for the native dialog.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_declined_native_confirmation_records_no_usable_selection() {
         let app = configure(mock_builder())
             .manage(DesktopState {
                 client: local_client(),
@@ -1607,48 +1633,73 @@ states:
             .build()
             .expect("failed to build webview");
 
-        let root = std::env::temp_dir().join(format!("a2a-onb-decl-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let root = root.canonicalize().unwrap();
-        init_repo(&root.join("repo"));
+        // An existing workspace at A, so a preview is possible once confirmed.
+        let dir_a = std::env::temp_dir().join(format!("a2a-onb-a-{}", uuid::Uuid::new_v4()));
+        let a2a = dir_a.join(".a2a");
+        std::fs::create_dir_all(&a2a).unwrap();
+        let dir_a = dir_a.canonicalize().unwrap();
+        let a2a = dir_a.join(".a2a");
+        std::fs::write(
+            a2a.join("config.yaml"),
+            format!(
+                "version: 1\nworkspace:\n  root: {a}\n  worktrees: {a}/worktrees\n  a2a: {a}/.a2a\n  workflows: {a}/.a2a/workflows\n",
+                a = dir_a.display()
+            ),
+        )
+        .unwrap();
+        let dir_b = std::env::temp_dir().join(format!("a2a-onb-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let dir_b = dir_b.canonicalize().unwrap();
 
-        // Declined: the confirmation is refused and no selection is usable.
+        // Declined to begin with: the confirmation is refused, nothing usable.
         let declined = invoke(
             &webview,
             "confirm_workspace_folder",
-            json!({ "path": root.to_string_lossy() }),
+            json!({ "path": dir_a.to_string_lossy() }),
         )
         .unwrap_err();
         assert_eq!(declined["kind"], "not_confirmed");
-        let refused = invoke(
-            &webview,
-            "select_workspace_target",
-            json!({ "path": root.to_string_lossy(), "mode": "create" }),
-        )
-        .unwrap_err();
-        assert_eq!(refused["kind"], "not_confirmed");
 
-        // The operator approves: now the confirmation records and the selection
-        // opens the create operation.
+        // The operator approves A: the selection opens and a preview succeeds.
         *app.state::<DesktopState>().confirmer.lock().unwrap() = Confirmer::Fixed(true);
         invoke(
             &webview,
             "confirm_workspace_folder",
-            json!({ "path": root.to_string_lossy() }),
+            json!({ "path": dir_a.to_string_lossy() }),
         )
         .unwrap();
-        let info: SelectionInfo = serde_json::from_value(body_json(
-            invoke(
-                &webview,
-                "select_workspace_target",
-                json!({ "path": root.to_string_lossy(), "mode": "create" }),
-            )
-            .unwrap(),
-        ))
+        invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": dir_a.to_string_lossy(), "mode": "import" }),
+        )
         .unwrap();
-        assert!(!info.config_exists);
+        assert!(invoke(&webview, "preview_workspace_import", json!({})).is_ok());
 
-        std::fs::remove_dir_all(&root).ok();
+        // Confirming a different folder B makes the earlier A selection unusable,
+        // because access is tied to the currently confirmed folder.
+        invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": dir_b.to_string_lossy() }),
+        )
+        .unwrap();
+        let stale = invoke(&webview, "preview_workspace_import", json!({})).unwrap_err();
+        assert_eq!(stale["kind"], "not_confirmed");
+
+        // A cancelled confirmation clears the selection context entirely.
+        *app.state::<DesktopState>().confirmer.lock().unwrap() = Confirmer::Fixed(false);
+        invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": dir_a.to_string_lossy() }),
+        )
+        .unwrap_err();
+        let cleared = invoke(&webview, "preview_workspace_import", json!({})).unwrap_err();
+        assert_eq!(cleared["kind"], "no_selection");
+
+        std::fs::remove_dir_all(&dir_a).ok();
+        std::fs::remove_dir_all(&dir_b).ok();
     }
 
     // The effective data directory of an import honors an external

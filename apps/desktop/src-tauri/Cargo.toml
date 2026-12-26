@@ -25,6 +25,9 @@ serde_json = { workspace = true }
 # Loopback client to the daemon; no TLS needed for 127.0.0.1.
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tauri-plugin-dialog = "2.9.0"
+# A oneshot channel carries the native dialog's decision back to the async
+# command without blocking the main thread.
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
