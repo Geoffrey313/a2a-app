@@ -269,17 +269,39 @@ pub fn reconcile(
 /// It never adds content and preserves the surrounding layout.
 pub fn redact_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut rest = text;
     let mut carry = Carry::None;
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            // A quoted value under redaction continues across the line break, so
-            // the newline is part of the secret and is suppressed. Otherwise the
-            // line layout is preserved.
+    while !rest.is_empty() {
+        // Whitespace between tokens, newlines included, is emitted to preserve
+        // layout, except inside a quoted value under redaction, where it is part
+        // of the secret and dropped. Scanning the whole text (rather than line by
+        // line) is what lets a multi-line JSON object be parsed as one value.
+        let ws_end = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        if ws_end > 0 {
             if !matches!(carry, Carry::RedactUntilQuote(_)) {
-                out.push('\n');
+                out.push_str(&rest[..ws_end]);
+            }
+            rest = &rest[ws_end..];
+            if rest.is_empty() {
+                break;
             }
         }
-        carry = redact_line(line, carry, &mut out);
+        // A JSON object or array, possibly spanning lines, at a clean boundary is
+        // redacted by parsing it over the whole remaining text, so nested fields,
+        // quoted keys with any spacing, scheme colons in values and a separator
+        // fused with its value are all handled structurally.
+        if matches!(carry, Carry::None) && rest.starts_with(['{', '[']) {
+            if let Some(consumed) = redact_json_prefix(rest, &mut out) {
+                rest = &rest[consumed..];
+                continue;
+            }
+        }
+        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..tok_end];
+        rest = &rest[tok_end..];
+        carry = process_token(token, carry, &mut out);
     }
     out
 }
@@ -311,41 +333,6 @@ enum Carry {
     /// Inside a quoted value being redacted; consume tokens until the matching
     /// closing quote, which ends the value.
     RedactUntilQuote(char),
-}
-
-fn redact_line(line: &str, carry_in: Carry, out: &mut String) -> Carry {
-    let mut rest = line;
-    let mut carry = carry_in;
-    while !rest.is_empty() {
-        let ws_end = rest
-            .find(|c: char| !c.is_whitespace())
-            .unwrap_or(rest.len());
-        let ws = &rest[..ws_end];
-        rest = &rest[ws_end..];
-        // Whitespace inside a quoted value is part of the secret: drop it.
-        if !matches!(carry, Carry::RedactUntilQuote(_)) {
-            out.push_str(ws);
-        }
-        if rest.is_empty() {
-            break;
-        }
-        // A JSON object or array is redacted by parsing it, so nested fields,
-        // quoted keys with any spacing, scheme colons in string values and a
-        // separator fused with its value are all handled structurally rather
-        // than by the token heuristic. Only outside a quoted value already under
-        // redaction, and only on a clean boundary (`carry` is `None`).
-        if matches!(carry, Carry::None) && rest.starts_with(['{', '[']) {
-            if let Some(consumed) = redact_json_prefix(rest, out) {
-                rest = &rest[consumed..];
-                continue;
-            }
-        }
-        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let token = &rest[..tok_end];
-        rest = &rest[tok_end..];
-        carry = process_token(token, carry, out);
-    }
-    carry
 }
 
 fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
@@ -791,47 +778,20 @@ fn redact_json_value(value: &mut serde_json::Value) {
     }
 }
 
-/// Mask a JSON string scalar by format, independent of any field name: a
-/// credential-bearing URL keeps its scheme, host and path but loses its
-/// userinfo, and an opaque credential is masked whole. Returns `None` when the
-/// string holds neither, so ordinary text is kept. The whole string is the
-/// value here (it came from the parser), so there is no trailing field to bound.
+/// Mask secrets inside a JSON string scalar, independent of any field name. The
+/// content is run back through the redaction, so a credential is caught whether
+/// it is the whole value (a URL or opaque token) or embedded in free text (a
+/// `key=value`, a `Bearer <cred>`, or an opaque run among ordinary words).
+/// Returns `None` when nothing changed, so plain text is kept verbatim. This
+/// terminates: a field value is a strictly shorter slice than the fragment that
+/// contained it, so any nested structure bottoms out.
 fn redact_scalar_string(text: &str) -> Option<String> {
-    if let Some(masked) = mask_url_userinfo(text) {
-        return Some(masked);
+    let redacted = redact_secrets(text);
+    if redacted != text {
+        Some(redacted)
+    } else {
+        None
     }
-    if is_opaque_secret(text) {
-        return Some(REDACTED.to_string());
-    }
-    None
-}
-
-/// If `text` is a whole `scheme://user:pass@host/...` URL carrying userinfo,
-/// return it with the userinfo replaced by the marker. Unlike `redact_url_prefix`
-/// this is not bounded to a field delimiter, because a parsed JSON string has no
-/// trailing field: a `,` or `}` inside it is literal content, not a separator.
-fn mask_url_userinfo(text: &str) -> Option<String> {
-    let scheme_end = text.find("://")?;
-    if scheme_end == 0
-        || !text[..scheme_end]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return None;
-    }
-    let rest = &text[scheme_end + 3..];
-    let at = rest.find('@')?;
-    let path = rest.find('/').unwrap_or(rest.len());
-    // An '@' after the first path separator is not userinfo.
-    if at >= path {
-        return None;
-    }
-    Some(format!(
-        "{}://{}{}",
-        &text[..scheme_end],
-        REDACTED,
-        &rest[at..]
-    ))
 }
 
 #[cfg(test)]
@@ -1164,6 +1124,44 @@ mod tests {
         let malformed = redact_secrets(r#"{"token":"abc""#);
         assert!(malformed.contains("\"token\":\"«redacted»\""));
         assert!(!malformed.contains("abc"));
+
+        // A secret embedded in the free text of a non-sensitive field is masked:
+        // the field's content is itself run through the redaction.
+        let embedded_opaque =
+            redact_secrets(r#"{"log":"starting sk-abcdef0123456789ABCDEF0123 run"}"#);
+        assert!(embedded_opaque.contains("«redacted»"));
+        assert!(!embedded_opaque.contains("sk-abcdef0123456789ABCDEF0123"));
+        let embedded_url = redact_secrets(
+            r#"{"note":"clone https://alice:s3cr3tTokenValue@git.example.com/repo now"}"#,
+        );
+        assert!(embedded_url.contains("https://«redacted»@git.example.com/repo"));
+        assert!(!embedded_url.contains("s3cr3tTokenValue"));
+        // An assignment embedded in a field's text is masked too.
+        let embedded_kv = redact_secrets(r#"{"detail":"env password=hunter2 set"}"#);
+        assert!(embedded_kv.contains("password=«redacted»"));
+        assert!(!embedded_kv.contains("hunter2"));
+    }
+
+    #[test]
+    fn multiline_json_objects_are_parsed_and_redacted() {
+        // A pretty-printed object spanning several lines is parsed as one value,
+        // not left to a line-by-line heuristic that never sees it close.
+        let pretty = redact_secrets("{\n  \"api_key\": \"s3cr3tValue\",\n  \"name\": \"keep\"\n}");
+        assert!(pretty.contains("\"api_key\":\"«redacted»\""));
+        assert!(pretty.contains("\"name\":\"keep\""));
+        assert!(!pretty.contains("s3cr3tValue"));
+
+        // A multi-line object after a free-text line: the text line is kept and
+        // the object is still parsed across the break.
+        let after_text = redact_secrets("event\n{\n  \"token\": \"abc\"\n}");
+        assert!(after_text.contains("event"));
+        assert!(after_text.contains("\"token\":\"«redacted»\""));
+        assert!(!after_text.contains("abc"));
+
+        // A deep multi-line object masks a nested sensitive field at every level.
+        let deep = redact_secrets("{\n  \"meta\": {\n    \"password\": \"hunter2\"\n  }\n}");
+        assert!(deep.contains("\"password\":\"«redacted»\""));
+        assert!(!deep.contains("hunter2"));
     }
 
     #[test]
