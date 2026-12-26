@@ -24,6 +24,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Loopback client to the daemon; no TLS needed for 127.0.0.1.
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tauri-plugin-dialog = "2.9.0"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

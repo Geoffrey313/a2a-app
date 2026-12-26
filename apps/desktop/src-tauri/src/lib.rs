@@ -55,6 +55,20 @@ pub struct DesktopState {
     /// recorded or read only after the folder is confirmed here, so a path is
     /// never memorized or read without a confirmation step in the native layer.
     confirmed: Mutex<Option<PathBuf>>,
+    /// How a folder is confirmed in the native layer. In production the operator
+    /// approves the folder in a native dialog, so the decision is the native
+    /// layer's, not a value the WebView supplies. Tests inject a decision in
+    /// place of the dialog.
+    confirmer: Mutex<Confirmer>,
+}
+
+/// The source of the native confirmation decision for a workspace folder.
+enum Confirmer {
+    /// Ask the operator in a native dialog (production).
+    NativeDialog,
+    /// A decision injected by a test in place of the dialog.
+    #[cfg(test)]
+    Fixed(bool),
 }
 
 impl DesktopState {
@@ -66,8 +80,23 @@ impl DesktopState {
             base,
             selection: Mutex::new(None),
             confirmed: Mutex::new(None),
+            confirmer: Mutex::new(Confirmer::NativeDialog),
         })
     }
+}
+
+/// Ask the operator to confirm a workspace folder in a native dialog. The
+/// decision is produced in the native layer, so a WebView cannot grant it.
+fn native_confirm_folder<R: tauri::Runtime>(app: &tauri::AppHandle<R>, root: &Path) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    app.dialog()
+        .message(format!(
+            "Use this folder as your A2A workspace?\n{}",
+            root.display()
+        ))
+        .title("Confirm workspace folder")
+        .buttons(MessageDialogButtons::OkCancel)
+        .blocking_show()
 }
 
 /// Whether a selection is to create a fresh workspace or import an existing one.
@@ -176,18 +205,29 @@ struct ConfirmedFolder {
 
 /// Confirm a workspace folder in the native layer before it can be selected.
 ///
-/// This is the confirmation step the WebView cannot skip: in production it is
-/// driven by the operator's explicit action (the OS folder picker when one is
-/// available, otherwise a typed path confirmed in the wizard), and it records
-/// the canonical folder so a later `select_workspace_target` can act only on a
-/// folder confirmed here. The folder must be an existing directory.
+/// The decision is the native layer's: the operator approves the folder in a
+/// native dialog, so the WebView cannot grant the confirmation by itself. Only
+/// on approval is the canonical folder recorded, and a later
+/// `select_workspace_target` can act only on a folder confirmed here. A decline
+/// or cancel clears any prior confirmation, so no usable selection is left
+/// behind. The folder must be an existing directory.
 #[tauri::command]
-fn confirm_workspace_folder(
+fn confirm_workspace_folder<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, DesktopState>,
     path: String,
 ) -> Result<ConfirmedFolder, OnboardingIpcError> {
     let auth = AuthorizedWorkspace::authorize(Path::new(&path), None)?;
     let root = auth.root().to_path_buf();
+    let approved = match &*state.confirmer.lock().unwrap() {
+        Confirmer::NativeDialog => native_confirm_folder(&app, &root),
+        #[cfg(test)]
+        Confirmer::Fixed(decision) => *decision,
+    };
+    if !approved {
+        *state.confirmed.lock().unwrap() = None;
+        return Err(OnboardingIpcError::NotConfirmed);
+    }
     *state.confirmed.lock().unwrap() = Some(root.clone());
     Ok(ConfirmedFolder { root })
 }
@@ -721,6 +761,7 @@ async fn relay<R: tauri::Runtime>(app: AppHandle<R>, client: Client, base: Strin
 /// Register commands and the event relay on a Tauri builder.
 pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let state =
                 DesktopState::from_env().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -869,6 +910,7 @@ mod tests {
                 base: base.clone(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -974,6 +1016,7 @@ mod tests {
                 base: base.clone(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1042,6 +1085,7 @@ mod tests {
                 base: base.clone(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1103,6 +1147,7 @@ mod tests {
                 base: base.clone(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1188,6 +1233,7 @@ states:
                 base: base.clone(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1268,6 +1314,7 @@ states:
                 base: DEFAULT_BASE.to_string(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1382,6 +1429,7 @@ states:
                 base: DEFAULT_BASE.to_string(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");
@@ -1540,6 +1588,69 @@ states:
         std::fs::remove_dir_all(&ws).ok();
     }
 
+    // The native confirmation gates the selection: a declined confirmation
+    // records nothing and leaves no usable selection, while an approved one
+    // opens the operations. The decision stands in for the native dialog.
+    #[test]
+    fn a_declined_native_confirmation_records_no_usable_selection() {
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: DEFAULT_BASE.to_string(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(false)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let root = std::env::temp_dir().join(format!("a2a-onb-decl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        init_repo(&root.join("repo"));
+
+        // Declined: the confirmation is refused and no selection is usable.
+        let declined = invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": root.to_string_lossy() }),
+        )
+        .unwrap_err();
+        assert_eq!(declined["kind"], "not_confirmed");
+        let refused = invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": root.to_string_lossy(), "mode": "create" }),
+        )
+        .unwrap_err();
+        assert_eq!(refused["kind"], "not_confirmed");
+
+        // The operator approves: now the confirmation records and the selection
+        // opens the create operation.
+        *app.state::<DesktopState>().confirmer.lock().unwrap() = Confirmer::Fixed(true);
+        invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": root.to_string_lossy() }),
+        )
+        .unwrap();
+        let info: SelectionInfo = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "select_workspace_target",
+                json!({ "path": root.to_string_lossy(), "mode": "create" }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(!info.config_exists);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     // The effective data directory of an import honors an external
     // `A2AD_DATA_DIR` the operator set, and authorizes that one directory even
     // outside the root; with no override it stays inside the root, unapproved.
@@ -1604,6 +1715,7 @@ states:
                 base: DEFAULT_BASE.to_string(),
                 selection: Mutex::new(None),
                 confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
             })
             .build(mock_context(noop_assets()))
             .expect("failed to build mock app");

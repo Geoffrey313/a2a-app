@@ -219,10 +219,18 @@ fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, OnboardingError> {
     Ok(canon)
 }
 
+/// The most symbolic links a single path resolution follows before it is
+/// treated as a cycle. Matches the usual kernel `SYMLOOP_MAX`.
+const MAX_SYMLINK_HOPS: u32 = 40;
+
 /// Resolve an absolute path to its canonical form, canonicalizing the deepest
 /// existing ancestor (so symbolic links are followed) and re-appending the
 /// components that do not exist yet.
 fn resolve_absolute(candidate: &Path) -> Result<PathBuf, OnboardingError> {
+    resolve_absolute_bounded(candidate, 0)
+}
+
+fn resolve_absolute_bounded(candidate: &Path, hops: u32) -> Result<PathBuf, OnboardingError> {
     if !candidate.is_absolute() {
         return Err(OnboardingError::InvalidPath(format!(
             "path must be absolute: {}",
@@ -231,9 +239,16 @@ fn resolve_absolute(candidate: &Path) -> Result<PathBuf, OnboardingError> {
     }
     // A symbolic link at the path itself, including a dangling one whose target
     // `canonicalize` would not follow, is resolved to its target and confined,
-    // so a link planted at a state file cannot redirect a write outside.
+    // so a link planted at a state file cannot redirect a write outside. The
+    // follow is bounded: a cyclic link ends as a path error, not a hang.
     if let Ok(meta) = std::fs::symlink_metadata(candidate) {
         if meta.file_type().is_symlink() {
+            if hops >= MAX_SYMLINK_HOPS {
+                return Err(OnboardingError::InvalidPath(format!(
+                    "too many levels of symbolic links: {}",
+                    candidate.display()
+                )));
+            }
             let target = std::fs::read_link(candidate).map_err(|e| {
                 OnboardingError::InvalidPath(format!("{}: {e}", candidate.display()))
             })?;
@@ -247,7 +262,7 @@ fn resolve_absolute(candidate: &Path) -> Result<PathBuf, OnboardingError> {
                     })?
                     .join(target)
             };
-            return resolve_absolute(&target);
+            return resolve_absolute_bounded(&target, hops + 1);
         }
     }
     let mut ancestor = candidate;
@@ -966,6 +981,23 @@ mod tests {
         ));
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn a_symlink_cycle_is_refused_as_a_path_error() {
+        let root = scratch();
+        // Two links at the path itself point at each other: following the chain
+        // must end as a path error, not recurse without bound.
+        let a = root.join("a");
+        let b = root.join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let auth = AuthorizedWorkspace::authorize(&root, None).unwrap();
+        assert!(matches!(
+            auth.authorize_path(&a),
+            Err(OnboardingError::InvalidPath(_))
+        ));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
