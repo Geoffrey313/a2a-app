@@ -410,6 +410,14 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
                         out.push(q);
                         emit_quoted_content(inner, out);
                         out.push(q);
+                        // A quoted secret-hint key may be separated from its `:`/`=`
+                        // by whitespace, leaving the separator (and value) in later
+                        // tokens. When nothing follows the closing quote in this
+                        // token, carry the same "redact the next value" state the
+                        // bare hint-word path uses, so the value is still masked.
+                        if rest.is_empty() && hints_secret_word(inner) {
+                            return Carry::SepThenRedact;
+                        }
                         redact_tail(rest, out)
                     }
                 }
@@ -996,6 +1004,17 @@ mod tests {
         assert!(mixed.contains("\"«redacted»\""));
         assert!(mixed.contains("\"name\":\"keep\""));
         assert!(!mixed.contains("sk-abcdef0123456789ABCDEF0123"));
+
+        // A quoted sensitive key separated from its colon by whitespace: the key,
+        // the separator and the value land in separate tokens, yet the value is
+        // still masked, like the bare `key : value` form.
+        let spaced_quoted = redact_secrets(r#"{"api_key" : "s3cr3tValue"}"#);
+        assert!(spaced_quoted.contains("\"«redacted»\""));
+        assert!(!spaced_quoted.contains("s3cr3tValue"));
+        // The bare spaced form was already covered and stays masked.
+        let spaced_bare = redact_secrets("api_key : s3cr3tValue");
+        assert!(spaced_bare.contains("api_key : «redacted»"));
+        assert!(!spaced_bare.contains("s3cr3tValue"));
     }
 
     #[test]
