@@ -288,13 +288,22 @@ pub fn redact_secrets(text: &str) -> String {
                 break;
             }
         }
-        // A JSON object or array, possibly spanning lines, at a clean boundary is
+        // A JSON object or array, possibly spanning lines, at a value boundary is
         // redacted by parsing it over the whole remaining text, so nested fields,
         // quoted keys with any spacing, scheme colons in values and a separator
-        // fused with its value are all handled structurally.
-        if matches!(carry, Carry::None) && rest.starts_with(['{', '[']) {
+        // fused with its value are all handled structurally. The boundary is a
+        // clean `None`, or a hint word that set `SepThenRedact` whose separator
+        // did not follow: that word was not a key, so its pending state is void
+        // and must not divert a following object to the token heuristic.
+        let at_value_boundary = match carry {
+            Carry::None => true,
+            Carry::SepThenRedact => !rest.starts_with([':', '=']),
+            _ => false,
+        };
+        if at_value_boundary && rest.starts_with(['{', '[']) {
             if let Some(consumed) = redact_json_prefix(rest, &mut out) {
                 rest = &rest[consumed..];
+                carry = Carry::None;
                 continue;
             }
         }
@@ -478,6 +487,13 @@ fn handle_keyed_value(key_is_sensitive: bool, value: &str, out: &mut String) -> 
     // A quoted value may hold spaces and span tokens or lines.
     if let Some(q) = opening_quote(value) {
         return begin_quoted_redaction(value, q, "", out);
+    }
+    // An auth scheme is the value's scheme word, not the secret: the credential
+    // follows it (`Authorization:Bearer <cred>`). Keep the scheme and redact the
+    // next token, like the standalone `Bearer <cred>` path.
+    if is_auth_scheme(value) {
+        out.push_str(value);
+        return Carry::RedactNext;
     }
     // A bare value is masked up to the next structural delimiter; the remainder
     // (further fields of the same record) is re-processed.
@@ -1162,6 +1178,40 @@ mod tests {
         let deep = redact_secrets("{\n  \"meta\": {\n    \"password\": \"hunter2\"\n  }\n}");
         assert!(deep.contains("\"password\":\"«redacted»\""));
         assert!(!deep.contains("hunter2"));
+    }
+
+    #[test]
+    fn authorization_header_masks_the_credential_whatever_the_spacing() {
+        // The credential is masked and the scheme word kept, across the spacing
+        // variants: a space after the colon, the scheme fused to the colon, and a
+        // space before the colon.
+        for header in [
+            "Authorization: Bearer sk-abcdef0123456789ABCDEF",
+            "Authorization:Bearer sk-abcdef0123456789ABCDEF",
+            "Authorization :Bearer sk-abcdef0123456789ABCDEF",
+        ] {
+            let masked = redact_secrets(header);
+            assert!(masked.contains("Bearer"), "{header}");
+            assert!(masked.contains("«redacted»"), "{header}");
+            assert!(!masked.contains("sk-abcdef0123456789ABCDEF"), "{header}");
+        }
+        // A non-bearer scheme fused to the key is handled the same way.
+        let basic = redact_secrets("Authorization:Basic dXNlcjpwYXNzd29yZA==");
+        assert!(basic.contains("Basic"));
+        assert!(!basic.contains("dXNlcjpwYXNzd29yZA"));
+    }
+
+    #[test]
+    fn a_hint_word_before_an_object_does_not_bypass_structural_redaction() {
+        // A secret-hint word that is not a key leaves a pending carry; a following
+        // object must still be parsed structurally, so an embedded credential in
+        // one of its fields (which only the structural path re-checks) is masked.
+        let masked = redact_secrets(
+            r#"credentials {"msg":"clone https://alice:s3cr3tTokenValue@git.example.com/r now"}"#,
+        );
+        assert!(masked.contains("credentials "));
+        assert!(masked.contains("https://«redacted»@git.example.com/r"));
+        assert!(!masked.contains("s3cr3tTokenValue"));
     }
 
     #[test]
