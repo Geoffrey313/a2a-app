@@ -18,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use a2a_core::agents::{EngineProfile, RoleAssignments};
-use a2a_core::hosts::HostInput;
+use a2a_core::hosts::{HostInput, HostPatch};
 use a2a_core::projects::{ProjectError, ProjectInput, ProjectPatch, WorktreeInput};
 use a2a_core::spec::{SpecError, DEFAULT_PREVIEW_BYTES, DEFAULT_PREVIEW_LINES};
 use a2a_core::templates::{self, TemplateBody, VersionedTemplate};
@@ -1042,13 +1042,13 @@ async fn post_host(
 async fn patch_host(
     State(app): State<AppState>,
     Path(id): Path<String>,
-    body: Result<Json<HostInput>, JsonRejection>,
+    body: Result<Json<HostPatch>, JsonRejection>,
 ) -> Response {
-    let input = match json_or_error(body) {
+    let patch = match json_or_error(body) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    match app.update_host(&id, input) {
+    match app.update_host(&id, patch) {
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
         Err(e) => host_store_error(e),
     }

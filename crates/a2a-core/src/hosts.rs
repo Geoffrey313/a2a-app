@@ -7,8 +7,19 @@
 //! health state. Health never carries a licensing verdict: licensing is an
 //! engine concern and is kept separate by design.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+
+/// Deserialize a field so that an absent key is `None`, an explicit `null` is
+/// `Some(None)` and a value is `Some(Some(v))`. This lets a patch tell "leave
+/// this field unchanged" (omitted) from "clear this optional field" (null).
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
 
 /// Where a host runs relative to this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +102,38 @@ pub struct HostInput {
     pub a2a_scope: Option<String>,
 }
 
+/// A partial update to a host's mutable configuration. An omitted field is left
+/// unchanged. For the optional fields `os` and `a2a_scope`, an explicit null
+/// clears the value while omission keeps it, so narrowing or removing a scope is
+/// expressed without resending the whole host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<HostKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<Executor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    pub os: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktrees_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency_limit: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "double_option"
+    )]
+    pub a2a_scope: Option<Option<String>>,
+}
+
 /// Why a host's fields are not valid.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HostError {
@@ -153,16 +196,33 @@ impl Host {
         }
     }
 
-    /// Replace the mutable configuration fields, keeping id and observation.
-    pub fn apply_input(&mut self, input: HostInput) {
-        self.name = input.name;
-        self.kind = input.kind;
-        self.executor = input.executor;
-        self.address = input.address;
-        self.os = input.os;
-        self.worktrees_root = input.worktrees_root;
-        self.concurrency_limit = input.concurrency_limit;
-        self.a2a_scope = input.a2a_scope;
+    /// Apply a partial update, keeping id and observation. An omitted field is
+    /// left unchanged; an explicit null on `os` or `a2a_scope` clears it.
+    pub fn apply_patch(&mut self, patch: HostPatch) {
+        if let Some(name) = patch.name {
+            self.name = name;
+        }
+        if let Some(kind) = patch.kind {
+            self.kind = kind;
+        }
+        if let Some(executor) = patch.executor {
+            self.executor = executor;
+        }
+        if let Some(address) = patch.address {
+            self.address = address;
+        }
+        if let Some(os) = patch.os {
+            self.os = os;
+        }
+        if let Some(worktrees_root) = patch.worktrees_root {
+            self.worktrees_root = worktrees_root;
+        }
+        if let Some(limit) = patch.concurrency_limit {
+            self.concurrency_limit = limit;
+        }
+        if let Some(scope) = patch.a2a_scope {
+            self.a2a_scope = scope;
+        }
     }
 
     /// Validate the host's own configuration fields.
@@ -251,26 +311,39 @@ mod tests {
     }
 
     #[test]
-    fn apply_input_keeps_id_and_observation() {
+    fn apply_patch_changes_only_named_fields_and_keeps_observation() {
         let mut h = host();
         h.health = HostHealth::Connected;
         h.observed_at_ms = Some(42);
-        h.apply_input(HostInput {
-            name: "Renamed".to_string(),
-            kind: HostKind::Remote,
-            executor: Executor::RemoteDaemon,
-            address: "studio-linux".to_string(),
-            os: None,
-            worktrees_root: "/srv/wt".to_string(),
-            concurrency_limit: 8,
-            a2a_scope: None,
+        // A name-only patch leaves every other field, and the observation, intact.
+        h.apply_patch(HostPatch {
+            name: Some("Renamed".to_string()),
+            ..HostPatch::default()
         });
         assert_eq!(h.id, "h1");
         assert_eq!(h.name, "Renamed");
-        assert_eq!(h.kind, HostKind::Remote);
-        // The last observation is preserved across a configuration edit.
+        assert_eq!(h.kind, HostKind::Local);
+        assert_eq!(h.concurrency_limit, 4);
+        assert_eq!(h.a2a_scope.as_deref(), Some("A2A-US-011"));
         assert_eq!(h.health, HostHealth::Connected);
         assert_eq!(h.observed_at_ms, Some(42));
+    }
+
+    #[test]
+    fn patch_distinguishes_clearing_a_scope_from_leaving_it() {
+        // Omitted a2a_scope: unchanged.
+        let omitted: HostPatch = serde_json::from_str(r#"{"name":"x"}"#).unwrap();
+        assert!(omitted.a2a_scope.is_none());
+        // Explicit null a2a_scope: cleared.
+        let cleared: HostPatch = serde_json::from_str(r#"{"a2a_scope":null}"#).unwrap();
+        assert_eq!(cleared.a2a_scope, Some(None));
+        // A value narrows the scope.
+        let narrowed: HostPatch = serde_json::from_str(r#"{"a2a_scope":"A2A-US-999"}"#).unwrap();
+        assert_eq!(narrowed.a2a_scope, Some(Some("A2A-US-999".to_string())));
+
+        let mut h = host();
+        h.apply_patch(cleared);
+        assert_eq!(h.a2a_scope, None);
     }
 
     #[test]

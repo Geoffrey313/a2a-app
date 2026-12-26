@@ -285,8 +285,9 @@ const SECRET_HINTS: [&str; 8] = [
 const AUTH_SCHEMES: [&str; 5] = ["bearer", "basic", "digest", "token", "apikey"];
 
 /// What the previous token asks of the next one. The pass is token based but a
-/// secret is often split across tokens (`Authorization: Bearer <cred>` or
-/// `password = <cred>`), so one token can arm the redaction of what follows.
+/// secret is often split across tokens (`Authorization: Bearer <cred>`,
+/// `password = <cred>`, or a quoted value with spaces), so one token can arm the
+/// redaction of what follows.
 #[derive(PartialEq)]
 enum Carry {
     None,
@@ -294,10 +295,12 @@ enum Carry {
     RedactNext,
     /// Expect a separator token, then redact the value (`key = value`).
     SepThenRedact,
+    /// Inside a quoted value being redacted; consume tokens until the matching
+    /// closing quote, which ends the value.
+    RedactUntilQuote(char),
 }
 
 fn redact_line(line: &str) -> String {
-    // Split on whitespace while preserving it, so layout is kept.
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     let mut carry = Carry::None;
@@ -305,47 +308,65 @@ fn redact_line(line: &str) -> String {
         let ws_end = rest
             .find(|c: char| !c.is_whitespace())
             .unwrap_or(rest.len());
-        out.push_str(&rest[..ws_end]);
+        let ws = &rest[..ws_end];
         rest = &rest[ws_end..];
+        // Whitespace inside a quoted value is part of the secret: drop it.
+        if !matches!(carry, Carry::RedactUntilQuote(_)) {
+            out.push_str(ws);
+        }
         if rest.is_empty() {
             break;
         }
         let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = &rest[..tok_end];
         rest = &rest[tok_end..];
-
-        match carry {
-            Carry::RedactNext => {
-                // Keep an auth scheme word visible and redact the credential
-                // that follows it.
-                if is_auth_scheme(token) {
-                    out.push_str(token);
-                    continue;
-                }
-                out.push_str(REDACTED);
-                carry = Carry::None;
-                continue;
-            }
-            Carry::SepThenRedact => {
-                if token == ":" || token == "=" {
-                    out.push_str(token);
-                    carry = Carry::RedactNext;
-                    continue;
-                }
-                carry = Carry::None;
-            }
-            Carry::None => {}
-        }
-        out.push_str(&redact_token(token, &mut carry));
+        carry = process_token(token, carry, &mut out);
     }
     out
 }
 
-fn redact_token(token: &str, carry: &mut Carry) -> String {
+fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
+    match carry {
+        Carry::RedactUntilQuote(q) => match token.find(q) {
+            // The closing quote ends the value; keep it and the text after it.
+            Some(idx) => {
+                out.push(q);
+                out.push_str(&token[idx + q.len_utf8()..]);
+                Carry::None
+            }
+            // Still inside the value: the whole token is suppressed.
+            None => Carry::RedactUntilQuote(q),
+        },
+        Carry::RedactNext => {
+            // Keep an auth scheme word visible and redact what follows it.
+            if is_auth_scheme(token) {
+                out.push_str(token);
+                Carry::RedactNext
+            } else if let Some(q) = opening_quote(token) {
+                begin_quoted_redaction(token, q, "", out)
+            } else {
+                out.push_str(REDACTED);
+                Carry::None
+            }
+        }
+        Carry::SepThenRedact => {
+            if token == ":" || token == "=" {
+                out.push_str(token);
+                Carry::RedactNext
+            } else {
+                // Not the expected separator: process this token from scratch.
+                redact_token(token, out)
+            }
+        }
+        Carry::None => redact_token(token, out),
+    }
+}
+
+fn redact_token(token: &str, out: &mut String) -> Carry {
     // `Bearer <token>`: mask the following token too.
     if token.eq_ignore_ascii_case("bearer") {
-        *carry = Carry::RedactNext;
-        return token.to_string();
+        out.push_str(token);
+        return Carry::RedactNext;
     }
     // key=value or key:value where the key hints at a secret. An empty value
     // means the value is the next token.
@@ -355,27 +376,65 @@ fn redact_token(token: &str, carry: &mut Carry) -> String {
             let value = &v[1..];
             if hints_secret(k) {
                 if value.is_empty() {
-                    *carry = Carry::RedactNext;
-                    return token.to_string();
+                    out.push_str(token);
+                    return Carry::RedactNext;
                 }
-                return format!("{k}{sep}{REDACTED}");
+                // A quoted value may hold spaces and span tokens.
+                if let Some(q) = opening_quote(value) {
+                    let prefix = format!("{k}{sep}");
+                    return begin_quoted_redaction(value, q, &prefix, out);
+                }
+                out.push_str(k);
+                out.push(sep);
+                out.push_str(REDACTED);
+                return Carry::None;
             }
         }
     }
     // A bare secret-hint key word expects a separator then its value.
     if hints_secret_word(token) {
-        *carry = Carry::SepThenRedact;
-        return token.to_string();
+        out.push_str(token);
+        return Carry::SepThenRedact;
     }
     // A URL that carries credentials in its userinfo.
     if let Some(redacted) = redact_url_userinfo(token) {
-        return redacted;
+        out.push_str(&redacted);
+        return Carry::None;
     }
     // A long opaque run is treated as a credential.
     if is_opaque_secret(token) {
-        return REDACTED.to_string();
+        out.push_str(REDACTED);
+        return Carry::None;
     }
-    token.to_string()
+    out.push_str(token);
+    Carry::None
+}
+
+/// The opening quote of `value` if it starts with one, else `None`.
+fn opening_quote(value: &str) -> Option<char> {
+    match value.chars().next() {
+        Some(c @ ('"' | '\'')) => Some(c),
+        _ => None,
+    }
+}
+
+/// Begin redacting a quoted value that starts at `value` (already known to open
+/// with `q`), after emitting `prefix` (such as `key=`). The opening quote and
+/// the marker are emitted now; if the closing quote is in the same token the
+/// value is closed here, otherwise the caller stays in `RedactUntilQuote`.
+fn begin_quoted_redaction(value: &str, q: char, prefix: &str, out: &mut String) -> Carry {
+    out.push_str(prefix);
+    out.push(q);
+    out.push_str(REDACTED);
+    let after = &value[q.len_utf8()..];
+    match after.find(q) {
+        Some(idx) => {
+            out.push(q);
+            out.push_str(&after[idx + q.len_utf8()..]);
+            Carry::None
+        }
+        None => Carry::RedactUntilQuote(q),
+    }
 }
 
 fn hints_secret(key: &str) -> bool {
@@ -579,6 +638,28 @@ mod tests {
         // Ordinary prose that merely mentions a hint word is left alone.
         let prose = redact_secrets("the password is too weak to keep");
         assert_eq!(prose, "the password is too weak to keep");
+    }
+
+    #[test]
+    fn redaction_covers_quoted_values_with_spaces() {
+        // A quoted assignment value with spaces is redacted whole, keeping the
+        // key, the quotes and any text after the closing quote.
+        let assigned = redact_secrets("api_key=\"abc def ghi\" done");
+        assert!(assigned.contains("api_key=\"«redacted»\""));
+        assert!(assigned.contains(" done"));
+        assert!(!assigned.contains("abc def ghi"));
+
+        // A quoted authorization header value holds the scheme and the token in
+        // one quoted field; the whole field is removed.
+        let header = redact_secrets("Authorization: \"Bearer abc def\"");
+        assert!(header.contains("Authorization: \"«redacted»\""));
+        assert!(!header.contains("Bearer abc def"));
+        assert!(!header.contains("abc def"));
+
+        // Single quotes are handled the same way.
+        let single = redact_secrets("password='one two three'");
+        assert!(single.contains("password='«redacted»'"));
+        assert!(!single.contains("one two three"));
     }
 
     #[test]

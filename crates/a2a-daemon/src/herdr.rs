@@ -687,25 +687,37 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_server_times_out_within_the_bound_and_releases() {
+    fn a_silent_server_times_out_within_the_bound_and_releases_the_socket() {
         let dir = socket_dir();
         let path = dir.join("default.sock");
-        // Accept the connection but never reply. The end-to-end bound must fire
-        // and the call must return well inside a generous ceiling.
+        // Accept the connection, consume the request, but never reply. The
+        // end-to-end bound must fire, the call must return inside a generous
+        // ceiling, and the worker must then close its end: the server observes
+        // the client's EOF, which proves the socket was released, not leaked.
         let listener = UnixListener::bind(&path).unwrap();
-        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let keep = held.clone();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
         thread::spawn(move || {
-            if let Ok((stream, _)) = listener.accept() {
-                keep.lock().unwrap().push(stream);
-                thread::sleep(Duration::from_secs(3));
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            let _ = closed_tx.send(());
+                            break;
+                        }
+                        Ok(_) => continue,
+                    }
+                }
             }
         });
         let client = SocketHerdrControl::at_with_timeout(&path, Duration::from_millis(200));
         let started = Instant::now();
         assert!(matches!(client.hello(), Err(HerdrError::Transport(_))));
         assert!(started.elapsed() < Duration::from_secs(2));
-        drop(held);
+        // The worker finished and dropped its stream: the server saw the close.
+        closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the client worker did not release the socket");
         std::fs::remove_dir_all(&dir).ok();
     }
 

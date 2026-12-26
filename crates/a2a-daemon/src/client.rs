@@ -9,7 +9,7 @@ use std::time::Duration;
 use std::collections::BTreeSet;
 
 use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
-use a2a_core::hosts::HostInput;
+use a2a_core::hosts::{HostInput, HostPatch};
 use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
@@ -624,16 +624,16 @@ pub async fn create_host(
     decode_json(resp).await
 }
 
-/// Replace a host's configuration.
+/// Apply a partial update to a host's configuration.
 pub async fn update_host(
     client: &Client,
     base: &str,
     id: &str,
-    input: &HostInput,
+    patch: &HostPatch,
 ) -> Result<HostView, ClientError> {
     let resp = client
         .patch(format!("{base}/api/v1/hosts/{id}"))
-        .json(input)
+        .json(patch)
         .send()
         .await?;
     decode_json(resp).await

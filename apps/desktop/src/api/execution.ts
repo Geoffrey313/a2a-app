@@ -4,7 +4,7 @@
 // shell and in a development browser preview.
 
 import { invoke } from './bridge';
-import type { ExecSession, HostInput, HostView, SessionLogView } from './types';
+import type { ExecSession, HostInput, HostPatch, HostView, SessionLogView } from './types';
 
 export function listHosts(): Promise<HostView[]> {
   return invoke<HostView[]>('list_hosts');
@@ -18,8 +18,8 @@ export function createHost(input: HostInput): Promise<HostView> {
   return invoke<HostView>('create_host', { input });
 }
 
-export function updateHost(id: string, input: HostInput): Promise<HostView> {
-  return invoke<HostView>('update_host', { id, input });
+export function updateHost(id: string, patch: HostPatch): Promise<HostView> {
+  return invoke<HostView>('update_host', { id, patch });
 }
 
 export function testHost(id: string): Promise<HostView> {

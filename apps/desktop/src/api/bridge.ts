@@ -611,10 +611,12 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     }
     case 'update_host': {
       const id = args?.id as string;
-      const input = args?.input as HostInput;
+      // A partial patch: omitted fields keep their value, a null clears an
+      // optional one, mirroring the daemon's HostPatch semantics.
+      const patch = (args?.patch ?? {}) as Partial<HostInput>;
       const index = fixtureHosts.findIndex((h) => h.id === id);
       if (index === -1) return Promise.reject(new Error('unknown_host'));
-      fixtureHosts[index] = { ...fixtureHosts[index], ...input };
+      fixtureHosts[index] = { ...fixtureHosts[index], ...patch };
       return Promise.resolve(previewWithCapacity(fixtureHosts[index]) as unknown as T);
     }
     case 'test_host': {

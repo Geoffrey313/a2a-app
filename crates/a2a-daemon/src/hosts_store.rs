@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use a2a_core::hosts::{Host, HostError, HostHealth, HostInput};
+use a2a_core::hosts::{Host, HostError, HostHealth, HostInput, HostPatch};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -86,9 +86,9 @@ impl HostsStore {
         Ok(host)
     }
 
-    /// Replace a host's configuration fields, keeping its id and last
-    /// observation.
-    pub fn update(&self, id: &str, input: HostInput) -> Result<Host, StoreError> {
+    /// Apply a partial update to a host's configuration, keeping its id and last
+    /// observation. Omitted fields are unchanged.
+    pub fn update(&self, id: &str, patch: HostPatch) -> Result<Host, StoreError> {
         let mut guard = self.lock();
         let mut candidate = guard.clone();
         let slot = candidate
@@ -96,7 +96,7 @@ impl HostsStore {
             .iter_mut()
             .find(|h| h.id == id)
             .ok_or(StoreError::UnknownHost)?;
-        slot.apply_input(input);
+        slot.apply_patch(patch);
         slot.validate().map_err(StoreError::Invalid)?;
         let updated = slot.clone();
         self.persist(&candidate).map_err(StoreError::Io)?;
@@ -139,6 +139,25 @@ impl HostsStore {
         if version.is_some() {
             slot.executor_version = version;
         }
+        let updated = slot.clone();
+        self.persist(&candidate).map_err(StoreError::Io)?;
+        *guard = candidate;
+        Ok(updated)
+    }
+
+    /// Update a host's health without touching its observation timestamp. Used
+    /// when a refresh fails: the host is shown unreachable, but the last
+    /// successful observation time, which drives freshness and the displayed
+    /// time, is preserved so retained capacity reads as last known.
+    pub fn mark_health(&self, id: &str, health: HostHealth) -> Result<Host, StoreError> {
+        let mut guard = self.lock();
+        let mut candidate = guard.clone();
+        let slot = candidate
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == id)
+            .ok_or(StoreError::UnknownHost)?;
+        slot.health = health;
         let updated = slot.clone();
         self.persist(&candidate).map_err(StoreError::Io)?;
         *guard = candidate;
@@ -243,20 +262,44 @@ mod tests {
     }
 
     #[test]
-    fn update_keeps_the_last_observation() {
+    fn a_partial_update_changes_only_named_fields_and_keeps_the_observation() {
         let store = HostsStore::in_memory();
         let h = store.create(input("Local")).unwrap();
         store
             .record_observation(&h.id, HostHealth::Connected, Some("0.1.23".to_string()), 9)
             .unwrap();
-        let mut edit = input("Renamed");
-        edit.concurrency_limit = 8;
-        let updated = store.update(&h.id, edit).unwrap();
+        // A name-and-capacity patch leaves the other fields and the observation.
+        let updated = store
+            .update(
+                &h.id,
+                HostPatch {
+                    name: Some("Renamed".to_string()),
+                    concurrency_limit: Some(8),
+                    ..HostPatch::default()
+                },
+            )
+            .unwrap();
         assert_eq!(updated.name, "Renamed");
         assert_eq!(updated.concurrency_limit, 8);
-        // The observation is not cleared by a configuration edit.
+        assert_eq!(updated.executor, Executor::Herdr);
+        assert_eq!(updated.a2a_scope.as_deref(), Some("A2A-US-011"));
         assert_eq!(updated.health, HostHealth::Connected);
         assert_eq!(updated.observed_at_ms, Some(9));
+    }
+
+    #[test]
+    fn mark_health_preserves_the_last_observation_time() {
+        let store = HostsStore::in_memory();
+        let h = store.create(input("Local")).unwrap();
+        store
+            .record_observation(&h.id, HostHealth::Connected, Some("0.1.23".to_string()), 9)
+            .unwrap();
+        // A failed refresh marks the host unreachable but keeps the last
+        // successful observation time, so retained capacity reads as last known.
+        let marked = store.mark_health(&h.id, HostHealth::Unreachable).unwrap();
+        assert_eq!(marked.health, HostHealth::Unreachable);
+        assert_eq!(marked.observed_at_ms, Some(9));
+        assert_eq!(marked.executor_version.as_deref(), Some("0.1.23"));
     }
 
     #[test]

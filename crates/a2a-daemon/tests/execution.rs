@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use a2a_core::event_log::FileEventLog;
-use a2a_core::hosts::{Executor, HostHealth, HostInput, HostKind};
+use a2a_core::hosts::{Executor, HostHealth, HostInput, HostKind, HostPatch};
 use a2a_core::sessions::{SessionState, TerminalObservation};
 use a2a_core::workflow::Engine;
 use a2a_daemon::client;
@@ -207,12 +207,20 @@ async fn ca03_narrowing_the_scope_drops_the_sessions_it_no_longer_authorizes() {
         1
     );
 
-    // Edit the host to a different scope. The cached session is no longer
+    // Narrow the scope with a partial patch. The cached session is no longer
     // authorized, so it disappears from the list, the cross-host list and the
     // derived capacity, without any new inventory.
-    let edited = client::update_host(&client, &base, &id, &host_input("A2A-US-999"))
-        .await
-        .unwrap();
+    let edited = client::update_host(
+        &client,
+        &base,
+        &id,
+        &HostPatch {
+            a2a_scope: Some(Some("A2A-US-999".to_string())),
+            ..HostPatch::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(edited.used_slots, 0);
     let after = client::host_sessions(&client, &base, &id).await.unwrap();
     assert!(after.is_empty());
@@ -226,6 +234,30 @@ async fn ca03_narrowing_the_scope_drops_the_sessions_it_no_longer_authorizes() {
         refused,
         Err(client::ClientError::Api { status: 404, .. })
     ));
+}
+
+#[tokio::test]
+async fn a_name_only_patch_updates_the_name_and_keeps_every_other_field() {
+    let (base, id, _server) = serve_with(MemoryHerdr::reachable("0.1.23", vec![])).await;
+    let client = Client::new();
+
+    // A minimal patch limited to the name must be accepted, not rejected for the
+    // other host fields, and must leave the scope and capacity untouched.
+    let edited = client::update_host(
+        &client,
+        &base,
+        &id,
+        &HostPatch {
+            name: Some("Renamed device".to_string()),
+            ..HostPatch::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited.host.name, "Renamed device");
+    assert_eq!(edited.host.a2a_scope.as_deref(), Some("A2A-US-011"));
+    assert_eq!(edited.host.concurrency_limit, 4);
+    assert_eq!(edited.host.executor, Executor::Herdr);
 }
 
 #[tokio::test]

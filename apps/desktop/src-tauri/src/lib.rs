@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
-use a2a_core::hosts::HostInput;
+use a2a_core::hosts::{HostInput, HostPatch};
 use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
@@ -483,10 +483,10 @@ async fn create_host(state: State<'_, DesktopState>, input: HostInput) -> Result
 #[tauri::command]
 async fn update_host(
     state: State<'_, DesktopState>,
+    patch: HostPatch,
     id: String,
-    input: HostInput,
 ) -> Result<HostView, String> {
-    client::update_host(&state.client, &state.base, &id, &input)
+    client::update_host(&state.client, &state.base, &id, &patch)
         .await
         .map_err(to_message)
 }

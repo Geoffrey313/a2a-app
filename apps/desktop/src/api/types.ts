@@ -275,7 +275,7 @@ export interface HostView extends Host {
   stale: boolean;
 }
 
-// The mutable fields sent to create or replace a host.
+// The mutable fields sent to create a host.
 export interface HostInput {
   name: string;
   kind: HostKind;
@@ -284,6 +284,19 @@ export interface HostInput {
   os?: string | null;
   worktrees_root: string;
   concurrency_limit: number;
+  a2a_scope?: string | null;
+}
+
+// A partial update to a host. An omitted field is left unchanged; a null on os
+// or a2a_scope clears it. The form sends the full set, which is a valid patch.
+export interface HostPatch {
+  name?: string;
+  kind?: HostKind;
+  executor?: Executor;
+  address?: string;
+  os?: string | null;
+  worktrees_root?: string;
+  concurrency_limit?: number;
   a2a_scope?: string | null;
 }
 
