@@ -17,11 +17,14 @@ use serde::{Deserialize, Serialize};
 const ATTACHMENTS_FILE: &str = "attachments.json";
 const CONCLUSIONS_FILE: &str = "conclusions.json";
 
-/// A verified binding of an application flow to a canonical harness run.
+/// A verified binding of an application flow to a canonical harness run. The
+/// canonical run id is pinned so a later read revalidates that the directory
+/// still holds the same run, not one that reused the path after archival.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
     pub app_run_id: String,
     pub run_directory: String,
+    pub canonical_run_id: String,
     pub outline_document_id: String,
     pub attached_at_ms: u64,
 }
@@ -137,6 +140,20 @@ impl ReviewStore {
         Ok(())
     }
 
+    /// Drop any conclusion trace for an application flow. Used when a re-attach
+    /// points at a different canonical run, so a superseded trace is not kept.
+    pub fn clear_conclusion(&self, app_run_id: &str) -> Result<(), StoreError> {
+        let mut data = self.conclusions.lock().expect("conclusions mutex poisoned");
+        if !data.conclusions.iter().any(|c| c.app_run_id == app_run_id) {
+            return Ok(());
+        }
+        let mut candidate = data.clone();
+        candidate.conclusions.retain(|c| c.app_run_id != app_run_id);
+        persist(&self.conclusions_path, &candidate).map_err(StoreError::Io)?;
+        *data = candidate;
+        Ok(())
+    }
+
     /// The conclusion trace for an application flow, if any.
     pub fn conclusion(&self, app_run_id: &str) -> Option<ConclusionRecord> {
         self.conclusions
@@ -148,14 +165,15 @@ impl ReviewStore {
             .cloned()
     }
 
-    /// Record a conclusion trace. Idempotent for the same flow and approved
-    /// commit: a repeat returns the stored record and writes nothing, so a
-    /// retry never produces a second effect. A different commit replaces it.
+    /// Record a conclusion trace. Idempotence is tied to the exact result: a
+    /// repeat with the same flow, approved commit, chain, authorized target,
+    /// backing report and outcome returns the stored record and writes nothing,
+    /// so a retry never produces a second effect. Any other result for the flow
+    /// (a different commit, chain or outcome) replaces the trace, so a stale
+    /// conclusion from a superseded chain is never left behind.
     pub fn put_conclusion(&self, record: ConclusionRecord) -> Result<ConclusionRecord, StoreError> {
         let mut data = self.conclusions.lock().expect("conclusions mutex poisoned");
-        if let Some(existing) = data.conclusions.iter().find(|c| {
-            c.app_run_id == record.app_run_id && c.approved_commit == record.approved_commit
-        }) {
+        if let Some(existing) = data.conclusions.iter().find(|c| same_result(c, &record)) {
             return Ok(existing.clone());
         }
         let mut candidate = data.clone();
@@ -167,6 +185,20 @@ impl ReviewStore {
         *data = candidate;
         Ok(record)
     }
+}
+
+/// Whether two conclusion traces describe the exact same result for the same
+/// flow: the same approved commit, chain, authorized target, backing report and
+/// outcome. Used for idempotence so a different result is never silently kept.
+fn same_result(a: &ConclusionRecord, b: &ConclusionRecord) -> bool {
+    a.app_run_id == b.app_run_id
+        && a.approved_commit == b.approved_commit
+        && a.requirements_sha256 == b.requirements_sha256
+        && a.plan_revision == b.plan_revision
+        && a.plan_sha256 == b.plan_sha256
+        && a.outline_target == b.outline_target
+        && a.approval_report_sha256 == b.approval_report_sha256
+        && a.outcome == b.outcome
 }
 
 fn load<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<T> {
@@ -200,6 +232,7 @@ mod tests {
         Attachment {
             app_run_id: id.to_string(),
             run_directory: "/runs/x".to_string(),
+            canonical_run_id: "run-x".to_string(),
             outline_document_id: "doc-1".to_string(),
             attached_at_ms: 1,
         }
@@ -254,17 +287,46 @@ mod tests {
     }
 
     #[test]
-    fn repeating_a_conclusion_for_the_same_commit_is_idempotent() {
+    fn repeating_the_exact_result_is_idempotent() {
         let dir = tempdir();
         let store = ReviewStore::open(&dir).unwrap();
         let first = store.put_conclusion(record("app-1", "c0ffee")).unwrap();
-        // A second call with a different report ref but the same commit returns
-        // the stored record unchanged: no second effect.
+        // The same result with only a cosmetic difference in the report path (the
+        // report digest is unchanged) is the same result: no second effect.
         let mut again = record("app-1", "c0ffee");
         again.approval_report_ref = "audits/other.md".into();
         let second = store.put_conclusion(again).unwrap();
-        assert_eq!(first.approval_report_ref, second.approval_report_ref);
-        assert_eq!(second.approval_report_ref, "audits/code-i1.md");
+        assert_eq!(second.approval_report_ref, first.approval_report_ref);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_different_result_for_the_flow_replaces_the_trace() {
+        let dir = tempdir();
+        let store = ReviewStore::open(&dir).unwrap();
+        store.put_conclusion(record("app-1", "c0ffee")).unwrap();
+        // A different backing report (a different result) for the same flow must
+        // replace the trace, so a stale conclusion is never kept.
+        let mut different = record("app-1", "c0ffee");
+        different.approval_report_sha256 = "feedface".into();
+        store.put_conclusion(different).unwrap();
+        let reopened = ReviewStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened.conclusion("app-1").unwrap().approval_report_sha256,
+            "feedface"
+        );
+        // Only one trace per flow is retained.
+        assert_eq!(
+            reopened
+                .conclusions
+                .lock()
+                .unwrap()
+                .conclusions
+                .iter()
+                .filter(|c| c.app_run_id == "app-1")
+                .count(),
+            1
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

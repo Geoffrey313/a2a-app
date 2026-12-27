@@ -7,7 +7,8 @@ import type { ReviewCycleView } from '../api/types';
 const h = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }));
 
-import { SingleReviewScreen } from './SingleReviewScreen';
+import { SingleReviewScreen, RunContextBody } from './SingleReviewScreen';
+import { useSingleReview } from './useSingleReview';
 import { ThemeProvider } from '../theme';
 
 const RUN = 'run-013';
@@ -65,10 +66,17 @@ function attached(ready: boolean): ReviewCycleView {
   };
 }
 
+// Mirror App's wiring: the hook is owned above the screen and passed in, so the
+// test exercises the real hook against the mocked IPC bridge.
+function Harness() {
+  const review = useSingleReview(RUN);
+  return <SingleReviewScreen runId={RUN} review={review} />;
+}
+
 function renderScreen() {
   return render(
     <ThemeProvider>
-      <SingleReviewScreen runId={RUN} />
+      <Harness />
     </ThemeProvider>,
   );
 }
@@ -137,6 +145,25 @@ it('reports an unsupported topology', async () => {
   expect(
     await screen.findByText('The single-review cycle is unavailable for this topology.'),
   ).toBeInTheDocument();
+});
+
+it('shows the attached run context in the shell inspector', () => {
+  render(
+    <ThemeProvider>
+      <RunContextBody cycle={attached(true)} />
+    </ThemeProvider>,
+  );
+  expect(screen.getByText('/runs/013')).toBeInTheDocument();
+  expect(screen.getByText('doc-013')).toBeInTheDocument();
+});
+
+it('prompts to attach when the inspector has no attached run', () => {
+  render(
+    <ThemeProvider>
+      <RunContextBody cycle={unattached()} />
+    </ThemeProvider>,
+  );
+  expect(screen.getByText(/Attach a canonical run to see its context/)).toBeInTheDocument();
 });
 
 it('has no accessibility violations', async () => {

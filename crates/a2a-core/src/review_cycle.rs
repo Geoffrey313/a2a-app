@@ -64,11 +64,26 @@ pub struct ChainKey {
     pub plan_sha256: String,
 }
 
-/// The plan under review and whether it has an independent approval.
+/// The plan under review and whether it has an independent approval. The plan
+/// submission itself is the Plan phase's evidence; `report_ref`/`report_sha256`
+/// are the frozen plan artifact and its digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanFacts {
     pub chain: ChainKey,
     pub approved: bool,
+    pub report_ref: String,
+    pub report_sha256: String,
+}
+
+/// The independent plan-review verdict backing the Review phase: the chain it
+/// reviewed, whether it approved, the assigned auditor and the immutable report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFacts {
+    pub chain: ChainKey,
+    pub approved: bool,
+    pub auditor: String,
+    pub report_ref: String,
+    pub report_sha256: String,
 }
 
 /// The current implementation: the chain it binds to, its iteration and the
@@ -97,6 +112,7 @@ pub struct AuditFacts {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CycleInputs {
     pub plan: Option<PlanFacts>,
+    pub review: Option<ReviewFacts>,
     pub implementation: Option<ImplFacts>,
     pub audit: Option<AuditFacts>,
 }
@@ -290,10 +306,22 @@ impl ReviewCycle {
     pub fn phase_status(&self, phase: Phase) -> PhaseStatus {
         let chain = self.current_chain();
         match phase {
-            Phase::Plan | Phase::Review => match &self.inputs.plan {
+            // The plan submission is the Plan phase's terminal result; the
+            // independent plan verdict is the Review phase's.
+            Phase::Plan => match &self.inputs.plan {
                 None => PhaseStatus::Pending,
-                Some(p) if p.approved => PhaseStatus::Done,
-                Some(_) => PhaseStatus::InProgress,
+                Some(_) => PhaseStatus::Done,
+            },
+            Phase::Review => match (&self.inputs.review, chain) {
+                (None, _) => PhaseStatus::Pending,
+                (Some(r), Some(c)) if &r.chain == c => {
+                    if r.approved {
+                        PhaseStatus::Done
+                    } else {
+                        PhaseStatus::ChangesRequested
+                    }
+                }
+                (Some(_), _) => PhaseStatus::Stale,
             },
             Phase::Implementation => match (&self.inputs.implementation, chain) {
                 (None, _) => PhaseStatus::Pending,
@@ -402,6 +430,15 @@ mod tests {
             plan: Some(PlanFacts {
                 chain: c.clone(),
                 approved: true,
+                report_ref: "plan.md".into(),
+                report_sha256: "planhash".into(),
+            }),
+            review: Some(ReviewFacts {
+                chain: c.clone(),
+                approved: true,
+                auditor: "a2a-us-013-codex".into(),
+                report_ref: "audits/plan-r1.md".into(),
+                report_sha256: "revhash".into(),
             }),
             implementation: Some(ImplFacts {
                 chain: c.clone(),
@@ -430,6 +467,20 @@ mod tests {
         assert_eq!(cycle.phase_status(Phase::Plan), PhaseStatus::Done);
         assert_eq!(cycle.phase_status(Phase::Implementation), PhaseStatus::Done);
         assert_eq!(cycle.phase_status(Phase::Audit), PhaseStatus::Done);
+    }
+
+    #[test]
+    fn plan_and_review_phases_carry_distinct_status() {
+        let mut inputs = ready_inputs();
+        // The plan is submitted, but its review asked for changes.
+        inputs.review.as_mut().unwrap().approved = false;
+        inputs.plan.as_mut().unwrap().approved = false;
+        let cycle = ReviewCycle::from_inputs(inputs);
+        assert_eq!(cycle.phase_status(Phase::Plan), PhaseStatus::Done);
+        assert_eq!(
+            cycle.phase_status(Phase::Review),
+            PhaseStatus::ChangesRequested
+        );
     }
 
     #[test]
@@ -462,6 +513,15 @@ mod tests {
             plan: Some(PlanFacts {
                 chain: new.clone(),
                 approved: true,
+                report_ref: "plan.md".into(),
+                report_sha256: "planhash".into(),
+            }),
+            review: Some(ReviewFacts {
+                chain: new.clone(),
+                approved: true,
+                auditor: "a2a-us-013-codex".into(),
+                report_ref: "audits/plan-r2.md".into(),
+                report_sha256: "revhash".into(),
             }),
             implementation: Some(ImplFacts {
                 chain: new,

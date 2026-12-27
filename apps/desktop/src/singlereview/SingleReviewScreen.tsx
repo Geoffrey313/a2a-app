@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { Badge, Button, Card, Input, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
-import { useSingleReview } from './useSingleReview';
+import type { SingleReview } from './useSingleReview';
 import type {
   PhaseStatus,
+  ReviewCycleView,
   ReviewPhase,
   ReviewPhaseView,
   WritebackStateView,
@@ -81,14 +82,53 @@ function PhaseRow({ phase }: { phase: ReviewPhaseView }) {
   );
 }
 
+/// The attached run's context, shown in the shell inspector beside the
+/// timeline (DD9): where the canonical run lives and its authorized target.
+export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
+  if (!cycle || !cycle.attached) {
+    return (
+      <p className={styles.help}>
+        Attach a canonical run to see its context here.
+      </p>
+    );
+  }
+  const w = writebackPresentation(cycle.writeback);
+  return (
+    <dl className={styles.context}>
+      <dt>Flow</dt>
+      <dd className={styles.mono}>{cycle.flow_id}</dd>
+      <dt>Topology</dt>
+      <dd>
+        {cycle.review_mode} · {cycle.decomposition}
+      </dd>
+      {cycle.run_directory && (
+        <>
+          <dt>Run directory</dt>
+          <dd className={styles.mono}>{cycle.run_directory}</dd>
+        </>
+      )}
+      {cycle.writeback.authorized_target && (
+        <>
+          <dt>Writeback target</dt>
+          <dd className={styles.mono}>{cycle.writeback.authorized_target}</dd>
+        </>
+      )}
+      <dt>Writeback</dt>
+      <dd>
+        <StatusIndicator status={w.status} label={w.label} />
+      </dd>
+    </dl>
+  );
+}
+
 export interface SingleReviewScreenProps {
   runId: string;
+  review: SingleReview;
   onClose?: () => void;
 }
 
-export function SingleReviewScreen({ runId, onClose }: SingleReviewScreenProps) {
-  const { cycle, loadError, actionError, busy, reload, attach, conclude } =
-    useSingleReview(runId);
+export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScreenProps) {
+  const { cycle, loadError, actionError, busy, reload, attach, conclude } = review;
   const [directory, setDirectory] = useState('');
 
   return (

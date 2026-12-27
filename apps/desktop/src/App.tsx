@@ -27,7 +27,8 @@ import { ProjectsView } from './projects/ProjectsView';
 import { NewFlowEntry } from './projects/NewFlowEntry';
 import { NewFlowScreen } from './newflow/NewFlowScreen';
 import { ActiveFlowsScreen } from './activeflows/ActiveFlowsScreen';
-import { SingleReviewScreen } from './singlereview/SingleReviewScreen';
+import { SingleReviewScreen, RunContextBody } from './singlereview/SingleReviewScreen';
+import { useSingleReview } from './singlereview/useSingleReview';
 import { useProjects } from './projects/useProjects';
 import { ipcGateway } from './projects/gateway';
 import type { LaunchIntent } from './projects/types';
@@ -75,6 +76,9 @@ export default function App() {
   const [view, setView] = useState<View>('flow');
   // The run opened in Run details, selected from Active Flows.
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
+  // The single-review cycle is owned here so the shell inspector and the Run
+  // details screen share one derived state (DD9). Empty id keeps it idle.
+  const review = useSingleReview(selectedRun ?? '');
 
   // The Projects screen, wired to the daemon through the Tauri IPC gateway.
   // "Validate and launch" relays a prepared New Flow entry, shown beside the
@@ -143,6 +147,10 @@ export default function App() {
             <InspectorPanel title="Specification">
               <SpecInspectorBody spec={spec} />
             </InspectorPanel>
+          ) : view === 'single-review' && selectedRun ? (
+            <InspectorPanel title="Run context">
+              <RunContextBody cycle={review.cycle} />
+            </InspectorPanel>
           ) : undefined
         }
       >
@@ -162,6 +170,7 @@ export default function App() {
           (selectedRun ? (
             <SingleReviewScreen
               runId={selectedRun}
+              review={review}
               onClose={() => setView('activeflows')}
             />
           ) : (

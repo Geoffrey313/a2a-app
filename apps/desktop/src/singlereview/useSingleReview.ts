@@ -24,6 +24,13 @@ export function useSingleReview(runId: string): SingleReview {
   const [busy, setBusy] = useState(false);
 
   const reload = useCallback(async () => {
+    // No run selected yet: the hook stays idle so App can call it
+    // unconditionally for the shell inspector without a spurious daemon read.
+    if (runId === '') {
+      setCycle(null);
+      setLoadError(null);
+      return;
+    }
     setBusy(true);
     try {
       setCycle(await flowCycle(runId));

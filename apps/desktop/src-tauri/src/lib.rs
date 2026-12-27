@@ -598,9 +598,14 @@ async fn conclude_flow(
     run_id: String,
     target: String,
 ) -> Result<ConcludeOutcome, CommandError> {
-    client::conclude_flow(&state.client, &state.base, &run_id, &ConcludeRequest { target })
-        .await
-        .map_err(CommandError::from)
+    client::conclude_flow(
+        &state.client,
+        &state.base,
+        &run_id,
+        &ConcludeRequest { target },
+    )
+    .await
+    .map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -1380,7 +1385,10 @@ mod tests {
             json!({ "runId": run_id, "runDirectory": "/nonexistent/a2a-canonical" }),
         )
         .unwrap_err();
-        assert!(attach_err.get("kind").is_some(), "typed error: {attach_err}");
+        assert!(
+            attach_err.get("kind").is_some(),
+            "typed error: {attach_err}"
+        );
 
         let conclude_err = invoke(
             &webview,
