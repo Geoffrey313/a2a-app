@@ -150,6 +150,18 @@ pub fn save_atomic(path: &Path, cfg: &WorkspaceConfig) -> Result<(), ConfigError
     io::commit(tmp, path)
 }
 
+/// Create a new configuration file, refusing to overwrite an existing target.
+///
+/// Unlike [`save_atomic`], which publishes by replacement and is the update
+/// path, this is the exclusive create path: it publishes only if the target
+/// does not exist, so two concurrent creations yield exactly one success and
+/// the winner's bytes are preserved. An existing target is reported as
+/// [`ConfigError::Conflict`]. The parent directory must already exist.
+pub fn create_new(path: &Path, cfg: &WorkspaceConfig) -> Result<(), ConfigError> {
+    let bytes = serialize(cfg)?;
+    io::create_exclusive(path, &bytes)
+}
+
 /// Back up the original and replace the target, all under one writer lock.
 ///
 /// Rejects with [`ConfigError::Conflict`] if the target no longer holds the
@@ -312,6 +324,57 @@ mod tests {
             b"version: 1\nlegacy: true\n"
         );
         assert_eq!(std::fs::read(&backup).unwrap(), original);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_config() -> WorkspaceConfig {
+        parse(b"version: 1\nworkspace:\n  root: /r\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n")
+            .unwrap()
+    }
+
+    #[test]
+    fn create_new_refuses_an_existing_target() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        create_new(&target, &sample_config()).unwrap();
+        // A second create on the same path is a conflict, and the bytes stay.
+        let before = std::fs::read(&target).unwrap();
+        assert!(matches!(
+            create_new(&target, &sample_config()),
+            Err(ConfigError::Conflict { .. })
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_create_new_yields_exactly_one_success() {
+        use std::sync::{Arc, Barrier};
+        let dir = scratch();
+        let target = Arc::new(dir.join("config.yaml"));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let target = Arc::clone(&target);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    // Each racer writes a distinguishable root so the surviving
+                    // file identifies the single winner.
+                    let cfg = parse(format!("version: 1\nworkspace:\n  root: /r{i}\n  worktrees: /w\n  a2a: /a\n  workflows: /f\n").as_bytes()).unwrap();
+                    barrier.wait();
+                    create_new(&target, &cfg).is_ok()
+                })
+            })
+            .collect();
+        let successes = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(successes, 1, "exactly one creation must win the race");
+        // The surviving file parses and names one of the racers' roots.
+        let winner = load(&target).unwrap();
+        validate(&winner).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 

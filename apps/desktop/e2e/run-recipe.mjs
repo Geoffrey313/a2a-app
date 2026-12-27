@@ -1,5 +1,5 @@
-// Executable browser recipe for the Providers (local specification) and
-// Projects views.
+// Executable browser recipe for the Providers (local specification), Projects
+// and Onboarding (workspace setup) views.
 //
 // It serves the production bundle in apps/desktop/dist, stubs the Tauri IPC
 // boundary in the page (so the real React views run with no native shell), and
@@ -237,6 +237,61 @@ function tauriStub(fixture) {
           if (text === undefined) throw 'unknown_session: no session has that id';
           return { text, truncated: false };
         }
+        case 'confirm_workspace_folder':
+          return { root: args.path };
+        case 'select_workspace_target':
+          return {
+            root: args.path,
+            config_path: `${args.path}/.a2a/config.yaml`,
+            data_dir: `${args.path}/.a2a/daemon-state`,
+            config_exists: false,
+          };
+        case 'create_workspace':
+          return {
+            config_path: '/home/you/ws/.a2a/config.yaml',
+            data_dir: '/home/you/ws/.a2a/daemon-state',
+            project: {
+              id: 'first',
+              name: args.draft?.first_project?.name ?? 'First Project',
+              repository: args.draft?.first_project?.repository ?? '',
+              base_branch: args.draft?.first_project?.base_branch ?? 'main',
+              scope: { allowed_providers: [] },
+              bindings: [],
+              worktrees: [],
+              created_at_ms: 0,
+              updated_at_ms: 0,
+            },
+          };
+        case 'preview_workspace_import':
+          return {
+            version: 1,
+            migration_needed: false,
+            preserved_sections: ['workspace'],
+            projects_count: 0,
+            has_started_flow: false,
+            last_cursor: null,
+            resume_verified: false,
+            data_dir: '/home/you/ws/.a2a/daemon-state',
+          };
+        case 'import_workspace':
+          return {
+            from_version: 1,
+            to_version: 1,
+            migrated: false,
+            backup_path: null,
+            preserved_keys: ['workspace'],
+            config_path: '/home/you/ws/.a2a/config.yaml',
+            data_dir: '/home/you/ws/.a2a/daemon-state',
+          };
+        case 'read_workspace_settings':
+          return {
+            name: null,
+            implementer: null,
+            auditor: null,
+            spec_provider: null,
+            tracker: null,
+            execution: null,
+          };
         default:
           return null;
       }
@@ -586,6 +641,41 @@ async function main() {
         'No A2A scope configured',
       );
       await capture(page, `execution-offline-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // Onboarding parcours: select a folder, walk the five-step create wizard
+    // (confirming the local-mode notice), and reach the ready confirmation.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Setup' }).click();
+      await expectText(
+        page.getByRole('heading', { name: 'Set up your workspace' }),
+        'Set up your workspace',
+      );
+      await page.getByLabel('Workspace folder (new)').fill('/home/you/ws');
+      await page.getByRole('button', { name: 'Select folder' }).click();
+      await page.getByLabel('Workspace name').fill('Studio workspace');
+
+      await page.getByRole('button', { name: 'Continue' }).click(); // execution
+      await expectText(page.getByText(/cloud account/), 'cloud account');
+      await capture(page, `onboarding-local-${colorScheme}.png`);
+
+      await page.getByRole('button', { name: 'Continue' }).click(); // providers
+      await page.getByRole('button', { name: 'Continue' }).click(); // project
+      await page.getByLabel('Project name').fill('First Project');
+      await page.getByLabel('Repository path').fill('/home/you/ws/repo');
+      await page.getByRole('button', { name: 'Continue' }).click(); // review
+
+      await page.getByRole('button', { name: 'Create workspace', exact: true }).click();
+      await expectText(page.getByText('Workspace ready'), 'Workspace ready');
+      await capture(page, `onboarding-ready-${colorScheme}.png`);
       await context.close();
     }
 

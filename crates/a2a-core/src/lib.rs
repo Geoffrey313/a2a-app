@@ -4,6 +4,7 @@ pub mod agents;
 pub mod config;
 pub mod event_log;
 pub mod hosts;
+pub mod onboarding;
 pub mod projects;
 pub mod sessions;
 pub mod skills;

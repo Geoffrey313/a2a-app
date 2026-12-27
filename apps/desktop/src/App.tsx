@@ -5,6 +5,7 @@ import {
   Cpu,
   FileText,
   FolderGit2,
+  Rocket,
   Server,
   TicketCheck,
   Workflow,
@@ -24,6 +25,8 @@ import { NewFlowEntry } from './projects/NewFlowEntry';
 import { useProjects } from './projects/useProjects';
 import { ipcGateway } from './projects/gateway';
 import type { LaunchIntent } from './projects/types';
+import { OnboardingView } from './onboarding/OnboardingView';
+import { ipcGateway as onboardingGateway } from './onboarding/gateway';
 import { SpecSourcePanel, SpecInspectorBody } from './Providers';
 import { useSpecSource } from './useSpecSource';
 import { openSession } from './api/ipc';
@@ -36,7 +39,8 @@ type View =
   | 'providers'
   | 'workflows'
   | 'tickets'
-  | 'execution';
+  | 'execution'
+  | 'onboarding';
 
 const NAV: SidebarGroup[] = [
   {
@@ -50,6 +54,7 @@ const NAV: SidebarGroup[] = [
       { id: 'projects', label: 'Projects', icon: <FolderGit2 size={15} /> },
       { id: 'execution', label: 'Execution', icon: <Server size={15} /> },
       { id: 'providers', label: 'Providers', icon: <FileText size={15} /> },
+      { id: 'onboarding', label: 'Setup', icon: <Rocket size={15} /> },
     ],
   },
 ];
@@ -168,6 +173,7 @@ export default function App() {
             <SpecSourcePanel spec={spec} />
           </section>
         )}
+        {view === 'onboarding' && <OnboardingView gateway={onboardingGateway} />}
       </AppShell>
     </ThemeProvider>
   );

@@ -98,6 +98,36 @@ fn write_new_file(target: &Path, bytes: &[u8], mode: u32) -> Result<(), ConfigEr
     result
 }
 
+/// Publish `bytes` to `target` by exclusive create, refusing an existing target.
+///
+/// The bytes are first written in full to a private temporary, flushed and
+/// fsynced, and only then published under the final name with an exclusive
+/// `hard_link` that fails rather than overwrite. This is the same prepare-then-
+/// link sequence as [`write_backup`], so a reader never sees a partial document
+/// under the final name, and an interruption before the link leaves the target
+/// absent (never an empty or truncated file a later create would refuse). Two
+/// racing creators both attempt the link, so exactly one wins; the loser, and a
+/// pre-existing target, are reported as a [`ConfigError::Conflict`].
+pub(crate) fn create_exclusive(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    let tmp = write_temp(path, bytes, DEFAULT_MODE)?;
+    match fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            Err(ConfigError::Conflict {
+                reason: "configuration already exists at the target path".into(),
+            })
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(ConfigError::Io(err))
+        }
+    }
+}
+
 /// Write `bytes` to a fresh temporary file in the target directory.
 ///
 /// The temporary is created exclusively, flushed, fsynced and given `mode`;
@@ -392,6 +422,29 @@ mod tests {
             "a backup appeared under its final name before completion: {backups:?}"
         );
         assert_eq!(fs::read(&target).unwrap(), original, "target changed");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn create_exclusive_publishes_complete_content_and_leaves_no_temporary() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        let bytes = b"version: 1\nworkspace:\n  root: /r\n";
+
+        create_exclusive(&target, bytes).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert!(
+            stray_artifacts(&dir, &target).is_empty(),
+            "a temporary was left after an exclusive publish"
+        );
+
+        // A second publish is a conflict and leaves the first bytes untouched.
+        assert!(matches!(
+            create_exclusive(&target, b"different"),
+            Err(ConfigError::Conflict { .. })
+        ));
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert!(stray_artifacts(&dir, &target).is_empty());
         fs::remove_dir_all(&dir).ok();
     }
 
