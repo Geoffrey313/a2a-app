@@ -7,6 +7,9 @@ import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type {
   EngineProfileDto,
   EngineType,
+  ExecSession,
+  HostInput,
+  HostView,
   ImportWorkflowRequest,
   NewVersionRequest,
   PipelineStage,
@@ -14,6 +17,7 @@ import type {
   ProfileTestStatus,
   Role,
   RoleAssignments,
+  SessionLogView,
   SkillDetail,
   SkillInput,
   SkillSummary,
@@ -102,6 +106,8 @@ export function resetDevFixtures(): void {
   fixtureRoles = { implementer: 'preview-codex' };
   fixtureWorkflows = freshWorkflowFixtures();
   fixtureTickets = freshTicketFixtures();
+  fixtureHosts = freshHostFixtures();
+  fixtureSessions = freshSessionFixtures();
 }
 
 /** Evaluate a fixture profile with the same precedence as the daemon. */
@@ -501,8 +507,222 @@ function referencedFiles(yaml: string): string[] {
   return [...refs];
 }
 
+// --- Execution hosts and sessions preview fixtures ---
+//
+// These approximate the daemon so the Execution screen renders in a browser
+// without a backend. One local Herdr host is connected with live sessions; one
+// remote host is offline, so the screen can show the populated, offline and
+// scope-absent states. The real observation is the Rust daemon's.
+
+function freshHostFixtures(): HostView[] {
+  return [
+    {
+      id: 'preview-local',
+      name: 'This device',
+      kind: 'local',
+      executor: 'herdr',
+      address: 'This device',
+      os: 'Linux',
+      worktrees_root: '/ws/worktrees',
+      concurrency_limit: 4,
+      a2a_scope: 'A2A-US-011',
+      executor_version: '0.1.23',
+      health: 'connected',
+      health_checked_at_ms: Date.now(),
+      observed_at_ms: Date.now(),
+      used_slots: 2,
+      stale: false,
+    },
+    {
+      id: 'preview-remote',
+      name: 'studio-linux',
+      kind: 'remote',
+      executor: 'remote_daemon',
+      address: 'studio-linux:8787',
+      os: 'Linux',
+      worktrees_root: '/srv/worktrees',
+      concurrency_limit: 8,
+      // No scope configured: the screen shows that no session is authorized.
+      a2a_scope: null,
+      executor_version: null,
+      health: 'offline',
+      health_checked_at_ms: null,
+      observed_at_ms: null,
+      used_slots: 0,
+      stale: true,
+    },
+  ];
+}
+
+function freshSessionFixtures(): Record<string, ExecSession[]> {
+  const base = (over: Partial<ExecSession>): ExecSession => ({
+    id: 'preview-local:t1',
+    host_id: 'preview-local',
+    terminal_address: 't1',
+    run_id: 'a2a-us-011-6071bcb1bd48',
+    us: 'A2A-US-011',
+    role: 'implementer',
+    engine: 'claude',
+    model: 'claude-opus-4-8',
+    state: 'working',
+    last_seen_at_ms: Date.now(),
+    exit_reason: null,
+    generation: 1,
+    worktree: '/ws/worktrees/a2a-us-011',
+    synthetic_command: 'claude · implementer · A2A-US-011',
+    ...over,
+  });
+  return {
+    'preview-local': [
+      base({}),
+      base({
+        id: 'preview-local:t2',
+        terminal_address: 't2',
+        role: 'auditor',
+        engine: 'codex',
+        state: 'idle',
+        synthetic_command: 'codex · auditor · A2A-US-011',
+      }),
+      base({
+        id: 'preview-local:t3',
+        terminal_address: 't3',
+        state: 'exited',
+        exit_reason: 'exited 0',
+        synthetic_command: 'claude · implementer · A2A-US-011',
+      }),
+    ],
+    'preview-remote': [],
+  };
+}
+
+const PREVIEW_SCREENS: Record<string, string> = {
+  'preview-local:t1':
+    'OPENAI_API_KEY=sk-preview0123456789ABCDEFghij\n$ cargo test --workspace\n   Compiling a2a-core\n   Finished test profile\ntest result: ok. 139 passed\n',
+  'preview-local:t2': '$ waiting for the next review request\n',
+  'preview-local:t3': '$ cargo fmt --check\nok\n[process exited with code 0]\n',
+};
+
+let fixtureHosts: HostView[] = freshHostFixtures();
+let fixtureSessions: Record<string, ExecSession[]> = freshSessionFixtures();
+
+function previewRedact(text: string): string {
+  return text
+    .split('\n')
+    .map((line) =>
+      line.replace(/\b(sk-|ghp_|gho_)[A-Za-z0-9_-]{8,}\b/g, '«redacted»').replace(
+        /\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*)=(\S+)/gi,
+        '$1=«redacted»',
+      ),
+    )
+    .join('\n');
+}
+
+// Mirror the daemon's scope authorization in the preview, so a scope change in
+// the UI drops the sessions it no longer authorizes and the capacity follows.
+function previewInScope(scope: string | null | undefined, s: ExecSession): boolean {
+  if (!scope || !scope.trim()) return false;
+  const sc = scope.trim();
+  if (s.us === sc) return true;
+  if (s.us && s.us.startsWith(sc)) return true;
+  return !!s.run_id && s.run_id.startsWith(sc);
+}
+
+function previewOccupies(state: ExecSession['state']): boolean {
+  return state === 'live' || state === 'idle' || state === 'working';
+}
+
+function previewScopedSessions(host: HostView): ExecSession[] {
+  return (fixtureSessions[host.id] ?? []).filter((s) => previewInScope(host.a2a_scope, s));
+}
+
+function previewWithCapacity(host: HostView): HostView {
+  return {
+    ...host,
+    used_slots: previewScopedSessions(host).filter((s) => previewOccupies(s.state)).length,
+  };
+}
+
 export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   switch (cmd) {
+    case 'list_hosts':
+      return Promise.resolve(fixtureHosts.map(previewWithCapacity) as unknown as T);
+    case 'get_host': {
+      const host = fixtureHosts.find((h) => h.id === (args?.id as string));
+      if (!host) return Promise.reject(new Error('unknown_host'));
+      return Promise.resolve(previewWithCapacity(host) as unknown as T);
+    }
+    case 'create_host': {
+      const input = args?.input as HostInput;
+      const created: HostView = {
+        id: `preview-${Math.random().toString(36).slice(2, 8)}`,
+        ...input,
+        executor_version: null,
+        health: 'unknown',
+        health_checked_at_ms: null,
+        observed_at_ms: null,
+        used_slots: 0,
+        stale: true,
+      };
+      fixtureHosts = [...fixtureHosts, created];
+      fixtureSessions[created.id] = [];
+      return Promise.resolve(created as unknown as T);
+    }
+    case 'update_host': {
+      const id = args?.id as string;
+      // A partial patch: omitted fields keep their value, a null clears an
+      // optional one, mirroring the daemon's HostPatch semantics.
+      const patch = (args?.patch ?? {}) as Partial<HostInput>;
+      const index = fixtureHosts.findIndex((h) => h.id === id);
+      if (index === -1) return Promise.reject(new Error('unknown_host'));
+      fixtureHosts[index] = { ...fixtureHosts[index], ...patch };
+      return Promise.resolve(previewWithCapacity(fixtureHosts[index]) as unknown as T);
+    }
+    case 'test_host': {
+      const id = args?.id as string;
+      const index = fixtureHosts.findIndex((h) => h.id === id);
+      if (index === -1) return Promise.reject(new Error('unknown_host'));
+      const host = fixtureHosts[index];
+      // A local Herdr host answers in the preview; a remote host stays offline.
+      const connected = host.kind === 'local' && host.executor === 'herdr';
+      // A manual test is a health probe: it moves the health-check time, not the
+      // capacity-freshness time, so observed_at_ms and stale are left as they are.
+      fixtureHosts[index] = {
+        ...host,
+        health: connected ? 'connected' : 'offline',
+        executor_version: connected ? '0.1.23' : null,
+        health_checked_at_ms: Date.now(),
+      };
+      return Promise.resolve(previewWithCapacity(fixtureHosts[index]) as unknown as T);
+    }
+    case 'host_sessions': {
+      const id = args?.id as string;
+      const host = fixtureHosts.find((h) => h.id === id);
+      if (!host) return Promise.reject(new Error('unknown_host'));
+      return Promise.resolve(previewScopedSessions(host) as unknown as T);
+    }
+    case 'list_sessions':
+      return Promise.resolve(
+        fixtureHosts.flatMap((h) => previewScopedSessions(h)) as unknown as T,
+      );
+    case 'get_session': {
+      const id = args?.id as string;
+      const host = fixtureHosts.find((h) => id.startsWith(`${h.id}:`));
+      const session = host
+        ? previewScopedSessions(host).find((s) => s.id === id)
+        : undefined;
+      if (!session) return Promise.reject(new Error('unknown_session'));
+      return Promise.resolve(session as unknown as T);
+    }
+    case 'session_logs': {
+      const id = args?.id as string;
+      // A readable screen requires an in-scope session, mirroring the daemon.
+      const host = fixtureHosts.find((h) => id.startsWith(`${h.id}:`));
+      const authorized = host && previewScopedSessions(host).some((s) => s.id === id);
+      const raw = authorized ? PREVIEW_SCREENS[id] : undefined;
+      if (raw === undefined) return Promise.reject(new Error('unknown_session'));
+      const view: SessionLogView = { text: previewRedact(raw), truncated: false };
+      return Promise.resolve(view as unknown as T);
+    }
     case 'list_skills':
       return Promise.resolve(fixtureSkills.map(toSummary) as unknown as T);
     case 'get_skill': {

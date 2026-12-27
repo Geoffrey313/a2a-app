@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use a2a_core::agents::{EngineKind, EngineProfile, Role};
+use a2a_core::hosts::Host;
 use a2a_core::projects::WorktreeOwner;
 use a2a_core::skills::{Skill, SkillProvenance, ValidationStatus};
 use a2a_core::spec::SpecPreview;
@@ -225,4 +226,29 @@ pub struct ValidationOutcome {
     pub valid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+// --- Execution hosts and sessions ---
+
+/// A host as returned to the UI: its record plus derived capacity facts.
+///
+/// `used_slots` counts the sessions on the host that currently occupy a slot.
+/// `stale` is true when the last observation is older than the freshness window
+/// or the host was never observed, so the UI can mark the state as last known.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostView {
+    #[serde(flatten)]
+    pub host: Host,
+    pub used_slots: u32,
+    pub stale: bool,
+}
+
+/// A bounded, redacted read of a session's terminal output.
+///
+/// `text` has been passed through secret redaction before leaving the daemon.
+/// `truncated` is true when the output was longer than the served limit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionLogView {
+    pub text: String,
+    pub truncated: bool,
 }

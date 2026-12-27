@@ -213,6 +213,30 @@ function tauriStub(fixture) {
               }
             : null;
         }
+        case 'list_hosts':
+          return fixture.hosts ?? [];
+        case 'get_host':
+          return (fixture.hosts ?? []).find((hostEntry) => hostEntry.id === args.id) ?? null;
+        case 'host_sessions':
+          return (fixture.sessions ?? {})[args.id] ?? [];
+        case 'test_host': {
+          const hostEntry = (fixture.hosts ?? []).find((entry) => entry.id === args.id);
+          if (!hostEntry) return null;
+          const connected = hostEntry.kind === 'local' && hostEntry.executor === 'herdr';
+          return {
+            ...hostEntry,
+            health: connected ? 'connected' : 'offline',
+            executor_version: connected ? '0.1.23' : null,
+            stale: false,
+          };
+        }
+        case 'session_logs': {
+          // The stub stands in for the daemon, which redacts before returning;
+          // the fixture screen text is therefore already redacted.
+          const text = (fixture.screens ?? {})[args.id];
+          if (text === undefined) throw 'unknown_session: no session has that id';
+          return { text, truncated: false };
+        }
         default:
           return null;
       }
@@ -298,6 +322,81 @@ async function main() {
         updated_at_ms: 0,
       },
     ],
+    hosts: [
+      {
+        id: 'local',
+        name: 'This device',
+        kind: 'local',
+        executor: 'herdr',
+        address: 'This device',
+        os: 'Linux',
+        worktrees_root: '/ws/worktrees',
+        concurrency_limit: 4,
+        a2a_scope: 'A2A-US-011',
+        executor_version: '0.1.23',
+        health: 'connected',
+        observed_at_ms: 1,
+        used_slots: 1,
+        stale: false,
+      },
+      {
+        id: 'remote',
+        name: 'studio-linux',
+        kind: 'remote',
+        executor: 'remote_daemon',
+        address: 'studio-linux:8787',
+        os: 'Linux',
+        worktrees_root: '/srv/worktrees',
+        concurrency_limit: 8,
+        a2a_scope: null,
+        executor_version: null,
+        health: 'offline',
+        observed_at_ms: null,
+        used_slots: 0,
+        stale: true,
+      },
+    ],
+    sessions: {
+      local: [
+        {
+          id: 'local:t1',
+          host_id: 'local',
+          terminal_address: 't1',
+          run_id: 'a2a-us-011-6071bcb1bd48',
+          us: 'A2A-US-011',
+          role: 'implementer',
+          engine: 'claude',
+          model: 'claude-opus-4-8',
+          state: 'working',
+          last_seen_at_ms: 1,
+          exit_reason: null,
+          generation: 1,
+          worktree: '/ws/worktrees/a2a-us-011',
+          synthetic_command: 'claude \u00b7 implementer \u00b7 A2A-US-011',
+        },
+        {
+          id: 'local:t3',
+          host_id: 'local',
+          terminal_address: 't3',
+          run_id: 'a2a-us-011-6071bcb1bd48',
+          us: 'A2A-US-011',
+          role: 'implementer',
+          engine: 'claude',
+          model: 'claude-opus-4-8',
+          state: 'exited',
+          last_seen_at_ms: 1,
+          exit_reason: 'exited 0',
+          generation: 1,
+          worktree: '/ws/worktrees/a2a-us-011',
+          synthetic_command: 'claude \u00b7 implementer \u00b7 A2A-US-011',
+        },
+      ],
+      remote: [],
+    },
+    screens: {
+      'local:t1':
+        'TOKEN=\u00abredacted\u00bb\n$ cargo test --workspace\n   Finished test profile\ntest result: ok. 139 passed\ncargo test running\n',
+    },
   };
 
   const server = await serve();
@@ -446,6 +545,47 @@ async function main() {
       await expect(catalog.getByText('Unattached note')).toHaveCount(0);
       await expect(catalog.getByRole('button', { name: /Local ticket store/ })).toBeVisible();
       await capture(page, `tickets-flow-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // Execution parcours: the host grid renders with capacity and status; the
+    // connected host lists its in-scope sessions and a selected session shows a
+    // redacted log; the disconnected host shows the retained-state and
+    // scope-absent notices.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Execution' }).click();
+      await expectText(page.getByRole('heading', { name: 'Execution', level: 2 }), 'Execution');
+      // The connected local host is selected first; its sessions are listed.
+      await page.getByText('claude \u00b7 implementer \u00b7 A2A-US-011').first().waitFor();
+      await capture(page, `execution-hosts-${colorScheme}.png`);
+
+      // Reading a session shows a redacted log: the secret is masked, the
+      // ordinary output is kept.
+      await page.getByText('claude \u00b7 implementer \u00b7 A2A-US-011').first().click();
+      const log = page.getByText(/cargo test running/);
+      await log.waitFor();
+      await expectText(log, 'cargo test running');
+      await expectText(page.getByText(/\u00abredacted\u00bb/), '\u00abredacted\u00bb');
+      await capture(page, `execution-session-log-${colorScheme}.png`);
+
+      // The disconnected remote host shows the retained-state and scope notices.
+      await page.getByRole('button', { name: /studio-linux/ }).click();
+      await expectText(
+        page.getByText('Host disconnected. Existing workflow state is retained.'),
+        'Existing workflow state is retained',
+      );
+      await expectText(
+        page.getByText('No A2A scope configured. No session is authorized on this host.'),
+        'No A2A scope configured',
+      );
+      await capture(page, `execution-offline-${colorScheme}.png`);
       await context.close();
     }
 
