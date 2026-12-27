@@ -3232,6 +3232,29 @@ mod review_tests {
     }
 
     #[tokio::test]
+    async fn a_correlated_receipt_without_a_parent_stays_pending_not_a_violation() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The receipt is correlated to this publication (child, run and US), is
+        // PUBLISHED, but records no parent. It states no destination, so the
+        // publication stays pending (409), not a target violation (403): 403 is
+        // reserved for a parent actually recorded and different.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("77777777-7777-7777-7777-777777777777".into());
+        fx.receipt_parent = String::new();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
     async fn a_receipt_for_another_document_does_not_trigger_a_target_violation() {
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);

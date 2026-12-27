@@ -862,25 +862,31 @@ impl CanonicalRun {
                 && r.user_story.as_deref() == Some(self.launcher.user_story.as_str())
         });
 
-        match correlated {
-            // Correlated to this publication: the parent decides. The pinned
-            // parent is the authorized child; any other parent is a publication
-            // into another document's tree (D2).
-            Some(r) if r.parent_id.as_deref() == Some(target.as_str()) => {
-                WritebackResult::Updated {
-                    target,
-                    published_document: Some(child.to_string()),
-                    revision: r.revision,
-                    verified: base,
-                }
-            }
-            Some(r) => WritebackResult::WrongTarget {
-                target: r.parent_id.unwrap_or_else(|| child.to_string()),
+        // On a correlated receipt the parent decides, but only when it is actually
+        // recorded. A present parent equal to the pinned target is the authorized
+        // child; a present, different parent is a publication into another
+        // document's tree (D2, 403). A receipt whose parent is absent, null or
+        // empty does not state a destination, so it stays pending (409) like any
+        // other incomplete proof, never a target violation.
+        let parent = correlated.as_ref().and_then(|r| {
+            r.parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+        });
+        match (correlated.as_ref(), parent) {
+            (Some(r), Some(p)) if p == target.as_str() => WritebackResult::Updated {
+                target,
+                published_document: Some(child.to_string()),
+                revision: r.revision,
+                verified: base,
             },
-            // Absent, incomplete, or relative to another run or document: the
-            // child is unestablished, so the update is pending, never a target
-            // violation (an uncorrelated receipt proves nothing about it).
-            None => WritebackResult::Updated {
+            (Some(_), Some(p)) => WritebackResult::WrongTarget {
+                target: p.to_string(),
+            },
+            // Uncorrelated receipt, or correlated but with no recorded parent: the
+            // child is unestablished, so the update is pending.
+            _ => WritebackResult::Updated {
                 target,
                 published_document: Some(child.to_string()),
                 revision: None,
