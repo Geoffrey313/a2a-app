@@ -1069,6 +1069,22 @@ mod tests {
         .await
     }
 
+    // Serve a daemon seeded for a valid launch and return its base URL with the
+    // facts a launch request pins. The seeding sets fresh host capacity, which
+    // no HTTP route can do, so a nominal launch is only reachable this way.
+    async fn spawn_seeded_daemon() -> (String, a2a_daemon::state::test_support::SeededLaunch) {
+        let seeded = a2a_daemon::state::test_support::seeded();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = seeded.app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, a2a_daemon::api::router(state))
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), seeded)
+    }
+
     fn invoke(
         webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
         cmd: &str,
@@ -1250,6 +1266,62 @@ mod tests {
         ))
         .unwrap();
         assert!(after.is_empty());
+    }
+
+    // A fully valid launch driven through the New Flow IPC commands: a passing
+    // dry run, then Start carrying the confirmation, and the run then surfaces
+    // in Active Flows (CA-03), all across the real command boundary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_valid_launch_through_ipc_appears_in_active_flows() {
+        let (base, seeded) = spawn_seeded_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let request =
+            serde_json::to_value(seeded.request(std::collections::BTreeMap::new(), None)).unwrap();
+        let dry =
+            body_json(invoke(&webview, "flow_dry_run", json!({ "request": request })).unwrap());
+        assert!(dry["ok"].as_bool().unwrap(), "dry run should pass: {dry}");
+
+        // Start carries the captured resolution as prepared_source.
+        let mut launch_request = request.clone();
+        launch_request["prepared_source"] = dry["resolved_source"].clone();
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+        let outcome = body_json(
+            invoke(
+                &webview,
+                "flow_launch",
+                json!({ "sessionId": handshake.session_id, "request": launch_request }),
+            )
+            .unwrap(),
+        );
+        assert!(
+            outcome["launched"].as_bool().unwrap(),
+            "launch should succeed: {outcome}"
+        );
+        let run_id = outcome["run"]["run_id"].as_str().unwrap().to_string();
+
+        let flows = body_json(invoke(&webview, "list_flows", json!({})).unwrap());
+        assert!(flows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["run_id"].as_str() == Some(run_id.as_str())));
+        seeded.cleanup();
     }
 
     // The local client must not follow a redirect to another origin: it returns

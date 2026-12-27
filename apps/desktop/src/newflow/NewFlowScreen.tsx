@@ -78,8 +78,10 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
   const [tracker, setTracker] = useState('');
   const [writeback, setWriteback] = useState(false);
 
-  // Step 4: verdicts.
-  const [dryRun, setDryRun] = useState<PreflightView | null>(null);
+  // Step 4: verdicts. The dry run is kept with the signature of the exact
+  // request it was computed for, so a response that arrives after the draft
+  // changed is recognized as stale and can neither confirm nor launch.
+  const [dryRun, setDryRun] = useState<{ view: PreflightView; sig: string } | null>(null);
   const [outcome, setOutcome] = useState<LaunchOutcome | null>(null);
 
   useEffect(() => {
@@ -182,13 +184,14 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     writeback,
   ]);
 
-  // Every launch field feeds this signature. Any edit after a dry run changes
-  // it, which invalidates the captured confirmation so Start cannot reuse a
-  // stale resolution.
+  // Every launch field feeds this signature. The dry run is valid only while
+  // its captured signature still matches the current draft, so any edit, even
+  // one made while a dry run is in flight, invalidates the confirmation.
   const requestSignature = useMemo(() => JSON.stringify(buildRequest()), [buildRequest]);
+  const dryRunValid = dryRun !== null && dryRun.sig === requestSignature;
 
+  // A stale launch outcome must not linger once the draft changes.
   useEffect(() => {
-    setDryRun(null);
     setOutcome(null);
   }, [requestSignature]);
 
@@ -196,8 +199,11 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     setBusy(true);
     setError(null);
     setOutcome(null);
+    const request = buildRequest();
+    const sig = JSON.stringify(request);
     try {
-      setDryRun(await flowDryRun(buildRequest()));
+      const view = await flowDryRun(request);
+      setDryRun({ view, sig });
     } catch (reason) {
       setError(messageOf(reason, 'The dry run did not complete.'));
     } finally {
@@ -205,17 +211,17 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     }
   }, [buildRequest]);
 
-  // Start launches only the draft a passing dry run confirmed; the captured
+  // Start launches only the draft the valid dry run confirmed; its captured
   // resolution travels as prepared_source so the daemon compares it.
   const start = useCallback(async () => {
-    if (!dryRun?.ok) {
+    if (!dryRunValid || !dryRun || !dryRun.view.ok) {
       return;
     }
     setBusy(true);
     setError(null);
     try {
       const session = await openFlowSession();
-      const request = { ...buildRequest(), prepared_source: dryRun.resolved_source };
+      const request = { ...buildRequest(), prepared_source: dryRun.view.resolved_source };
       const result = await flowLaunch(session.session_id, request);
       setOutcome(result);
       if (result.launched) {
@@ -226,7 +232,7 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     } finally {
       setBusy(false);
     }
-  }, [buildRequest, dryRun, onLaunched]);
+  }, [buildRequest, dryRunValid, dryRun, onLaunched]);
 
   const canLeaveStep = (index: number): boolean => {
     if (index === 0) {
@@ -261,7 +267,7 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     'Select an engine profile',
     engines.map((e) => ({ value: e.id, label: `${e.name} (${e.engine})` })),
   );
-  const verdict = outcome?.preflight ?? dryRun;
+  const verdict = outcome?.preflight ?? (dryRunValid ? dryRun!.view : null);
 
   return (
     <div className={styles.screen}>
@@ -417,13 +423,14 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                 </dd>
                 <dt>Writeback</dt>
                 <dd>{writeback ? 'on' : 'off'}</dd>
-                {dryRun?.resolved_source && (
+                {dryRunValid && dryRun && (
                   <>
                     <dt>Resolved source</dt>
-                    <dd className={styles.mono}>{dryRun.resolved_source.locator}</dd>
+                    <dd className={styles.mono}>{dryRun.view.resolved_source.locator}</dd>
                     <dt>Base</dt>
                     <dd className={styles.mono}>
-                      {dryRun.resolved_source.base_branch} @ {dryRun.resolved_source.base_sha ?? '-'}
+                      {dryRun.view.resolved_source.base_branch} @{' '}
+                      {dryRun.view.resolved_source.base_sha ?? '-'}
                     </dd>
                   </>
                 )}
@@ -437,12 +444,12 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                   variant="primary"
                   onClick={() => void start()}
                   loading={busy}
-                  disabled={!dryRun?.ok}
+                  disabled={!dryRunValid || !dryRun?.view.ok}
                 >
                   Start
                 </Button>
               </div>
-              {!dryRun?.ok && (
+              {!(dryRunValid && dryRun?.view.ok) && (
                 <p className={styles.muted}>Run a passing dry run before starting the flow.</p>
               )}
 

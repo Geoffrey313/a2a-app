@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -212,5 +212,62 @@ describe('NewFlowScreen', () => {
     await user.click(screen.getByRole('button', { name: 'Dry run' }));
     expect(await screen.findByText('Not ready')).toBeInTheDocument();
     expect(screen.getByText('source_changed')).toBeInTheDocument();
+  });
+
+  it('does not confirm a draft that a late dry run no longer matches', async () => {
+    const user = userEvent.setup();
+    const host2 = { id: 'h2', name: 'Second host' };
+    let resolveDry: (value: unknown) => void = () => {};
+    const deferred = new Promise((resolve) => {
+      resolveDry = resolve;
+    });
+    const launch = vi.fn();
+    h.invoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'list_projects':
+          return Promise.resolve([project]);
+        case 'list_workflows':
+          return Promise.resolve([workflowSummary]);
+        case 'list_hosts':
+          return Promise.resolve([host, host2]);
+        case 'list_engines':
+          return Promise.resolve([engine]);
+        case 'get_role_assignments':
+          return Promise.resolve({ implementer: 'eng1' });
+        case 'get_workflow':
+          return Promise.resolve(workflowDetail);
+        case 'flow_dry_run':
+          return deferred;
+        case 'open_session':
+          return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
+        case 'flow_launch':
+          launch();
+          return Promise.resolve({ launched: true, run: null, preflight: null });
+        default:
+          return Promise.reject(`no handler for ${cmd}`);
+      }
+    });
+
+    renderScreen();
+    await advanceToReview(user);
+    // Issue a dry run for the host-h1 draft; the response is still in flight.
+    await user.click(screen.getByRole('button', { name: 'Dry run' }));
+
+    // Change the host while the dry run is in flight.
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    await user.selectOptions(screen.getByLabelText('Host'), 'h2');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+
+    // The late response for the previous draft resolves now.
+    await act(async () => {
+      resolveDry(okVerdict());
+    });
+
+    // It does not confirm the changed draft: Start stays disabled and launches
+    // nothing.
+    expect(screen.queryByText('Ready to launch')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Start' }));
+    expect(launch).not.toHaveBeenCalled();
   });
 });

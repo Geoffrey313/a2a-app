@@ -718,6 +718,44 @@ mod tests {
     }
 
     #[test]
+    fn every_review_mode_and_decomposition_combination_is_accepted() {
+        // A workflow that allows both review modes and both decompositions must
+        // pass preflight for each of the four configurations the plan requires,
+        // with the roles its topology needs assigned.
+        let single_roles = {
+            let mut by_role = BTreeMap::new();
+            by_role.insert(Role::Implementer, "p1".to_string());
+            by_role.insert(Role::Auditor, "p2".to_string());
+            RoleAssignments { by_role }
+        };
+        let multi_roles = {
+            let mut by_role = BTreeMap::new();
+            by_role.insert(Role::Implementer, "p1".to_string());
+            by_role.insert(Role::A1, "p2".to_string());
+            by_role.insert(Role::A2, "p1".to_string());
+            by_role.insert(Role::Arbitrator, "p2".to_string());
+            RoleAssignments { by_role }
+        };
+        for review in [ReviewMode::Single, ReviewMode::Multi] {
+            for decomposition in [Decomposition::Us, Decomposition::Tickets] {
+                let mut f = Fixture::single();
+                f.review = review;
+                f.decomposition = decomposition;
+                f.assignments = if review == ReviewMode::Multi {
+                    multi_roles.clone()
+                } else {
+                    single_roles.clone()
+                };
+                assert!(
+                    f.report().ok,
+                    "config {review:?}/{decomposition:?} refused: {:?}",
+                    f.report().failures
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pinned_content_mismatch_is_a_version_conflict() {
         let mut f = Fixture::single();
         f.sha_matches = false;

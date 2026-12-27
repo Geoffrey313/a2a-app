@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "a2ad"
 path = "src/main.rs"
 
+[features]
+# Exposes crate::state::test_support (launch seeding) to other crates' tests.
+# Off by default, so it never enters the release binary.
+test-support = []
+
 [dependencies]
 a2a-core = { workspace = true }
 axum = { workspace = true }

@@ -1050,20 +1050,22 @@ impl AppState {
             .map(|p| canonical_path(&p.repository.to_string_lossy()))
             .unwrap_or_default();
         let locator_input = req.spec_source.trim().to_string();
-        // Resolve the source only through an in-scope provider and only to a
-        // destination inside the project's repository, so a launched source
-        // belongs to the project's authorized space.
+        // Bind the source to the project before any read: resolve the locator
+        // against the project repository, keep it only when the destination
+        // stays inside, and only then let the provider read the content. An
+        // out-of-scope or missing destination leaves the source unresolved
+        // without any read.
         let (locator, spec_sha256) = if project_valid
             && provider_in_scope
             && !repository.is_empty()
             && !locator_input.is_empty()
         {
-            match self.resolve_document(locator_input).await {
-                Ok(doc) => match canonical_within(&doc.source, &repository) {
-                    Some(canon) => (canon, a2a_core::skills::content_hash(&doc.body)),
-                    None => (String::new(), String::new()),
+            match scoped_source_path(&repository, &locator_input) {
+                Some(path) => match self.resolve_document(path).await {
+                    Ok(doc) => (doc.source, a2a_core::skills::content_hash(&doc.body)),
+                    Err(_) => (String::new(), String::new()),
                 },
-                Err(_) => (String::new(), String::new()),
+                None => (String::new(), String::new()),
             }
         } else {
             (String::new(), String::new())
@@ -1092,12 +1094,16 @@ impl AppState {
         // Validate the run's effective assignments: the chosen profiles, with the
         // global preferences as defaults, not the global assignments alone.
         let assignments = effective_assignments(&self.inner.agents.assignments(), &req.roles);
-        let effective_roles_map = effective_roles(req.review_mode)
+        // The manifest records the roles the request itself confirmed, not the
+        // globally resolved defaults, so the idempotency key stays stable when a
+        // global preference later changes. Validation still uses the effective
+        // assignments above.
+        let confirmed_roles = effective_roles(req.review_mode)
             .into_iter()
             .filter_map(|r| {
-                assignments
-                    .by_role
-                    .get(&r)
+                req.roles
+                    .get(role_key(r))
+                    .filter(|id| !id.trim().is_empty())
                     .map(|id| (role_key(r).to_string(), id.clone()))
             })
             .collect::<BTreeMap<String, String>>();
@@ -1114,7 +1120,7 @@ impl AppState {
             template_id: req.template_id.clone(),
             template_revision: req.template_revision,
             manifest_sha256: req.manifest_sha256.clone(),
-            roles: effective_roles_map,
+            roles: confirmed_roles,
             tracker: req.tracker.clone(),
             writeback: req.writeback,
         };
@@ -1203,15 +1209,24 @@ fn canonical_path(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
-/// Canonicalize a resolved source path and keep it only when it lies inside the
-/// project's repository, so a launch's source belongs to the authorized space.
-fn canonical_within(path: &str, repository: &str) -> Option<String> {
-    let canon = canonical_path(path);
-    if canon.is_empty() {
-        return None;
-    }
-    if Path::new(&canon).starts_with(Path::new(repository)) {
-        Some(canon)
+/// Resolve a launch locator within the project repository before any read: an
+/// absolute locator must already lie inside the repository, a relative one is
+/// joined to it. Returns the canonical in-repository path, or None when the
+/// destination does not resolve inside the repository, so the provider is never
+/// handed a path outside the project's authorized space.
+fn scoped_source_path(repository: &str, locator: &str) -> Option<String> {
+    let candidate = {
+        let p = Path::new(locator);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(repository).join(p)
+        }
+    };
+    let repo_canon = std::fs::canonicalize(repository).ok()?;
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    if canon.starts_with(&repo_canon) {
+        Some(canon.to_string_lossy().into_owned())
     } else {
         None
     }
@@ -1590,6 +1605,323 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     );
     app.reconcile_launches();
     Ok(app)
+}
+
+/// Seeding helpers for a fully valid New Flow launch, shared by this crate's
+/// tests and the desktop IPC test. Compiled only under `cfg(test)` or the
+/// `test-support` feature, so none of it enters the release binary.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+    use crate::agents_store::ProfileInput;
+    use crate::dto::FlowLaunchRequest;
+    use a2a_core::agents::ReasoningEffort;
+    use a2a_core::projects::{ProjectScope, ProviderBinding};
+    use a2a_core::templates::{Parameter, StateDef, TemplateBody, WorkflowManifest};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command as SysCommand, Stdio};
+
+    /// The specs provider id bound in the seeded project.
+    pub const PROVIDER: &str = "specs";
+
+    fn git(path: &Path, args: &[&str]) {
+        let status = SysCommand::new("git")
+            .args(args)
+            .current_dir(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// Initialize a git repository with one commit on `main`.
+    pub fn init_repo(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        git(path, &["init", "-b", "main"]);
+        git(path, &["config", "user.email", "it@example.com"]);
+        git(path, &["config", "user.name", "it"]);
+        git(path, &["commit", "--allow-empty", "-m", "root"]);
+    }
+
+    fn demo_manifest() -> WorkflowManifest {
+        let states = BTreeMap::from([
+            (
+                "planning".to_string(),
+                StateDef {
+                    agent: Some("implementer".to_string()),
+                    agent_by_mode: BTreeMap::new(),
+                    transitions: BTreeMap::from([("go".to_string(), "completed".to_string())]),
+                    extra: BTreeMap::new(),
+                },
+            ),
+            (
+                "completed".to_string(),
+                StateDef {
+                    agent: Some("implementer".to_string()),
+                    agent_by_mode: BTreeMap::new(),
+                    transitions: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                },
+            ),
+        ]);
+        let parameters = BTreeMap::from([(
+            "review_mode".to_string(),
+            Parameter {
+                config_key: None,
+                default: serde_json::json!("single"),
+                allowed: Some(vec![
+                    serde_json::json!("single"),
+                    serde_json::json!("multi"),
+                ]),
+            },
+        )]);
+        WorkflowManifest {
+            name: "implementation-review".to_string(),
+            version: 1,
+            description: None,
+            initial_state: "planning".to_string(),
+            terminal_states: vec!["completed".to_string()],
+            paused_states: vec![],
+            state_owner: Some("implementer".to_string()),
+            role_files: BTreeMap::from([
+                ("implementer".to_string(), "implementer.md".to_string()),
+                ("auditor".to_string(), "auditor.md".to_string()),
+            ]),
+            protocol_file: "protocol.md".to_string(),
+            parameters,
+            states,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn template_files() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("protocol.md".to_string(), "protocol".to_string()),
+            ("implementer.md".to_string(), "impl".to_string()),
+            ("auditor.md".to_string(), "audit".to_string()),
+        ])
+    }
+
+    fn profile(name: &str, engine: EngineKind) -> ProfileInput {
+        ProfileInput {
+            name: name.to_string(),
+            engine,
+            model: "m".to_string(),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            secret_env: None,
+        }
+    }
+
+    /// A seeded daemon and the facts a launch request pins.
+    pub struct SeededLaunch {
+        pub app: AppState,
+        pub dir: PathBuf,
+        pub repo: PathBuf,
+        pub spec_path: String,
+        pub project_id: String,
+        pub template_id: String,
+        pub manifest_sha: String,
+        pub host_id: String,
+    }
+
+    impl SeededLaunch {
+        /// A single/us launch request for the seeded facts, with the given role
+        /// overrides and prepared confirmation.
+        pub fn request(
+            &self,
+            roles: BTreeMap<String, String>,
+            prepared: Option<ResolvedSource>,
+        ) -> FlowLaunchRequest {
+            self.request_with_source(&self.spec_path, roles, prepared)
+        }
+
+        /// As `request`, but addressing a specific spec locator, so a test can
+        /// use a locator relative to the project repository.
+        pub fn request_with_source(
+            &self,
+            spec_source: &str,
+            roles: BTreeMap<String, String>,
+            prepared: Option<ResolvedSource>,
+        ) -> FlowLaunchRequest {
+            FlowLaunchRequest {
+                project_id: self.project_id.clone(),
+                spec_source: spec_source.to_string(),
+                review_mode: ReviewMode::Single,
+                decomposition: Decomposition::Us,
+                host_id: self.host_id.clone(),
+                template_id: self.template_id.clone(),
+                template_revision: 1,
+                manifest_sha256: self.manifest_sha.clone(),
+                roles,
+                tracker: None,
+                writeback: false,
+                prepared_source: prepared,
+            }
+        }
+
+        /// Remove the whole temporary workspace.
+        pub fn cleanup(&self) {
+            if let Some(parent) = self.dir.parent() {
+                std::fs::remove_dir_all(parent).ok();
+            }
+        }
+    }
+
+    /// Build a daemon over the given directories with the event store the
+    /// factory returns, seeding every store a valid launch needs. Reused across
+    /// a simulated restart, and with an injected store for failure tests.
+    pub fn build_over_with_store(
+        dir: &Path,
+        repo: &Path,
+        make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
+    ) -> SeededLaunch {
+        let opened = FileEventLog::open(dir).unwrap();
+        let engine = Engine::replay(&opened.events).unwrap();
+        std::fs::create_dir_all(dir.join("projects")).unwrap();
+        std::fs::create_dir_all(dir.join("flows")).unwrap();
+
+        // The repository lives under the temporary base, so the policy's allowed
+        // root is that base; project creation refuses anything else.
+        let allowed = repo.parent().unwrap().to_path_buf();
+        let mut projects = ProjectRegistry::load(
+            ProjectStore::new(&dir.join("projects")),
+            HostPolicy {
+                allowed_root: Some(allowed.clone()),
+                worktrees_root: Some(allowed.join("wt")),
+            },
+        )
+        .unwrap();
+        // Reuse a persisted project on a restart; the id must be stable because
+        // the idempotency key depends on it.
+        let project = match projects.list().first() {
+            Some(existing) => existing.clone(),
+            None => projects
+                .create(
+                    ProjectInput {
+                        name: "Demo".to_string(),
+                        repository: repo.to_path_buf(),
+                        base_branch: "main".to_string(),
+                        scope: ProjectScope {
+                            allowed_providers: vec![PROVIDER.to_string()],
+                        },
+                        bindings: vec![ProviderBinding {
+                            provider_id: PROVIDER.to_string(),
+                            kind: ProviderKind::Specs,
+                        }],
+                    },
+                    now_ms(),
+                )
+                .unwrap(),
+        };
+
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        let templates = TemplatesStore::open(&dir.join("templates")).unwrap();
+        let template = match templates.list().into_iter().next() {
+            Some(existing) => existing,
+            None => templates
+                .import(TemplateBody {
+                    manifest: demo_manifest(),
+                    files: template_files(),
+                })
+                .unwrap(),
+        };
+        let version = template.current();
+        let manifest_sha = version.manifest_sha256.clone();
+        let template_id = template.id.clone();
+
+        // Persist the profiles and assignments so a simulated restart reopens the
+        // same profile ids.
+        let available = [EngineKind::Claude, EngineKind::Codex]
+            .into_iter()
+            .collect();
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        let agents = AgentsStore::open_with(&dir.join("agents"), available).unwrap();
+        if agents.profiles().is_empty() {
+            let p1 = agents
+                .create_profile(profile("impl", EngineKind::Claude))
+                .unwrap();
+            let p2 = agents
+                .create_profile(profile("aud", EngineKind::Codex))
+                .unwrap();
+            let by_role = BTreeMap::from([
+                (Role::Implementer, p1.id.clone()),
+                (Role::Auditor, p2.id.clone()),
+            ]);
+            agents.set_assignments(RoleAssignments { by_role }).unwrap();
+        }
+
+        std::fs::create_dir_all(dir.join("hosts")).unwrap();
+        let hosts = HostsStore::open(&dir.join("hosts")).unwrap();
+        let host = match hosts.hosts().into_iter().next() {
+            Some(existing) => existing,
+            None => hosts
+                .create(HostInput {
+                    name: "local".to_string(),
+                    kind: HostKind::Local,
+                    executor: Executor::Herdr,
+                    address: "local".to_string(),
+                    os: Some("Linux".to_string()),
+                    worktrees_root: repo.join("wt").to_string_lossy().into_owned(),
+                    concurrency_limit: 4,
+                    a2a_scope: Some("demo-scope".to_string()),
+                })
+                .unwrap(),
+        };
+        // Fresh capacity so the preflight host check passes.
+        hosts
+            .record_observation(
+                &host.id,
+                HostHealth::Connected,
+                Some("0.1.23".to_string()),
+                now_ms(),
+            )
+            .unwrap();
+
+        let flows = FlowStore::open(&dir.join("flows")).unwrap();
+        let app = AppState::build_full(
+            engine,
+            make_store(opened.log),
+            agents,
+            projects,
+            SkillsStore::in_memory(),
+            templates,
+            TicketsStore::in_memory(),
+            hosts,
+            SessionsStore::in_memory(),
+            Arc::new(OfflineHerdr),
+            flows,
+        );
+        app.reconcile_launches();
+
+        SeededLaunch {
+            app,
+            dir: dir.to_path_buf(),
+            repo: repo.to_path_buf(),
+            spec_path: repo.join("US.md").to_string_lossy().into_owned(),
+            project_id: project.id,
+            template_id,
+            manifest_sha,
+            host_id: host.id,
+        }
+    }
+
+    /// Build a daemon over the given directories on the durable journal.
+    pub fn build_over(dir: &Path, repo: &Path) -> SeededLaunch {
+        build_over_with_store(dir, repo, |log| Arc::new(log))
+    }
+
+    /// A fresh seeded daemon in a new temporary workspace with an initial spec.
+    pub fn seeded() -> SeededLaunch {
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        build_over(&dir, &repo)
+    }
 }
 
 #[cfg(test)]
@@ -2126,287 +2458,35 @@ mod tests {
     /// workflow, engine profiles with assignments, and a host with fresh
     /// capacity. These exercise preflight, dry run and launch end to end, the
     /// paths a hand-journaled fixture cannot cover.
+    /// Launches driven through the real service entry points on a fully seeded
+    /// daemon, with the seeding shared from `crate::state::test_support`. These
+    /// exercise preflight, dry run and launch end to end, and a real append
+    /// failure, paths a hand-journaled fixture cannot cover.
     mod flow_launch_service {
         use super::*;
-        use crate::agents_store::ProfileInput;
-        use a2a_core::agents::ReasoningEffort;
+        use crate::state::test_support::{build_over, build_over_with_store, init_repo, seeded};
         use a2a_core::flow_launch::FailureCode;
-        use a2a_core::projects::{ProjectScope, ProviderBinding};
-        use a2a_core::templates::{Parameter, StateDef, TemplateBody, WorkflowManifest};
-        use std::path::PathBuf;
-        use std::process::{Command as SysCommand, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        const PROVIDER: &str = "specs";
-
-        fn git(path: &Path, args: &[&str]) {
-            let status = SysCommand::new("git")
-                .args(args)
-                .current_dir(path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .expect("git runs");
-            assert!(status.success(), "git {args:?} failed");
+        /// An event store that fails `append` while armed, then delegates once
+        /// disarmed, to drive the exact path a real append failure takes.
+        struct FailAppendStore {
+            inner: FileEventLog,
+            fail: Arc<AtomicBool>,
         }
 
-        fn init_repo(path: &Path) {
-            std::fs::create_dir_all(path).unwrap();
-            git(path, &["init", "-b", "main"]);
-            git(path, &["config", "user.email", "it@example.com"]);
-            git(path, &["config", "user.name", "it"]);
-            git(path, &["commit", "--allow-empty", "-m", "root"]);
-        }
-
-        fn demo_manifest() -> WorkflowManifest {
-            let states = BTreeMap::from([
-                (
-                    "planning".to_string(),
-                    StateDef {
-                        agent: Some("implementer".to_string()),
-                        agent_by_mode: BTreeMap::new(),
-                        transitions: BTreeMap::from([("go".to_string(), "completed".to_string())]),
-                        extra: BTreeMap::new(),
-                    },
-                ),
-                (
-                    "completed".to_string(),
-                    StateDef {
-                        agent: Some("implementer".to_string()),
-                        agent_by_mode: BTreeMap::new(),
-                        transitions: BTreeMap::new(),
-                        extra: BTreeMap::new(),
-                    },
-                ),
-            ]);
-            let parameters = BTreeMap::from([(
-                "review_mode".to_string(),
-                Parameter {
-                    config_key: None,
-                    default: serde_json::json!("single"),
-                    allowed: Some(vec![
-                        serde_json::json!("single"),
-                        serde_json::json!("multi"),
-                    ]),
-                },
-            )]);
-            WorkflowManifest {
-                name: "implementation-review".to_string(),
-                version: 1,
-                description: None,
-                initial_state: "planning".to_string(),
-                terminal_states: vec!["completed".to_string()],
-                paused_states: vec![],
-                state_owner: Some("implementer".to_string()),
-                role_files: BTreeMap::from([
-                    ("implementer".to_string(), "implementer.md".to_string()),
-                    ("auditor".to_string(), "auditor.md".to_string()),
-                ]),
-                protocol_file: "protocol.md".to_string(),
-                parameters,
-                states,
-                extra: BTreeMap::new(),
-            }
-        }
-
-        fn template_files() -> BTreeMap<String, String> {
-            BTreeMap::from([
-                ("protocol.md".to_string(), "protocol".to_string()),
-                ("implementer.md".to_string(), "impl".to_string()),
-                ("auditor.md".to_string(), "audit".to_string()),
-            ])
-        }
-
-        fn profile(name: &str, engine: EngineKind) -> ProfileInput {
-            ProfileInput {
-                name: name.to_string(),
-                engine,
-                model: "m".to_string(),
-                reasoning_effort: Some(ReasoningEffort::Medium),
-                secret_env: None,
-            }
-        }
-
-        /// A seeded daemon and the facts a launch request pins.
-        struct Seeded {
-            app: AppState,
-            dir: PathBuf,
-            repo: PathBuf,
-            spec_path: String,
-            project_id: String,
-            template_id: String,
-            manifest_sha: String,
-            host_id: String,
-        }
-
-        /// Build a daemon over the given directories, seeding every store a valid
-        /// launch needs. Used twice over the same dirs to simulate a restart.
-        fn build_over(dir: &Path, repo: &Path) -> Seeded {
-            let journal = FileEventLog::open(dir).unwrap();
-            let engine = Engine::replay(&journal.events).unwrap();
-            std::fs::create_dir_all(dir.join("projects")).unwrap();
-            std::fs::create_dir_all(dir.join("flows")).unwrap();
-
-            // The repository lives under the temporary base, so the policy's
-            // allowed root is that base; project creation refuses anything else.
-            let allowed = repo.parent().unwrap().to_path_buf();
-            let mut projects = ProjectRegistry::load(
-                ProjectStore::new(&dir.join("projects")),
-                HostPolicy {
-                    allowed_root: Some(allowed.clone()),
-                    worktrees_root: Some(allowed.join("wt")),
-                },
-            )
-            .unwrap();
-            // Reuse the persisted project on a restart; the id must be stable
-            // because the idempotency key depends on it.
-            let project = match projects.list().first() {
-                Some(existing) => existing.clone(),
-                None => projects
-                    .create(
-                        ProjectInput {
-                            name: "Demo".to_string(),
-                            repository: repo.to_path_buf(),
-                            base_branch: "main".to_string(),
-                            scope: ProjectScope {
-                                allowed_providers: vec![PROVIDER.to_string()],
-                            },
-                            bindings: vec![ProviderBinding {
-                                provider_id: PROVIDER.to_string(),
-                                kind: ProviderKind::Specs,
-                            }],
-                        },
-                        now_ms(),
-                    )
-                    .unwrap(),
-            };
-
-            std::fs::create_dir_all(dir.join("templates")).unwrap();
-            let templates = TemplatesStore::open(&dir.join("templates")).unwrap();
-            let template = match templates.list().into_iter().next() {
-                Some(existing) => existing,
-                None => templates
-                    .import(TemplateBody {
-                        manifest: demo_manifest(),
-                        files: template_files(),
-                    })
-                    .unwrap(),
-            };
-            let version = template.current();
-            let manifest_sha = version.manifest_sha256.clone();
-            let template_id = template.id.clone();
-
-            // Persist the profiles and assignments so the simulated restart
-            // reopens the same profile ids, which the idempotency key depends on.
-            let available = [EngineKind::Claude, EngineKind::Codex]
-                .into_iter()
-                .collect();
-            std::fs::create_dir_all(dir.join("agents")).unwrap();
-            let agents = AgentsStore::open_with(&dir.join("agents"), available).unwrap();
-            if agents.profiles().is_empty() {
-                let p1 = agents
-                    .create_profile(profile("impl", EngineKind::Claude))
-                    .unwrap();
-                let p2 = agents
-                    .create_profile(profile("aud", EngineKind::Codex))
-                    .unwrap();
-                let by_role = BTreeMap::from([
-                    (Role::Implementer, p1.id.clone()),
-                    (Role::Auditor, p2.id.clone()),
-                ]);
-                agents.set_assignments(RoleAssignments { by_role }).unwrap();
-            }
-
-            std::fs::create_dir_all(dir.join("hosts")).unwrap();
-            let hosts = HostsStore::open(&dir.join("hosts")).unwrap();
-            let host = match hosts.hosts().into_iter().next() {
-                Some(existing) => existing,
-                None => hosts
-                    .create(HostInput {
-                        name: "local".to_string(),
-                        kind: HostKind::Local,
-                        executor: Executor::Herdr,
-                        address: "local".to_string(),
-                        os: Some("Linux".to_string()),
-                        worktrees_root: repo.join("wt").to_string_lossy().into_owned(),
-                        concurrency_limit: 4,
-                        a2a_scope: Some("demo-scope".to_string()),
-                    })
-                    .unwrap(),
-            };
-            // Fresh capacity so the preflight host check passes.
-            hosts
-                .record_observation(
-                    &host.id,
-                    HostHealth::Connected,
-                    Some("0.1.23".to_string()),
-                    now_ms(),
-                )
-                .unwrap();
-
-            let flows = FlowStore::open(&dir.join("flows")).unwrap();
-            let app = AppState::build_full(
-                engine,
-                Arc::new(journal.log),
-                agents,
-                projects,
-                SkillsStore::in_memory(),
-                templates,
-                TicketsStore::in_memory(),
-                hosts,
-                SessionsStore::in_memory(),
-                Arc::new(OfflineHerdr),
-                flows,
-            );
-            app.reconcile_launches();
-
-            Seeded {
-                app,
-                dir: dir.to_path_buf(),
-                repo: repo.to_path_buf(),
-                spec_path: repo.join("US.md").to_string_lossy().into_owned(),
-                project_id: project.id,
-                template_id,
-                manifest_sha,
-                host_id: host.id,
-            }
-        }
-
-        fn seeded() -> Seeded {
-            let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
-            let dir = base.join("state");
-            let repo = base.join("repo");
-            std::fs::create_dir_all(&dir).unwrap();
-            init_repo(&repo);
-            std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
-            build_over(&dir, &repo)
-        }
-
-        impl Seeded {
-            fn request(
-                &self,
-                roles: BTreeMap<String, String>,
-                prepared: Option<ResolvedSource>,
-            ) -> FlowLaunchRequest {
-                FlowLaunchRequest {
-                    project_id: self.project_id.clone(),
-                    spec_source: self.spec_path.clone(),
-                    review_mode: ReviewMode::Single,
-                    decomposition: Decomposition::Us,
-                    host_id: self.host_id.clone(),
-                    template_id: self.template_id.clone(),
-                    template_revision: 1,
-                    manifest_sha256: self.manifest_sha.clone(),
-                    roles,
-                    tracker: None,
-                    writeback: false,
-                    prepared_source: prepared,
+        impl EventStore for FailAppendStore {
+            fn append(&self, event: &Event) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("injected append failure"));
                 }
+                self.inner.append(event)
             }
-
-            fn cleanup(&self) {
-                if let Some(parent) = self.dir.parent() {
-                    std::fs::remove_dir_all(parent).ok();
-                }
+            fn load(&self) -> io::Result<Vec<Event>> {
+                self.inner.load()
+            }
+            fn load_from(&self, after_seq: u64, limit: usize) -> io::Result<Vec<Event>> {
+                self.inner.load_from(after_seq, limit)
             }
         }
 
@@ -2585,6 +2665,170 @@ mod tests {
                 .iter()
                 .any(|f| f.code == FailureCode::FlowAlreadyActive));
             s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_replay_survives_a_global_role_preference_change() {
+            let s = seeded();
+            // The request omits role assignments and relies on the global
+            // preferences, so its identity must not move when a preference does.
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            let prepared = dry.resolved_source.clone();
+            let first = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(first.launched);
+            let run_id = first.run.unwrap().run_id;
+
+            // Point the global auditor at the other valid profile.
+            let profiles = s.app.inner.agents.profiles();
+            let other = profiles
+                .iter()
+                .find(|p| p.engine == EngineKind::Claude)
+                .map(|p| p.id.clone())
+                .unwrap();
+            let implementer = other.clone();
+            s.app
+                .inner
+                .agents
+                .set_assignments(RoleAssignments {
+                    by_role: BTreeMap::from([
+                        (Role::Implementer, implementer),
+                        (Role::Auditor, other),
+                    ]),
+                })
+                .unwrap();
+
+            // The same omitted-roles request replays to the same run, not a 409.
+            let replay = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(replay.launched, "{:?}", replay.preflight);
+            assert_eq!(replay.run.unwrap().run_id, run_id);
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_relative_locator_resolves_within_the_project_repository() {
+            let s = seeded();
+            // A locator relative to the project repository resolves and launches.
+            let dry = s
+                .app
+                .preflight_flow(s.request_with_source("US.md", BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(
+                dry.ok,
+                "relative locator should resolve: {:?}",
+                dry.failures
+            );
+            let outcome = s
+                .app
+                .launch_flow(s.request_with_source(
+                    "US.md",
+                    BTreeMap::new(),
+                    Some(dry.resolved_source.clone()),
+                ))
+                .await
+                .unwrap();
+            assert!(outcome.launched);
+
+            // An absolute path outside the repository is never read or resolved.
+            let s2 = seeded();
+            let outside = s2
+                .app
+                .preflight_flow(s2.request_with_source("/etc/hostname", BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(!outside.ok);
+            assert!(outside
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::SourceMissing));
+            s.cleanup();
+            s2.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_real_append_failure_then_a_historical_start_is_never_a_replay() {
+            let base = std::env::temp_dir().join(format!("a2a-flow-fail-{}", Uuid::new_v4()));
+            let dir = base.join("state");
+            let repo = base.join("repo");
+            std::fs::create_dir_all(&dir).unwrap();
+            init_repo(&repo);
+            std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+
+            // A store that fails the launch's single commit append.
+            let armed = Arc::new(AtomicBool::new(true));
+            let armed_for_store = armed.clone();
+            let s = build_over_with_store(&dir, &repo, move |log| {
+                Arc::new(FailAppendStore {
+                    inner: log,
+                    fail: armed_for_store,
+                })
+            });
+
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(dry.ok, "{:?}", dry.failures);
+            let prepared = dry.resolved_source.clone();
+            let failed = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(prepared.clone())))
+                .await;
+            assert!(
+                matches!(failed, Err(FlowError::Persist(_))),
+                "the commit append must fail"
+            );
+            // No Started committed: the intention never became a run.
+            assert!(s.app.list_flows().is_empty());
+
+            // Disarm, then a historical plain Start lands at the same sequence
+            // the aborted intention expected.
+            armed.store(false, Ordering::SeqCst);
+            let session = uuid::Uuid::parse_str(&s.app.open_session().session_id).unwrap();
+            s.app.submit(session, Command::Start).unwrap();
+
+            // Restart over the same journal and flow store, then reconcile.
+            let dir2 = s.dir.clone();
+            let repo2 = s.repo.clone();
+            drop(s);
+            let s2 = build_over(&dir2, &repo2);
+
+            // The dead intention is not listed, and replaying the wizard request
+            // never returns it as a committed success.
+            assert!(s2
+                .app
+                .list_flows()
+                .iter()
+                .all(|f| f.state != FlowState::Idle));
+            let replay = s2
+                .app
+                .launch_flow(s2.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(
+                !replay.launched,
+                "a dead intention must never replay as success"
+            );
+            assert!(replay
+                .preflight
+                .unwrap()
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::FlowAlreadyActive));
+            s2.cleanup();
         }
     }
 }
