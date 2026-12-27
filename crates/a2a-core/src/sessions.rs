@@ -281,21 +281,40 @@ pub fn redact_secrets(text: &str) -> String {
             .unwrap_or(rest.len());
         if ws_end > 0 {
             let ws = &rest[..ws_end];
-            match carry {
-                // Inside a quoted secret: whitespace between tokens is part of the
-                // value and is dropped.
-                Carry::RedactUntilQuote(_) => {}
+            carry = match std::mem::replace(&mut carry, Carry::None) {
+                // Inside a quoted secret under a sensitive key: whitespace between
+                // tokens is part of the value and is dropped.
+                Carry::RedactUntilQuote(q) => Carry::RedactUntilQuote(q),
                 // Masking the rest of a line: same-line spaces are dropped, but the
                 // first newline ends the masked region and the rest of the log is
                 // emitted and stays selectable.
-                Carry::RedactUntilLineEnd => {
-                    if let Some(nl) = ws.find('\n') {
+                Carry::RedactUntilLineEnd => match ws.find('\n') {
+                    Some(nl) => {
                         out.push_str(&ws[nl..]);
-                        carry = Carry::None;
+                        Carry::None
                     }
+                    None => Carry::RedactUntilLineEnd,
+                },
+                // Buffering a quoted value that spans fragments: same-line spaces
+                // are part of the value and are kept in the buffer. A newline means
+                // the value never closed on its line, so the unterminated buffer is
+                // masked and the rest of the log stays selectable.
+                Carry::BufferQuoted { quote, mut inner } => match ws.find('\n') {
+                    Some(nl) => {
+                        out.push_str(REDACTED);
+                        out.push_str(&ws[nl..]);
+                        Carry::None
+                    }
+                    None => {
+                        inner.push_str(ws);
+                        Carry::BufferQuoted { quote, inner }
+                    }
+                },
+                other => {
+                    out.push_str(ws);
+                    other
                 }
-                _ => out.push_str(ws),
-            }
+            };
             rest = &rest[ws_end..];
             if rest.is_empty() {
                 break;
@@ -324,6 +343,11 @@ pub fn redact_secrets(text: &str) -> String {
         let token = &rest[..tok_end];
         rest = &rest[tok_end..];
         carry = process_token(token, carry, &mut out);
+    }
+    // An unterminated quoted value at the end of the text cannot be verified, so
+    // its buffered content is masked rather than dropped or exposed.
+    if let Carry::BufferQuoted { .. } = carry {
+        out.push_str(REDACTED);
     }
     out
 }
@@ -359,6 +383,16 @@ enum Carry {
     /// token; suppress the rest of the current line, keeping the other lines of
     /// the log intact and selectable.
     RedactUntilLineEnd,
+    /// A quoted value under an ordinary key (or a standalone quoted string) that
+    /// did not close in its opening fragment: accumulate the inner text across
+    /// fragments and same-line whitespace until the closing quote, then redact
+    /// the whole inner at once. Nothing is emitted raw before the close, so a
+    /// secret at the start of a value with spaces is still masked, while benign
+    /// multi-word content stays readable.
+    BufferQuoted {
+        quote: char,
+        inner: String,
+    },
 }
 
 fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
@@ -373,6 +407,23 @@ fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
             }
             // Still inside the value: the whole token is suppressed.
             None => Carry::RedactUntilQuote(q),
+        },
+        Carry::BufferQuoted { quote, mut inner } => match find_closing_quote(token, quote) {
+            // The closing quote ends the value. The buffered inner, plus the part
+            // of this token before the close, is redacted as one whole; the
+            // remainder of the token is re-processed so a further field is not
+            // copied out raw.
+            Some(idx) => {
+                inner.push_str(&token[..idx]);
+                emit_quoted_content(&inner, out);
+                out.push(quote);
+                redact_tail(&token[idx + quote.len_utf8()..], out)
+            }
+            // Still inside the value: keep buffering the whole token.
+            None => {
+                inner.push_str(token);
+                Carry::BufferQuoted { quote, inner }
+            }
         },
         Carry::RedactNext => {
             // Keep an auth scheme word visible and redact what follows it.
@@ -454,10 +505,15 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
                     }
                 }
             }
-            // Unterminated, and not under a sensitive key: keep as it stands.
+            // Unterminated in this fragment: emit the opening quote and buffer the
+            // inner across fragments until the close, so a spaced quoted string is
+            // not copied out raw before its content can be checked.
             None => {
-                out.push_str(token);
-                Carry::None
+                out.push(q);
+                Carry::BufferQuoted {
+                    quote: q,
+                    inner: after.to_string(),
+                }
             }
         };
     }
@@ -576,10 +632,15 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
                 out.push(q);
                 redact_tail(&after[idx + q.len_utf8()..], out)
             }
-            // The value is not closed in this fragment: keep it as it stands.
+            // The value is not closed in this fragment: emit the opening quote and
+            // buffer the inner across fragments until the close, so a spaced value
+            // is not copied out raw before its content can be checked.
             None => {
-                out.push_str(value);
-                Carry::None
+                out.push(q);
+                Carry::BufferQuoted {
+                    quote: q,
+                    inner: after.to_string(),
+                }
             }
         };
     }
@@ -1382,6 +1443,32 @@ mod tests {
         // Ordinary quoted prose is kept verbatim.
         let prose = redact_secrets(r#"msg="the build is green now""#);
         assert_eq!(prose, r#"msg="the build is green now""#);
+    }
+
+    #[test]
+    fn a_quoted_value_that_spans_fragments_is_redacted_before_its_close() {
+        // A credential URL at the start of a spaced quoted value under an ordinary
+        // key: the value spans whitespace-separated fragments, but its start is not
+        // emitted raw before the closing quote is seen.
+        let url = redact_secrets(r#"data="https://u:pw@host.example.com and more""#);
+        assert!(url.contains("https://«redacted»@host.example.com"));
+        assert!(url.contains("and more"));
+        assert!(!url.contains("u:pw"));
+
+        // An opaque secret at the very start of a spaced quoted value is masked.
+        let opaque = redact_secrets(r#"note="sk-abcdef0123456789ABCDEF tail text""#);
+        assert!(!opaque.contains("sk-abcdef0123456789ABCDEF"));
+        assert!(opaque.contains("tail text"));
+
+        // Benign multi-word quoted prose under an ordinary key stays readable.
+        let prose = redact_secrets(r#"msg="the build is green now and then""#);
+        assert_eq!(prose, r#"msg="the build is green now and then""#);
+
+        // A quoted value that never closes on its line is masked, and a following
+        // line stays selectable.
+        let unterminated = redact_secrets("msg=\"oops no close here\nnext=plainvalue");
+        assert!(unterminated.contains("«redacted»"));
+        assert!(unterminated.contains("next=plainvalue"));
     }
 
     #[test]
