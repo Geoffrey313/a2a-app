@@ -147,6 +147,36 @@ it('reports an unsupported topology', async () => {
   ).toBeInTheDocument();
 });
 
+it('does not leak the previous run when the next run fails to load', async () => {
+  // Mirror App: the hook is keyed by runId and owned above the screen. Opening a
+  // second run whose load fails must not keep the first run's phases, writeback
+  // or an active Conclude button.
+  function SelectHarness({ run }: { run: string }) {
+    const review = useSingleReview(run);
+    return <SingleReviewScreen key={run} runId={run} review={review} />;
+  }
+  h.invoke.mockResolvedValueOnce(attached(true)); // run-A loads, concludable
+  const { rerender } = render(
+    <ThemeProvider>
+      <SelectHarness run="run-A" />
+    </ThemeProvider>,
+  );
+  expect(await screen.findByRole('button', { name: 'Conclude' })).toBeEnabled();
+
+  // Select run-B; its cycle read fails.
+  h.invoke.mockRejectedValueOnce({ code: 'unknown_run', message: 'no such run' });
+  rerender(
+    <ThemeProvider>
+      <SelectHarness run="run-B" />
+    </ThemeProvider>,
+  );
+  // The error is shown and none of run-A's evidence or actions remain.
+  expect(await screen.findByRole('alert')).toBeInTheDocument();
+  expect(screen.queryByText('Implementation')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Conclude' })).toBeNull();
+  expect(screen.queryByText('audits/code-i1.md')).toBeNull();
+});
+
 it('shows the attached run context in the shell inspector', () => {
   render(
     <ThemeProvider>

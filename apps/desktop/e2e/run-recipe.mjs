@@ -118,7 +118,21 @@ function tauriStub(fixture) {
       phases: [
         { phase: 'plan', status: 'done' },
         { phase: 'review', status: 'done' },
-        { phase: 'implementation', status: 'done', evidence: [{ phase: 'implementation', kind: 'commit', commit, stale: false }] },
+        {
+          phase: 'implementation',
+          status: 'done',
+          evidence: [
+            {
+              phase: 'implementation',
+              kind: 'implementation',
+              iteration: 1,
+              commit,
+              request_event_id: 'evt-code-req',
+              report_ref: 'implementation.md',
+              stale: false,
+            },
+          ],
+        },
         {
           phase: 'audit',
           status: 'done',
@@ -954,7 +968,9 @@ async function main() {
       // Attach the canonical run; the five phases then render.
       await page.getByLabel('Canonical run directory').fill('/runs/preview/A2A-US-013');
       await page.getByRole('button', { name: 'Attach' }).click();
-      await expectText(page.getByText('Implementation'), 'Implementation');
+      // The phase heading, matched exactly so the "implementation" evidence badge
+      // and the implementation.md reference do not make the locator ambiguous.
+      await expectText(page.getByText('Implementation', { exact: true }), 'Implementation');
       await capture(page, `single-review-phases-${colorScheme}.png`);
 
       // Concluding is offered once the guard is satisfied, but the writeback is

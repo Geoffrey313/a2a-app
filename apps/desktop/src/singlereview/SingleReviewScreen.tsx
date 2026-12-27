@@ -47,6 +47,8 @@ function writebackPresentation(w: WritebackStateView): { status: Status; label: 
       return { status: 'waiting', label: 'pending · performed by the harness' };
     case 'failed':
       return { status: 'error', label: 'failed' };
+    case 'wrong_target':
+      return { status: 'error', label: 'refused · wrong target' };
     default:
       return { status: 'idle', label: 'unknown' };
   }
@@ -72,6 +74,9 @@ function PhaseRow({ phase }: { phase: ReviewPhaseView }) {
               {e.iteration != null && <span>iteration {e.iteration}</span>}
               {e.auditor && <span>auditor {e.auditor}</span>}
               {e.commit && <span className={styles.mono}>{shortCommit(e.commit)}</span>}
+              {e.request_event_id && (
+                <span className={styles.mono}>request {e.request_event_id}</span>
+              )}
               {e.report_ref && <span className={styles.mono}>{e.report_ref}</span>}
               {e.stale && <Badge tone="amber">stale</Badge>}
             </li>

@@ -86,13 +86,19 @@ pub struct ReviewFacts {
     pub report_sha256: String,
 }
 
-/// The current implementation: the chain it binds to, its iteration and the
-/// canonical commit it submitted.
+/// The current implementation: the chain it binds to, its iteration, the
+/// canonical commit it submitted, and the submission proof. `request_event_id`
+/// is the implementer's own code-review request for this submission, and
+/// `report_ref`/`report_sha256` its frozen implementation report, so the
+/// Implementation phase is traceable to a real submission, not to a status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplFacts {
     pub chain: ChainKey,
     pub iteration: u32,
     pub commit: String,
+    pub request_event_id: String,
+    pub report_ref: String,
+    pub report_sha256: String,
 }
 
 /// An independent code-review verdict: the chain and commit it reviewed, the
@@ -184,8 +190,12 @@ pub enum WritebackResult {
     },
     /// The pinned policy explicitly disabled writeback.
     Skipped,
-    /// The run reports the writeback failed.
+    /// The run reports the writeback failed, or the harness blocked on it.
     Failed,
+    /// A correlated writeback result names a document other than the authorized
+    /// target. This is never a pending writeback: it is a target violation (D2),
+    /// which the daemon refuses at conclusion.
+    WrongTarget { target: String },
 }
 
 /// The writeback outcome the application reports for a conclusion. The daemon
@@ -199,8 +209,10 @@ pub enum WritebackOutcome {
     Verified { revision: Option<u32> },
     /// The policy disabled writeback and the run recorded the skip.
     Skipped,
-    /// The writeback failed.
+    /// The writeback failed, or the harness blocked on it.
     Failed,
+    /// A correlated result targeted a document other than the authorized one.
+    WrongTarget,
     /// The result is inconsistent with the policy.
     Unknown,
 }
@@ -213,6 +225,7 @@ impl WritebackOutcome {
             WritebackOutcome::Verified { .. } => "verified",
             WritebackOutcome::Skipped => "skipped",
             WritebackOutcome::Failed => "failed",
+            WritebackOutcome::WrongTarget => "wrong_target",
             WritebackOutcome::Unknown => "unknown",
         }
     }
@@ -223,6 +236,8 @@ impl WritebackOutcome {
 /// incomplete proof is never reported as confirmed.
 pub fn classify_writeback(policy: WritebackPolicy, result: &WritebackResult) -> WritebackOutcome {
     match (policy, result) {
+        // A target violation outranks everything: D2 is refused, not retried.
+        (_, WritebackResult::WrongTarget { .. }) => WritebackOutcome::WrongTarget,
         (_, WritebackResult::Failed) => WritebackOutcome::Failed,
         (WritebackPolicy::Disabled, WritebackResult::Skipped) => WritebackOutcome::Skipped,
         (WritebackPolicy::Disabled, WritebackResult::None) => WritebackOutcome::Pending,
@@ -444,6 +459,9 @@ mod tests {
                 chain: c.clone(),
                 iteration: 1,
                 commit: "c0ffee".into(),
+                request_event_id: "evt-code-req".into(),
+                report_ref: "implementation.md".into(),
+                report_sha256: "implhash".into(),
             }),
             audit: Some(AuditFacts {
                 chain: c,
@@ -527,6 +545,9 @@ mod tests {
                 chain: new,
                 iteration: 2,
                 commit: "c0ffee".into(),
+                request_event_id: "evt-code-req-2".into(),
+                report_ref: "implementation.md".into(),
+                report_sha256: "implhash2".into(),
             }),
             audit: Some(AuditFacts {
                 chain: old,
@@ -602,6 +623,17 @@ mod tests {
     fn disabled_policy_with_a_skip_is_not_applicable() {
         let out = classify_writeback(WritebackPolicy::Disabled, &WritebackResult::Skipped);
         assert_eq!(out, WritebackOutcome::Skipped);
+    }
+
+    #[test]
+    fn a_wrong_target_result_is_a_target_violation_not_a_pending() {
+        let out = classify_writeback(
+            WritebackPolicy::Enabled,
+            &WritebackResult::WrongTarget {
+                target: "other-doc".into(),
+            },
+        );
+        assert_eq!(out, WritebackOutcome::WrongTarget);
     }
 
     #[test]

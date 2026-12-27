@@ -143,11 +143,15 @@ struct Envelope {
     #[serde(default)]
     from: Option<String>,
     #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
     run_id: Option<String>,
     #[serde(default)]
     in_reply_to: Option<String>,
     #[serde(default)]
     requirements_sha256: Option<String>,
+    #[serde(default)]
+    plan_revision: Option<u32>,
     #[serde(default)]
     plan_sha256: Option<String>,
     #[serde(default)]
@@ -180,9 +184,16 @@ impl CanonicalRun {
     /// is canonicalized so later confinement checks compare resolved paths.
     pub fn load(root: &Path) -> Result<Self, CanonicalError> {
         let root = std::fs::canonicalize(root)?;
-        let launcher: RunLauncher = read_json(&root.join("launcher.json"))?;
-        let state: RunState = read_json(&root.join("state.json"))?;
-        let events = read_events(&root.join("events.jsonl"))?;
+        // The provenance inputs are read through the same confined, regular-file,
+        // size-bounded path as every other artifact: a symlinked or oversized
+        // launcher/state/journal cannot escape the run or block the worker.
+        let launcher_text = read_confined(&root, Path::new("launcher.json"), None)?
+            .ok_or_else(|| CanonicalError::Malformed("launcher.json missing".into()))?;
+        let launcher: RunLauncher = parse_json(&launcher_text, "launcher.json")?;
+        let state_text = read_confined(&root, Path::new("state.json"), None)?
+            .ok_or_else(|| CanonicalError::Malformed("state.json missing".into()))?;
+        let state: RunState = parse_json(&state_text, "state.json")?;
+        let events = parse_events(&read_confined(&root, Path::new("events.jsonl"), None)?)?;
         Ok(Self {
             root,
             launcher,
@@ -303,15 +314,6 @@ impl CanonicalRun {
     pub fn cycle_inputs(&self, repository: &Path) -> Result<CycleInputs, CanonicalError> {
         let chain = self.current_chain();
 
-        // The plan submission is Plan-phase proof: verify its bytes hash to the
-        // digest the state declares before trusting it.
-        let plan_body = self.confined_read(Path::new("plan.md"), None)?;
-        let plan_sha = content_hash(&plan_body);
-        if plan_sha != self.state.plan.sha256 {
-            return Err(CanonicalError::Malformed(
-                "plan.md does not hash to the plan digest in state".into(),
-            ));
-        }
         // The frozen requirements snapshot is the chain's requirements proof.
         let req_body = self.confined_read(Path::new(self.snapshot_name()), None)?;
         if content_hash(&req_body) != self.state.requirements.sha256 {
@@ -320,24 +322,42 @@ impl CanonicalRun {
             ));
         }
 
-        let review = self.resolve_review()?;
-        let plan_approved = self.state.plan.approved_sha256.as_deref()
-            == Some(self.state.plan.sha256.as_str())
-            && review.as_ref().is_some_and(|r| r.approved);
-        let plan = Some(PlanFacts {
-            chain: chain.clone(),
-            approved: plan_approved,
-            report_ref: "plan.md".to_string(),
-            report_sha256: plan_sha,
-        });
+        // The plan submission is the Plan phase's proof. Before the first plan
+        // submission there is no plan.md: the phase is pending, not an error.
+        let (plan, review) = match self.confined_read_opt(Path::new("plan.md"), None)? {
+            Some(plan_body) => {
+                let plan_sha = content_hash(&plan_body);
+                if plan_sha != self.state.plan.sha256 {
+                    return Err(CanonicalError::Malformed(
+                        "plan.md does not hash to the plan digest in state".into(),
+                    ));
+                }
+                let review = self.resolve_review(repository)?;
+                let plan_approved = self.state.plan.approved_sha256.as_deref()
+                    == Some(self.state.plan.sha256.as_str())
+                    && review.as_ref().is_some_and(|r| r.approved);
+                (
+                    Some(PlanFacts {
+                        chain: chain.clone(),
+                        approved: plan_approved,
+                        report_ref: "plan.md".to_string(),
+                        report_sha256: plan_sha,
+                    }),
+                    review,
+                )
+            }
+            None => (None, None),
+        };
 
-        let implementation = self.current_commit(repository)?.map(|commit| ImplFacts {
-            chain: chain.clone(),
-            iteration: self.state.code.iteration,
-            commit,
-        });
-
-        let audit = self.resolve_audit(repository)?.map(|a| a.facts);
+        let current = self.current_commit(repository)?;
+        let implementation = match &current {
+            Some(commit) => Some(self.resolve_implementation(repository, commit)?),
+            None => None,
+        };
+        let audit = match &current {
+            Some(commit) => self.resolve_audit(repository, commit)?,
+            None => None,
+        };
 
         Ok(CycleInputs {
             plan,
@@ -355,52 +375,83 @@ impl CanonicalRun {
         }
     }
 
-    /// The plan-review verdict backing the Review phase: a processed auditor
-    /// `PLAN_APPROVED` (or `PLAN_CHANGES_REQUESTED`) correlated to an implementer
-    /// plan-review request for the current plan, backed by a confined report.
-    fn resolve_review(&self) -> Result<Option<ReviewFacts>, CanonicalError> {
+    /// The submission proof for the current implementation: the implementer's own
+    /// code-review request for this exact iteration, chain and commit, plus the
+    /// frozen implementation report it referenced. The commit is the Git-resolved
+    /// submission; the request and report make the phase traceable to a real
+    /// submission rather than to a status.
+    fn resolve_implementation(
+        &self,
+        repository: &Path,
+        current_commit: &str,
+    ) -> Result<ImplFacts, CanonicalError> {
         let chain = self.current_chain();
-        for verdict in self.verdicts("PLAN_APPROVED") {
-            let Some(request) = self.request_for(verdict) else {
-                continue;
-            };
-            if request.plan_sha256.as_deref() != Some(chain.plan_sha256.as_str()) {
-                continue;
+        let iter = self.state.code.iteration;
+        let implementer = self.implementer();
+
+        let mut request_event_id = String::new();
+        let mut report_ref = String::new();
+        let mut report_sha256 = String::new();
+        if let Some(req) = self.events.iter().find(|e| {
+            e.kind == "CODE_REVIEW_REQUEST"
+                && implementer.is_some()
+                && e.from.as_deref() == implementer
+                && self.belongs(e)
+                && e.iteration == Some(iter)
+                && e.requirements_sha256.as_deref() == Some(chain.requirements_sha256.as_str())
+                && e.plan_sha256.as_deref() == Some(chain.plan_sha256.as_str())
+                && e.commit_sha
+                    .as_deref()
+                    .and_then(|c| resolve_opt(repository, c))
+                    .as_deref()
+                    == Some(current_commit)
+        }) {
+            request_event_id = req.event_id.clone().unwrap_or_default();
+            if let Some(artifact) = req.artifact.as_deref() {
+                if let Some(body) = self.confined_read_opt(Path::new(artifact), None)? {
+                    report_ref = artifact.to_string();
+                    report_sha256 = content_hash(&body);
+                }
             }
-            let report_ref = match verdict.artifact.as_deref() {
-                Some(a) => a.to_string(),
-                None => continue,
-            };
-            let report_sha256 = self.report_hash(&report_ref)?;
+        }
+
+        Ok(ImplFacts {
+            chain,
+            iteration: iter,
+            commit: current_commit.to_string(),
+            request_event_id,
+            report_ref,
+            report_sha256,
+        })
+    }
+
+    /// The plan-review verdict backing the Review phase: a processed auditor
+    /// `PLAN_APPROVED` (or `PLAN_CHANGES_REQUESTED`) fully correlated to an
+    /// implementer plan-review request for the current plan, backed by a report
+    /// whose embedded envelope agrees on every decision field.
+    fn resolve_review(&self, repository: &Path) -> Result<Option<ReviewFacts>, CanonicalError> {
+        let chain = self.current_chain();
+        if let Some(c) = self.correlate(repository, "PLAN_APPROVED", "PLAN_REVIEW_REQUEST", None)? {
             return Ok(Some(ReviewFacts {
                 chain,
                 approved: true,
-                auditor: verdict.from.clone().unwrap_or_default(),
-                report_ref,
-                report_sha256,
+                auditor: c.verdict_from,
+                report_ref: c.report_ref,
+                report_sha256: c.report_sha256,
             }));
         }
-        // No approval: surface a correlated changes-request so Review does not
-        // read as "not started" while a correction is pending.
-        for verdict in self.verdicts("PLAN_CHANGES_REQUESTED") {
-            let Some(request) = self.request_for(verdict) else {
-                continue;
-            };
-            if request.plan_sha256.as_deref() != Some(chain.plan_sha256.as_str()) {
-                continue;
-            }
-            let report_ref = verdict.artifact.clone().unwrap_or_default();
-            let report_sha256 = if report_ref.is_empty() {
-                String::new()
-            } else {
-                self.report_hash(&report_ref)?
-            };
+        if let Some(c) = self.correlate(
+            repository,
+            "PLAN_CHANGES_REQUESTED",
+            "PLAN_REVIEW_REQUEST",
+            None,
+        )? {
             return Ok(Some(ReviewFacts {
                 chain,
                 approved: false,
-                auditor: verdict.from.clone().unwrap_or_default(),
-                report_ref,
-                report_sha256,
+                auditor: c.verdict_from,
+                report_ref: c.report_ref,
+                report_sha256: c.report_sha256,
             }));
         }
         Ok(None)
@@ -409,109 +460,183 @@ impl CanonicalRun {
     /// The code-review verdict for the current submission, with its event id so
     /// the writeback result can be correlated to it. Prefers an approval; falls
     /// back to a correlated changes-request so the Audit phase is traceable.
-    fn resolve_audit(&self, repository: &Path) -> Result<Option<ResolvedAudit>, CanonicalError> {
-        let Some(current) = self.current_commit(repository)? else {
-            return Ok(None);
-        };
-        let chain = self.current_chain();
-        if let Some(found) =
-            self.match_code_verdict("CODE_APPROVED", repository, &current, &chain, true)?
-        {
-            return Ok(Some(found));
-        }
-        self.match_code_verdict(
-            "CODE_CHANGES_REQUESTED",
-            repository,
-            &current,
-            &chain,
-            false,
-        )
-    }
-
-    /// Find a processed auditor code verdict of `kind` whose implementer request
-    /// pins the current iteration, chain and commit, backed by a confined report
-    /// whose embedded envelope matches the verdict.
-    fn match_code_verdict(
+    fn resolve_audit(
         &self,
-        kind: &str,
         repository: &Path,
         current_commit: &str,
-        chain: &ChainKey,
-        approved: bool,
-    ) -> Result<Option<ResolvedAudit>, CanonicalError> {
-        for verdict in self.verdicts(kind) {
+    ) -> Result<Option<AuditFacts>, CanonicalError> {
+        let chain = self.current_chain();
+        for (kind, approved) in [("CODE_APPROVED", true), ("CODE_CHANGES_REQUESTED", false)] {
+            if let Some(c) = self.correlate(
+                repository,
+                kind,
+                "CODE_REVIEW_REQUEST",
+                Some(current_commit),
+            )? {
+                return Ok(Some(AuditFacts {
+                    chain,
+                    iteration: self.state.code.iteration,
+                    commit: current_commit.to_string(),
+                    approved,
+                    auditor: c.verdict_from,
+                    report_ref: c.report_ref,
+                    report_sha256: c.report_sha256,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve an admissible (request, verdict) pair for a phase and compare the
+    /// request type, the peers, the event ids, the plan revision, the digests,
+    /// and (for code) the iteration and commit across every applicable envelope:
+    /// the journal request, the journal verdict, and the immutable report's
+    /// embedded envelope. An abridged journal ack is completed by the report's
+    /// envelope only when it concords; any divergence on a decision field rejects
+    /// the pair. No value posted to the daemon is ever consulted.
+    fn correlate(
+        &self,
+        repository: &Path,
+        verdict_kind: &str,
+        request_kind: &str,
+        want_commit: Option<&str>,
+    ) -> Result<Option<Correlated>, CanonicalError> {
+        let chain = self.current_chain();
+        let iter = self.state.code.iteration;
+        for verdict in self.verdicts(verdict_kind) {
             let Some(request) = self.request_for(verdict) else {
                 continue;
             };
-            // The request must pin the exact current submission.
-            if request.iteration != Some(self.state.code.iteration) {
+            // The reply must be the matching request type, addressed to the
+            // assigned auditor when the field is present.
+            if request.kind != request_kind {
                 continue;
             }
+            if request
+                .to
+                .as_deref()
+                .is_some_and(|to| Some(to) != self.auditor())
+            {
+                continue;
+            }
+            // The request pins the chain (and, for code, the submission).
             if request.requirements_sha256.as_deref() != Some(chain.requirements_sha256.as_str())
                 || request.plan_sha256.as_deref() != Some(chain.plan_sha256.as_str())
             {
                 continue;
             }
-            let Some(req_commit) = request.commit_sha.as_deref() else {
-                continue;
-            };
-            if resolve(repository, req_commit)? != current_commit {
+            if request
+                .plan_revision
+                .is_some_and(|r| r != chain.plan_revision)
+            {
                 continue;
             }
-            // The immutable report must exist, be confined, and its embedded
-            // envelope must name this verdict and reply.
-            let report_ref = match verdict.artifact.as_deref() {
-                Some(a) => a.to_string(),
-                None => continue,
+            if let Some(want) = want_commit {
+                if request.iteration != Some(iter) {
+                    continue;
+                }
+                if request
+                    .commit_sha
+                    .as_deref()
+                    .and_then(|c| resolve_opt(repository, c))
+                    .as_deref()
+                    != Some(want)
+                {
+                    continue;
+                }
+            }
+            // The immutable report must exist, be confined to audits/, and embed
+            // an envelope that agrees with the verdict, the request and the chain.
+            let Some(report_ref) = verdict.artifact.as_deref().map(str::to_string) else {
+                continue;
             };
             let report_body = self.confined_read_report(&report_ref)?;
-            if !self.report_backs_verdict(&report_body, verdict, request, kind) {
-                // The report does not back this verdict: leave it unverified.
+            let Some(embedded) = report_envelope(&report_body) else {
+                continue;
+            };
+            if embedded.kind != verdict_kind
+                || embedded.event_id != verdict.event_id
+                || embedded.from != verdict.from
+                || embedded.in_reply_to.as_deref() != request.event_id.as_deref()
+                || !self.belongs(&embedded)
+            {
                 continue;
             }
-            let report_sha256 = content_hash(&report_body);
-            let event_id = verdict.event_id.clone().unwrap_or_default();
-            return Ok(Some(ResolvedAudit {
-                event_id,
-                facts: AuditFacts {
-                    chain: chain.clone(),
-                    iteration: self.state.code.iteration,
-                    commit: current_commit.to_string(),
-                    approved,
-                    auditor: verdict.from.clone().unwrap_or_default(),
-                    report_ref,
-                    report_sha256,
-                },
+            if embedded.requirements_sha256.as_deref() != Some(chain.requirements_sha256.as_str())
+                || embedded.plan_sha256.as_deref() != Some(chain.plan_sha256.as_str())
+            {
+                continue;
+            }
+            if embedded
+                .plan_revision
+                .is_some_and(|r| r != chain.plan_revision)
+            {
+                continue;
+            }
+            if embedded
+                .artifact
+                .as_deref()
+                .is_some_and(|a| a != report_ref)
+            {
+                continue;
+            }
+            if let Some(want) = want_commit {
+                // The report must carry the decisive fields so an abridged ack is
+                // completed by the immutable report, and only when it concords.
+                if embedded.iteration != Some(iter) {
+                    continue;
+                }
+                if embedded
+                    .commit_sha
+                    .as_deref()
+                    .and_then(|c| resolve_opt(repository, c))
+                    .as_deref()
+                    != Some(want)
+                {
+                    continue;
+                }
+            }
+            // The journal verdict's own fields, where present, must not diverge.
+            if !xcheck(
+                verdict.requirements_sha256.as_deref(),
+                &chain.requirements_sha256,
+            ) || !xcheck(verdict.plan_sha256.as_deref(), &chain.plan_sha256)
+                || verdict
+                    .plan_revision
+                    .is_some_and(|r| r != chain.plan_revision)
+            {
+                continue;
+            }
+            if let Some(want) = want_commit {
+                if verdict.iteration.is_some_and(|it| it != iter) {
+                    continue;
+                }
+                if verdict
+                    .commit_sha
+                    .as_deref()
+                    .is_some_and(|c| resolve_opt(repository, c).as_deref() != Some(want))
+                {
+                    continue;
+                }
+            }
+            return Ok(Some(Correlated {
+                verdict_event_id: verdict.event_id.clone().unwrap_or_default(),
+                verdict_from: verdict.from.clone().unwrap_or_default(),
+                report_ref,
+                report_sha256: content_hash(&report_body),
             }));
         }
         Ok(None)
     }
 
-    /// Whether the report's embedded envelope names this verdict, its reply and
-    /// the same correlation fields, so the bytes are tied to the verdict and not
-    /// merely hashed as a label.
-    fn report_backs_verdict(
-        &self,
-        report_body: &str,
-        verdict: &Envelope,
-        request: &Envelope,
-        kind: &str,
-    ) -> bool {
-        let Some(embedded) = report_envelope(report_body) else {
-            return false;
-        };
-        embedded.kind == kind
-            && embedded.event_id == verdict.event_id
-            && embedded.from == verdict.from
-            && embedded.in_reply_to.as_deref() == request.event_id.as_deref()
-            && self.belongs(&embedded)
-    }
-
-    /// The canonical writeback result for the current audit, correlated to the
-    /// approved commit and the audit event. An `OUTLINE_UPDATED` is trusted only
-    /// when it comes from the implementer, belongs to the run, names the
-    /// authorized target explicitly, and replies to the current audit or carries
-    /// the approved commit. Absent the audit event, nothing is correlated.
+    /// The canonical writeback result for the current audit. A writeback event is
+    /// trusted only from the implementer, for this run, with every correlator it
+    /// carries agreeing with the current audit: an `in_reply_to` must name the
+    /// audit event and a `commit_sha` must resolve to the approved commit, so a
+    /// publication tied to an earlier review of the same commit is excluded. The
+    /// last applicable result wins (a later skip or success is not overridden by
+    /// an earlier failure). An update to any other document is a target violation,
+    /// not an absent result, so the conclusion is refused rather than left pending.
     pub fn writeback_result(
         &self,
         repository: &Path,
@@ -521,61 +646,79 @@ impl CanonicalRun {
         let implementer = self.implementer();
         let target = self.authorized_target();
 
-        let correlated = |e: &Envelope| -> bool {
-            implementer.is_some()
+        let last = self.events.iter().rev().find(|e| {
+            matches!(
+                e.kind.as_str(),
+                "OUTLINE_UPDATED" | "OUTLINE_WRITEBACK_FAILED" | "OUTLINE_WRITEBACK_SKIPPED"
+            ) && implementer.is_some()
                 && e.from.as_deref() == implementer
                 && self.belongs(e)
-                && self.writeback_matches_audit(e, approved_commit, audit_event_id, repository)
-        };
+                && self.writeback_correlates(e, approved_commit, audit_event_id, repository)
+        });
 
-        if self
-            .events
-            .iter()
-            .any(|e| e.kind == "OUTLINE_WRITEBACK_FAILED" && correlated(e))
-        {
-            return Ok(WritebackResult::Failed);
-        }
-        if let Some(e) = self.events.iter().find(|e| {
-            e.kind == "OUTLINE_UPDATED" && correlated(e) && e.document_id.as_deref() == Some(target)
-        }) {
-            let revision = e.revision_after.or(e.revision);
-            let verified = e.verified.unwrap_or(false) && revision.is_some();
-            return Ok(WritebackResult::Updated {
-                target: target.to_string(),
-                revision,
-                verified,
-            });
-        }
-        if self
-            .events
-            .iter()
-            .any(|e| e.kind == "OUTLINE_WRITEBACK_SKIPPED" && correlated(e))
-        {
-            return Ok(WritebackResult::Skipped);
-        }
-        Ok(WritebackResult::None)
+        let Some(e) = last else {
+            return Ok(WritebackResult::None);
+        };
+        Ok(match e.kind.as_str() {
+            "OUTLINE_WRITEBACK_FAILED" => WritebackResult::Failed,
+            "OUTLINE_WRITEBACK_SKIPPED" => WritebackResult::Skipped,
+            "OUTLINE_UPDATED" => match e.document_id.as_deref() {
+                Some(doc) if doc == target => {
+                    let revision = e.revision_after.or(e.revision);
+                    let verified = e.verified.unwrap_or(false) && revision.is_some();
+                    WritebackResult::Updated {
+                        target: target.to_string(),
+                        revision,
+                        verified,
+                    }
+                }
+                // An update that names another document, or none, is not proof of
+                // the authorized target: a target violation, refused at conclusion.
+                Some(doc) => WritebackResult::WrongTarget {
+                    target: doc.to_string(),
+                },
+                None => WritebackResult::WrongTarget {
+                    target: String::new(),
+                },
+            },
+            _ => WritebackResult::None,
+        })
     }
 
-    /// Whether a writeback event correlates to the current audit: it replies to
-    /// the audit event, or carries the approved commit.
-    fn writeback_matches_audit(
+    /// Whether a writeback event correlates to the current audit without
+    /// contradiction: every correlator it carries must agree, and at least one
+    /// must be present. Absent a current audit, nothing correlates.
+    fn writeback_correlates(
         &self,
         e: &Envelope,
         approved_commit: Option<&str>,
         audit_event_id: Option<&str>,
         repository: &Path,
     ) -> bool {
-        if let (Some(reply), Some(audit)) = (e.in_reply_to.as_deref(), audit_event_id) {
-            if reply == audit {
-                return true;
+        let mut any = false;
+        if let Some(reply) = e.in_reply_to.as_deref() {
+            match audit_event_id {
+                Some(audit) => {
+                    any = true;
+                    if reply != audit {
+                        return false;
+                    }
+                }
+                None => return false,
             }
         }
-        if let (Some(c), Some(approved)) = (e.commit_sha.as_deref(), approved_commit) {
-            if let Ok(resolved) = resolve(repository, c) {
-                return resolved == approved;
+        if let Some(commit) = e.commit_sha.as_deref() {
+            match approved_commit {
+                Some(approved) => {
+                    any = true;
+                    if resolve_opt(repository, commit).as_deref() != Some(approved) {
+                        return false;
+                    }
+                }
+                None => return false,
             }
         }
-        false
+        any
     }
 
     /// The current approved code verdict's event id and commit, for correlating
@@ -584,20 +727,18 @@ impl CanonicalRun {
         &self,
         repository: &Path,
     ) -> Result<Option<(String, String)>, CanonicalError> {
-        let current = match self.current_commit(repository)? {
-            Some(c) => c,
-            None => return Ok(None),
+        let Some(current) = self.current_commit(repository)? else {
+            return Ok(None);
         };
-        let chain = self.current_chain();
-        match self.match_code_verdict("CODE_APPROVED", repository, &current, &chain, true)? {
-            Some(a) => Ok(Some((a.event_id, a.facts.commit))),
+        match self.correlate(
+            repository,
+            "CODE_APPROVED",
+            "CODE_REVIEW_REQUEST",
+            Some(&current),
+        )? {
+            Some(c) => Ok(Some((c.verdict_event_id, current))),
             None => Ok(None),
         }
-    }
-
-    /// Re-hash a confined report referenced from the journal.
-    fn report_hash(&self, report_ref: &str) -> Result<String, CanonicalError> {
-        Ok(content_hash(&self.confined_read_report(report_ref)?))
     }
 
     /// Read a report reference, confined to the run's `audits/` directory.
@@ -605,68 +746,51 @@ impl CanonicalRun {
         self.confined_read(Path::new(report_ref), Some("audits"))
     }
 
-    /// Read a run file as a bounded string, confined to the run directory (and
-    /// to `require_prefix` when given). A path that is absolute, climbs out, or
-    /// resolves outside the run is refused; so is a non-regular or oversized
-    /// file, so a crafted reference cannot escape the run or block the worker.
+    /// Read a run file as a bounded string, confined under the run directory (and
+    /// under `require_prefix` when given).
     fn confined_read(
         &self,
         rel: &Path,
         require_prefix: Option<&str>,
     ) -> Result<String, CanonicalError> {
-        if rel.is_absolute()
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
-            return Err(CanonicalError::Malformed(format!(
-                "artifact path escapes the run directory: {}",
-                rel.display()
-            )));
-        }
-        if let Some(prefix) = require_prefix {
-            let first = rel.components().next();
-            if first.map(|c| c.as_os_str()) != Some(std::ffi::OsStr::new(prefix)) {
-                return Err(CanonicalError::Malformed(format!(
-                    "artifact must live under {prefix}/: {}",
-                    rel.display()
-                )));
-            }
-        }
-        let joined = self.root.join(rel);
-        let resolved = std::fs::canonicalize(&joined).map_err(|e| {
-            CanonicalError::Malformed(format!("artifact {} unreadable: {e}", rel.display()))
-        })?;
-        if !resolved.starts_with(&self.root) {
-            return Err(CanonicalError::Malformed(format!(
-                "artifact resolves outside the run directory: {}",
-                rel.display()
-            )));
-        }
-        let meta = std::fs::metadata(&resolved)?;
-        if !meta.is_file() {
-            return Err(CanonicalError::Malformed(format!(
-                "artifact is not a regular file: {}",
-                rel.display()
-            )));
-        }
-        if meta.len() > MAX_ARTIFACT_BYTES {
-            return Err(CanonicalError::Malformed(format!(
-                "artifact exceeds the size bound: {}",
-                rel.display()
-            )));
-        }
-        Ok(std::fs::read_to_string(&resolved)?)
+        read_confined(&self.root, rel, require_prefix)?.ok_or_else(|| {
+            CanonicalError::Malformed(format!("artifact missing: {}", rel.display()))
+        })
+    }
+
+    /// Like [`Self::confined_read`], but a missing file is `None` rather than an
+    /// error, for artifacts that may not exist yet (the plan before submission,
+    /// an implementation report).
+    fn confined_read_opt(
+        &self,
+        rel: &Path,
+        require_prefix: Option<&str>,
+    ) -> Result<Option<String>, CanonicalError> {
+        read_confined(&self.root, rel, require_prefix)
     }
 }
 
-/// A resolved code verdict and the event id that carried it.
-struct ResolvedAudit {
-    event_id: String,
-    facts: AuditFacts,
+/// A fully correlated verdict: the verdict's event id and author, and the
+/// immutable report that backs it with its re-hashed digest.
+struct Correlated {
+    verdict_event_id: String,
+    verdict_from: String,
+    report_ref: String,
+    report_sha256: String,
+}
+
+/// Whether an optional field, when present, equals the expected value. A missing
+/// field is permitted (an abridged ack); a present, different one is a conflict.
+fn xcheck(opt: Option<&str>, expected: &str) -> bool {
+    opt.is_none_or(|v| v == expected)
+}
+
+/// Resolve a revision to a canonical SHA, or `None` when it does not resolve, so
+/// a single bad reference excludes a candidate rather than failing the read.
+fn resolve_opt(repository: &Path, rev: &str) -> Option<String> {
+    projects::resolve_commit(repository, rev, GIT_TIMEOUT)
+        .ok()
+        .flatten()
 }
 
 /// Parse the last JSON object line of a report as an envelope, if any.
@@ -694,17 +818,86 @@ fn resolve(repository: &Path, rev: &str) -> Result<String, CanonicalError> {
     }
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, CanonicalError> {
-    let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| CanonicalError::Malformed(format!("{}: {e}", path.display())))
+/// Read a file under `root` (and under `require_prefix` when given) as a bounded
+/// string: the declared path may not be absolute or climb out, the resolved path
+/// must stay under the root and the required prefix, and the target must be a
+/// regular file within the size bound. A missing target is `Ok(None)`. This one
+/// gate guards every artifact, including the launcher, state and journal.
+fn read_confined(
+    root: &Path,
+    rel: &Path,
+    require_prefix: Option<&str>,
+) -> Result<Option<String>, CanonicalError> {
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(CanonicalError::Malformed(format!(
+            "artifact path escapes the run directory: {}",
+            rel.display()
+        )));
+    }
+    if let Some(prefix) = require_prefix {
+        let first = rel.components().next();
+        if first.map(|c| c.as_os_str()) != Some(std::ffi::OsStr::new(prefix)) {
+            return Err(CanonicalError::Malformed(format!(
+                "artifact must live under {prefix}/: {}",
+                rel.display()
+            )));
+        }
+    }
+    let joined = root.join(rel);
+    let resolved = match std::fs::canonicalize(&joined) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CanonicalError::Malformed(format!(
+                "artifact {} unreadable: {e}",
+                rel.display()
+            )))
+        }
+    };
+    if !resolved.starts_with(root) {
+        return Err(CanonicalError::Malformed(format!(
+            "artifact resolves outside the run directory: {}",
+            rel.display()
+        )));
+    }
+    if let Some(prefix) = require_prefix {
+        if !resolved.starts_with(root.join(prefix)) {
+            return Err(CanonicalError::Malformed(format!(
+                "artifact resolves outside {prefix}/: {}",
+                rel.display()
+            )));
+        }
+    }
+    let meta = std::fs::metadata(&resolved)?;
+    if !meta.is_file() {
+        return Err(CanonicalError::Malformed(format!(
+            "artifact is not a regular file: {}",
+            rel.display()
+        )));
+    }
+    if meta.len() > MAX_ARTIFACT_BYTES {
+        return Err(CanonicalError::Malformed(format!(
+            "artifact exceeds the size bound: {}",
+            rel.display()
+        )));
+    }
+    Ok(Some(std::fs::read_to_string(&resolved)?))
 }
 
-fn read_events(path: &Path) -> Result<Vec<Envelope>, CanonicalError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(CanonicalError::Io(e)),
+fn parse_json<T: for<'de> Deserialize<'de>>(text: &str, what: &str) -> Result<T, CanonicalError> {
+    serde_json::from_str(text).map_err(|e| CanonicalError::Malformed(format!("{what}: {e}")))
+}
+
+fn parse_events(text: &Option<String>) -> Result<Vec<Envelope>, CanonicalError> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
     };
     let mut events = Vec::new();
     for line in text.lines() {

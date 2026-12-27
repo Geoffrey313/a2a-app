@@ -342,6 +342,10 @@ pub struct EvidenceView {
     pub approved: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auditor: Option<String>,
+    /// The implementer's own request event that submitted this phase, when the
+    /// phase is traceable to a submission (the Implementation phase).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_event_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

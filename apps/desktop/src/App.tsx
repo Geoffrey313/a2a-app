@@ -169,6 +169,7 @@ export default function App() {
         {view === 'single-review' &&
           (selectedRun ? (
             <SingleReviewScreen
+              key={selectedRun}
               runId={selectedRun}
               review={review}
               onClose={() => setView('activeflows')}

@@ -470,7 +470,13 @@ export type PhaseStatus =
 // verified: the harness published and the revision is known; skipped: policy
 // off; pending: a required writeback has not happened yet; failed: it failed;
 // unknown: the policy and the recorded result disagree.
-export type WritebackOutcome = 'verified' | 'skipped' | 'pending' | 'failed' | 'unknown';
+export type WritebackOutcome =
+  | 'verified'
+  | 'skipped'
+  | 'pending'
+  | 'failed'
+  | 'wrong_target'
+  | 'unknown';
 
 // One piece of correlated phase evidence, read from the canonical run. It is
 // never entered in the app: the producer is a peer, the harness or the operator.
@@ -481,10 +487,14 @@ export interface EvidenceView {
   commit?: string;
   approved?: boolean;
   auditor?: string;
+  request_event_id?: string;
   report_ref?: string;
   report_sha256?: string;
   stale: boolean;
 }
+
+// The WritebackOutcome union mirrors the daemon: pending, verified, skipped,
+// failed, wrong_target (a result that targeted another document), unknown.
 
 export interface ReviewPhaseView {
   phase: ReviewPhase;
