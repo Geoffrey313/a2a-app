@@ -295,21 +295,16 @@ pub fn redact_secrets(text: &str) -> String {
                     }
                     None => Carry::RedactUntilLineEnd,
                 },
-                // Buffering a quoted value that spans fragments: same-line spaces
-                // are part of the value and are kept in the buffer. A newline means
-                // the value never closed on its line, so the unterminated buffer is
-                // masked and the rest of the log stays selectable.
-                Carry::BufferQuoted { quote, mut inner } => match ws.find('\n') {
-                    Some(nl) => {
-                        out.push_str(REDACTED);
-                        out.push_str(&ws[nl..]);
-                        Carry::None
-                    }
-                    None => {
-                        inner.push_str(ws);
-                        Carry::BufferQuoted { quote, inner }
-                    }
-                },
+                // Buffering a quoted value that spans fragments: whitespace between
+                // tokens, newlines included, is part of the value and is kept in the
+                // buffer until the closing quote. Buffering across newlines keeps the
+                // context, so a credential on a later line of the same quoted value is
+                // redacted with the rest at the close instead of leaking as plain
+                // text. An unbounded value that never closes is masked at end of text.
+                Carry::BufferQuoted { quote, mut inner } => {
+                    inner.push_str(ws);
+                    Carry::BufferQuoted { quote, inner }
+                }
                 other => {
                     out.push_str(ws);
                     other
@@ -1464,11 +1459,17 @@ mod tests {
         let prose = redact_secrets(r#"msg="the build is green now and then""#);
         assert_eq!(prose, r#"msg="the build is green now and then""#);
 
-        // A quoted value that never closes on its line is masked, and a following
-        // line stays selectable.
-        let unterminated = redact_secrets("msg=\"oops no close here\nnext=plainvalue");
+        // A quoted value that spans a line break keeps its context: a credential on
+        // a later line of the same value is redacted at the close, not leaked.
+        let multiline =
+            redact_secrets("entry=\"starts here\ntoken=sk-abcdef0123456789ABCDEF ends\" done");
+        assert!(!multiline.contains("sk-abcdef0123456789ABCDEF"));
+        assert!(multiline.contains("done"));
+
+        // A quoted value that never closes is masked at end of text.
+        let unterminated = redact_secrets("msg=\"oops never closes sk-abcdef0123456789ABCDEF");
         assert!(unterminated.contains("«redacted»"));
-        assert!(unterminated.contains("next=plainvalue"));
+        assert!(!unterminated.contains("sk-abcdef0123456789ABCDEF"));
     }
 
     #[test]
