@@ -303,6 +303,33 @@ impl AppState {
             })?
     }
 
+    /// Resolve a locator to the final specification file path without reading
+    /// its content, so a caller can scope that destination before any read.
+    pub async fn locate_document(&self, source: String) -> Result<String, SpecError> {
+        let provider = self.inner.provider.clone();
+        tokio::task::spawn_blocking(move || provider.locate(&source))
+            .await
+            .map_err(|e| SpecError::Unreadable {
+                reason: e.to_string(),
+            })?
+    }
+
+    /// Resolve a launch's specification locator within the project repository
+    /// and return its canonical in-repository path and content hash, or None if
+    /// the destination escapes the repository, is missing, or is unreadable. The
+    /// final Markdown file is scoped before any content read.
+    async fn resolve_in_scope_source(
+        &self,
+        repository: &str,
+        locator_input: &str,
+    ) -> Option<(String, String)> {
+        let scoped = scoped_source_path(repository, locator_input)?;
+        let final_path = self.locate_document(scoped).await.ok()?;
+        let in_scope = scoped_source_path(repository, &final_path)?;
+        let doc = self.resolve_document(in_scope).await.ok()?;
+        Some((doc.source, a2a_core::skills::content_hash(&doc.body)))
+    }
+
     /// Resolve a specification and attach it to the flow, replacing any current
     /// attachment. The attachment is held in memory and resets on restart.
     pub async fn attach_spec(&self, source: String) -> Result<AttachedSpec, SpecError> {
@@ -1050,23 +1077,21 @@ impl AppState {
             .map(|p| canonical_path(&p.repository.to_string_lossy()))
             .unwrap_or_default();
         let locator_input = req.spec_source.trim().to_string();
-        // Bind the source to the project before any read: resolve the locator
-        // against the project repository, keep it only when the destination
-        // stays inside, and only then let the provider read the content. An
-        // out-of-scope or missing destination leaves the source unresolved
-        // without any read.
+        // Bind the source to the project before any content read. The input
+        // locator is scoped to the repository, then the provider resolves the
+        // final Markdown destination (a directory to its file) without reading
+        // it, and that destination is scoped again: a directory whose file is a
+        // symlink out of the repository is caught here. Only an in-scope final
+        // path is read. Anything out of scope or missing leaves the source
+        // unresolved without a content read.
         let (locator, spec_sha256) = if project_valid
             && provider_in_scope
             && !repository.is_empty()
             && !locator_input.is_empty()
         {
-            match scoped_source_path(&repository, &locator_input) {
-                Some(path) => match self.resolve_document(path).await {
-                    Ok(doc) => (doc.source, a2a_core::skills::content_hash(&doc.body)),
-                    Err(_) => (String::new(), String::new()),
-                },
-                None => (String::new(), String::new()),
-            }
+            self.resolve_in_scope_source(&repository, &locator_input)
+                .await
+                .unwrap_or_default()
         } else {
             (String::new(), String::new())
         };
@@ -2796,6 +2821,61 @@ mod tests {
                 .any(|f| f.code == FailureCode::SourceMissing));
             s.cleanup();
             s2.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_directory_locator_with_an_in_repo_markdown_resolves() {
+            let s = seeded();
+            let specdir = s.repo.join("spec");
+            std::fs::create_dir_all(&specdir).unwrap();
+            std::fs::write(specdir.join("README.md"), "# Dir spec\n\nbody\n").unwrap();
+            let dry = s
+                .app
+                .preflight_flow(s.request_with_source(
+                    &specdir.to_string_lossy(),
+                    BTreeMap::new(),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert!(
+                dry.ok,
+                "directory should resolve to its file: {:?}",
+                dry.failures
+            );
+            s.cleanup();
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_locator_whose_markdown_escapes_the_repo_is_refused() {
+            let s = seeded();
+            // A real Markdown file outside the repository (in the temp base).
+            let outside = s.repo.parent().unwrap().join("outside.md");
+            std::fs::write(&outside, "# Outside\n\nleaked\n").unwrap();
+            // An in-repo directory whose only Markdown is a symlink to it.
+            let specdir = s.repo.join("specs");
+            std::fs::create_dir_all(&specdir).unwrap();
+            std::os::unix::fs::symlink(&outside, specdir.join("US.md")).unwrap();
+
+            // The directory is inside the repo, but its resolved file escapes it,
+            // so the scope applied to the final destination refuses the launch
+            // and nothing outside the repository is read.
+            let dry = s
+                .app
+                .preflight_flow(s.request_with_source(
+                    &specdir.to_string_lossy(),
+                    BTreeMap::new(),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert!(!dry.ok);
+            assert!(dry
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::SourceMissing));
+            s.cleanup();
         }
 
         #[tokio::test]
