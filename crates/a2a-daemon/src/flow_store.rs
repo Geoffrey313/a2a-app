@@ -192,6 +192,7 @@ mod tests {
                 template_revision: 1,
                 manifest_sha256: "sha".to_string(),
                 roles: BTreeMap::new(),
+                requested_roles: BTreeMap::new(),
                 tracker: None,
                 writeback: true,
             },

@@ -104,9 +104,10 @@ pub struct ResolvedSource {
     pub base_sha: Option<String>,
 }
 
-/// The persisted record of a launch. Its normalized digest is the idempotency
-/// key; a replay of the same request returns the same run rather than starting
-/// a second one. The `run_id` is assigned at launch and is not part of the key.
+/// The persisted record of a launch. A replay of the same request returns the
+/// same run rather than starting a second one; the idempotency key is the
+/// digest of the launch identity, not of the whole manifest. The `run_id` is
+/// assigned at launch and is not part of the key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchManifest {
     pub project_id: String,
@@ -117,19 +118,57 @@ pub struct LaunchManifest {
     pub template_id: String,
     pub template_revision: u32,
     pub manifest_sha256: String,
-    /// Effective role to profile id, sorted by role key.
+    /// Effective role to profile id, sorted by role key: the request's choices
+    /// resolved against the global preferences. Persisted so the record shows
+    /// every profile the flow uses, but not part of the idempotency key.
     pub roles: BTreeMap<String, String>,
+    /// The role overrides the request stated explicitly, sorted by role key.
+    /// Part of the replay identity; the resolved `roles` are not, so the key is
+    /// stable when a global role preference changes.
+    pub requested_roles: BTreeMap<String, String>,
     pub tracker: Option<String>,
     pub writeback: bool,
 }
 
+/// The fields that identify a launch for idempotency. It excludes the resolved
+/// `roles` (which depend on mutable global preferences) and includes only the
+/// request's explicit `requested_roles`, so replaying the same request yields
+/// the same key even after a global preference changes.
+#[derive(Serialize)]
+struct LaunchIdentity<'a> {
+    project_id: &'a str,
+    source: &'a ResolvedSource,
+    review_mode: ReviewMode,
+    decomposition: Decomposition,
+    host_id: &'a str,
+    template_id: &'a str,
+    template_revision: u32,
+    manifest_sha256: &'a str,
+    requested_roles: &'a BTreeMap<String, String>,
+    tracker: Option<&'a str>,
+    writeback: bool,
+}
+
 impl LaunchManifest {
-    /// The idempotency key: SHA-256 of the manifest's canonical JSON. Field
-    /// order is fixed by declaration and every map is sorted, so the digest is
-    /// stable for equal requests. The `run_id` is not a field, so a replay of
-    /// the same request yields the same key.
+    /// The idempotency key: SHA-256 of the launch identity's canonical JSON.
+    /// Every map is sorted and field order is fixed by declaration, so the
+    /// digest is stable for equal requests. Neither the `run_id` nor the
+    /// resolved `roles` are part of it.
     pub fn idempotency_key(&self) -> String {
-        let json = serde_json::to_string(self).expect("launch manifest serializes");
+        let identity = LaunchIdentity {
+            project_id: &self.project_id,
+            source: &self.source,
+            review_mode: self.review_mode,
+            decomposition: self.decomposition,
+            host_id: &self.host_id,
+            template_id: &self.template_id,
+            template_revision: self.template_revision,
+            manifest_sha256: &self.manifest_sha256,
+            requested_roles: &self.requested_roles,
+            tracker: self.tracker.as_deref(),
+            writeback: self.writeback,
+        };
+        let json = serde_json::to_string(&identity).expect("launch identity serializes");
         crate::skills::content_hash(&json)
     }
 }
@@ -798,9 +837,11 @@ mod tests {
         assert!(f.codes().contains(&FailureCode::FlowAlreadyActive));
     }
 
-    #[test]
-    fn idempotency_key_ignores_run_id_and_is_stable() {
-        let manifest = LaunchManifest {
+    fn manifest_for_key(
+        roles: BTreeMap<String, String>,
+        requested_roles: BTreeMap<String, String>,
+    ) -> LaunchManifest {
+        LaunchManifest {
             project_id: "p".to_string(),
             source: source(),
             review_mode: ReviewMode::Single,
@@ -809,11 +850,44 @@ mod tests {
             template_id: "t".to_string(),
             template_revision: 1,
             manifest_sha256: "sha".to_string(),
-            roles: BTreeMap::from([("implementer".to_string(), "p1".to_string())]),
+            roles,
+            requested_roles,
             tracker: None,
             writeback: true,
-        };
+        }
+    }
+
+    #[test]
+    fn idempotency_key_ignores_run_id_and_is_stable() {
+        let manifest = manifest_for_key(
+            BTreeMap::from([("implementer".to_string(), "p1".to_string())]),
+            BTreeMap::new(),
+        );
         let again = manifest.clone();
         assert_eq!(manifest.idempotency_key(), again.idempotency_key());
+    }
+
+    #[test]
+    fn idempotency_key_ignores_resolved_roles_but_tracks_requested_roles() {
+        // The resolved roles come from mutable global preferences, so two
+        // launches of the same request with different resolved profiles share a
+        // key: a replay after a preference change returns the same run.
+        let a = manifest_for_key(
+            BTreeMap::from([("auditor".to_string(), "p2".to_string())]),
+            BTreeMap::new(),
+        );
+        let b = manifest_for_key(
+            BTreeMap::from([("auditor".to_string(), "p9".to_string())]),
+            BTreeMap::new(),
+        );
+        assert_eq!(a.idempotency_key(), b.idempotency_key());
+
+        // An explicit role override is part of the request identity, so it does
+        // change the key.
+        let c = manifest_for_key(
+            BTreeMap::from([("auditor".to_string(), "p2".to_string())]),
+            BTreeMap::from([("auditor".to_string(), "p2".to_string())]),
+        );
+        assert_ne!(a.idempotency_key(), c.idempotency_key());
     }
 }

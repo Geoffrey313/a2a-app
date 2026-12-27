@@ -1091,14 +1091,24 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| current_source.clone());
         let template = self.inner.templates.get(&req.template_id);
-        // Validate the run's effective assignments: the chosen profiles, with the
-        // global preferences as defaults, not the global assignments alone.
+        // The run's effective assignments: the chosen profiles, with the global
+        // preferences as defaults, not the global assignments alone. These are
+        // validated and persisted in the manifest, so the record shows every
+        // profile the flow will use, including those filled from globals.
         let assignments = effective_assignments(&self.inner.agents.assignments(), &req.roles);
-        // The manifest records the roles the request itself confirmed, not the
-        // globally resolved defaults, so the idempotency key stays stable when a
-        // global preference later changes. Validation still uses the effective
-        // assignments above.
-        let confirmed_roles = effective_roles(req.review_mode)
+        let effective_roles_map = effective_roles(req.review_mode)
+            .into_iter()
+            .filter_map(|r| {
+                assignments
+                    .by_role
+                    .get(&r)
+                    .map(|id| (role_key(r).to_string(), id.clone()))
+            })
+            .collect::<BTreeMap<String, String>>();
+        // The replay identity carries only the roles the request stated
+        // explicitly, not the globally resolved defaults, so the idempotency key
+        // stays stable when a global preference later changes.
+        let requested_roles = effective_roles(req.review_mode)
             .into_iter()
             .filter_map(|r| {
                 req.roles
@@ -1120,7 +1130,8 @@ impl AppState {
             template_id: req.template_id.clone(),
             template_revision: req.template_revision,
             manifest_sha256: req.manifest_sha256.clone(),
-            roles: confirmed_roles,
+            roles: effective_roles_map,
+            requested_roles,
             tracker: req.tracker.clone(),
             writeback: req.writeback,
         };
@@ -2377,6 +2388,7 @@ mod tests {
                 template_revision: 1,
                 manifest_sha256: "sha".to_string(),
                 roles: std::collections::BTreeMap::new(),
+                requested_roles: std::collections::BTreeMap::new(),
                 tracker: None,
                 writeback: true,
             }
@@ -2664,6 +2676,35 @@ mod tests {
                 .failures
                 .iter()
                 .any(|f| f.code == FailureCode::FlowAlreadyActive));
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn the_persisted_manifest_keeps_the_globally_resolved_roles() {
+            let s = seeded();
+            // The request states no role overrides and relies on the global
+            // preferences for every role.
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            let launched = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+                .await
+                .unwrap();
+            assert!(launched.launched);
+            let run_id = launched.run.unwrap().run_id;
+
+            // The persisted manifest still records the profiles resolved from the
+            // globals for every topology role, while the replay identity keeps
+            // only the explicit overrides, here none.
+            let records = s.app.inner.flows.runs();
+            let record = records.iter().find(|r| r.run_id == run_id).unwrap();
+            assert!(record.manifest.roles.contains_key("implementer"));
+            assert!(record.manifest.roles.contains_key("auditor"));
+            assert!(record.manifest.requested_roles.is_empty());
             s.cleanup();
         }
 
