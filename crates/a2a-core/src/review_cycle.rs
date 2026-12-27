@@ -91,6 +91,9 @@ pub struct ReviewFacts {
 /// is the implementer's own code-review request for this submission, and
 /// `report_ref`/`report_sha256` its frozen implementation report, so the
 /// Implementation phase is traceable to a real submission, not to a status.
+/// `submission_verified` is true only when that request was found and the
+/// report's bytes matched the digest the request committed to: an unverified
+/// submission is recorded but never counts as a proven implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplFacts {
     pub chain: ChainKey,
@@ -99,6 +102,7 @@ pub struct ImplFacts {
     pub request_event_id: String,
     pub report_ref: String,
     pub report_sha256: String,
+    pub submission_verified: bool,
 }
 
 /// An independent code-review verdict: the chain and commit it reviewed, the
@@ -293,13 +297,15 @@ impl ReviewCycle {
         self.inputs.plan.as_ref().is_some_and(|p| p.approved)
     }
 
-    /// The implementation when it binds to the current chain.
+    /// The implementation when it binds to the current chain and its submission
+    /// is verified. An implementation recorded for the current chain but whose
+    /// submission proof does not hold is not a current implementation.
     fn current_implementation(&self) -> Option<&ImplFacts> {
         let chain = self.current_chain()?;
         self.inputs
             .implementation
             .as_ref()
-            .filter(|i| &i.chain == chain)
+            .filter(|i| &i.chain == chain && i.submission_verified)
     }
 
     /// The audit when it approves the current implementation on the current
@@ -340,7 +346,16 @@ impl ReviewCycle {
             },
             Phase::Implementation => match (&self.inputs.implementation, chain) {
                 (None, _) => PhaseStatus::Pending,
-                (Some(i), Some(c)) if &i.chain == c => PhaseStatus::Done,
+                // On the current chain, the phase is proven only when the
+                // submission is verified; a recorded-but-unverified submission
+                // is in progress, not done.
+                (Some(i), Some(c)) if &i.chain == c => {
+                    if i.submission_verified {
+                        PhaseStatus::Done
+                    } else {
+                        PhaseStatus::InProgress
+                    }
+                }
                 (Some(_), _) => PhaseStatus::Stale,
             },
             Phase::Audit => match (&self.inputs.audit, self.current_implementation(), chain) {
@@ -462,6 +477,7 @@ mod tests {
                 request_event_id: "evt-code-req".into(),
                 report_ref: "implementation.md".into(),
                 report_sha256: "implhash".into(),
+                submission_verified: true,
             }),
             audit: Some(AuditFacts {
                 chain: c,
@@ -548,6 +564,7 @@ mod tests {
                 request_event_id: "evt-code-req-2".into(),
                 report_ref: "implementation.md".into(),
                 report_sha256: "implhash2".into(),
+                submission_verified: true,
             }),
             audit: Some(AuditFacts {
                 chain: old,
@@ -575,6 +592,23 @@ mod tests {
         // audit still points at the previous commit c0ffee / iteration 1
         let cycle = ReviewCycle::from_inputs(inputs);
         let err = cycle.conclusion().unwrap_err();
+        assert!(err.contains(&ConclusionBlock::NoIndependentApproval));
+    }
+
+    #[test]
+    fn an_unverified_submission_is_not_a_current_implementation() {
+        // The implementation binds to the current chain, but its submission proof
+        // did not hold (the request was absent or its report bytes did not match).
+        // It cannot conclude, and the phase shows in progress rather than done.
+        let mut inputs = ready_inputs();
+        inputs.implementation.as_mut().unwrap().submission_verified = false;
+        let cycle = ReviewCycle::from_inputs(inputs);
+        assert_eq!(
+            cycle.phase_status(Phase::Implementation),
+            PhaseStatus::InProgress
+        );
+        let err = cycle.conclusion().unwrap_err();
+        assert!(err.contains(&ConclusionBlock::NoCurrentImplementation));
         assert!(err.contains(&ConclusionBlock::NoIndependentApproval));
     }
 

@@ -45,6 +45,9 @@ pub enum TraceOutcome {
 pub struct ConclusionRecord {
     pub app_run_id: String,
     pub run_directory: String,
+    /// The canonical run id the trace was concluded against, so a re-pointed
+    /// attachment never displays a trace from a different run.
+    pub canonical_run_id: String,
     pub approved_commit: String,
     pub approval_report_ref: String,
     pub approval_report_sha256: String,
@@ -52,6 +55,10 @@ pub struct ConclusionRecord {
     pub plan_revision: u32,
     pub plan_sha256: String,
     pub outline_target: String,
+    /// The validated writeback source event this conclusion was recorded for
+    /// (DD3), so a changed or absent publication drops the displayed conclusion.
+    #[serde(default)]
+    pub writeback_event_id: Option<String>,
     pub outcome: TraceOutcome,
     pub concluded_at_ms: u64,
 }
@@ -140,20 +147,6 @@ impl ReviewStore {
         Ok(())
     }
 
-    /// Drop any conclusion trace for an application flow. Used when a re-attach
-    /// points at a different canonical run, so a superseded trace is not kept.
-    pub fn clear_conclusion(&self, app_run_id: &str) -> Result<(), StoreError> {
-        let mut data = self.conclusions.lock().expect("conclusions mutex poisoned");
-        if !data.conclusions.iter().any(|c| c.app_run_id == app_run_id) {
-            return Ok(());
-        }
-        let mut candidate = data.clone();
-        candidate.conclusions.retain(|c| c.app_run_id != app_run_id);
-        persist(&self.conclusions_path, &candidate).map_err(StoreError::Io)?;
-        *data = candidate;
-        Ok(())
-    }
-
     /// The conclusion trace for an application flow, if any.
     pub fn conclusion(&self, app_run_id: &str) -> Option<ConclusionRecord> {
         self.conclusions
@@ -192,12 +185,14 @@ impl ReviewStore {
 /// outcome. Used for idempotence so a different result is never silently kept.
 fn same_result(a: &ConclusionRecord, b: &ConclusionRecord) -> bool {
     a.app_run_id == b.app_run_id
+        && a.canonical_run_id == b.canonical_run_id
         && a.approved_commit == b.approved_commit
         && a.requirements_sha256 == b.requirements_sha256
         && a.plan_revision == b.plan_revision
         && a.plan_sha256 == b.plan_sha256
         && a.outline_target == b.outline_target
         && a.approval_report_sha256 == b.approval_report_sha256
+        && a.writeback_event_id == b.writeback_event_id
         && a.outcome == b.outcome
 }
 
@@ -242,6 +237,7 @@ mod tests {
         ConclusionRecord {
             app_run_id: id.to_string(),
             run_directory: "/runs/x".to_string(),
+            canonical_run_id: "run-x".to_string(),
             approved_commit: commit.to_string(),
             approval_report_ref: "audits/code-i1.md".to_string(),
             approval_report_sha256: "deadbeef".to_string(),
@@ -249,6 +245,7 @@ mod tests {
             plan_revision: 5,
             plan_sha256: "plan".to_string(),
             outline_target: "doc-1".to_string(),
+            writeback_event_id: Some("evt-wb".to_string()),
             outcome: TraceOutcome::Verified {
                 outline_revision: Some(8),
             },

@@ -1038,17 +1038,18 @@ impl AppState {
         let repo = Path::new(&record.manifest.source.repository);
         run.cycle_inputs(repo)?;
 
-        // A re-attach that points at a different canonical run drops any
-        // conclusion trace from the previous one, so a stale conclusion from a
-        // superseded chain is never displayed for the new attachment. The trace
-        // is cleared only after the candidate is validated, and the attachment is
-        // written last, so a failure leaves the prior attachment and trace intact.
+        // Re-pointing a flow at a different canonical run is refused, not silently
+        // swapped: it would mean two durable effects (drop the old trace, write
+        // the new attachment), and a failure between them could leave an
+        // attachment without its trace. Rebinding is a human recovery action.
+        // Re-attaching to the same canonical run is idempotent and safe; a stale
+        // conclusion from a superseded chain is already hidden by the trace guard
+        // in `flow_cycle`, not by mutating the store here.
         if let Some(previous) = self.inner.reviews.attachment(app_run_id) {
             if previous.canonical_run_id != canonical_run_id {
-                self.inner
-                    .reviews
-                    .clear_conclusion(app_run_id)
-                    .map_err(persist_error)?;
+                return Err(ReviewError::AttachMismatch(
+                    "the flow is already attached to a different canonical run".into(),
+                ));
             }
         }
         self.inner
@@ -1142,20 +1143,22 @@ impl AppState {
             Some((event_id, commit)) => (Some(commit.as_str()), Some(event_id.as_str())),
             None => (None, None),
         };
-        let wb_result = run.writeback_result(repo, approved_commit, audit_event_id)?;
+        let wb_result = run.writeback_result(approved_commit, audit_event_id)?;
         let wb_outcome = classify_writeback(run.writeback_policy(), &wb_result);
+        let wb_event = run.correlated_writeback_event(audit_event_id);
         let outline_revision = match &wb_outcome {
             WritebackOutcome::Verified { revision } => *revision,
             _ => None,
         };
 
-        // Concluded only when a stored trace matches this run's current chain and
-        // approved commit: a trace from a superseded chain never shows here.
+        // Concluded only when a stored trace matches this run's identity, current
+        // chain, approved commit and the exact validated writeback event: a trace
+        // from a superseded chain or a changed writeback never shows here.
         let concluded = conclusion.as_ref().is_ok_and(|c| {
             self.inner
                 .reviews
                 .conclusion(app_run_id)
-                .is_some_and(|t| trace_matches(&t, c, &att, &wb_outcome))
+                .is_some_and(|t| trace_matches(&t, c, &att, &wb_outcome, wb_event.as_deref()))
         });
 
         cycle_view.attached = true;
@@ -1211,7 +1214,8 @@ impl AppState {
             Some((event_id, commit)) => (Some(commit.as_str()), Some(event_id.as_str())),
             None => (None, None),
         };
-        let wb_result = run.writeback_result(repo, approved_commit, audit_event_id)?;
+        let wb_result = run.writeback_result(approved_commit, audit_event_id)?;
+        let wb_event = run.correlated_writeback_event(audit_event_id);
         let (outcome, writeback_str) = match classify_writeback(policy, &wb_result) {
             WritebackOutcome::Verified { revision } => (
                 TraceOutcome::Verified {
@@ -1234,6 +1238,7 @@ impl AppState {
             .put_conclusion(ConclusionRecord {
                 app_run_id: app_run_id.to_string(),
                 run_directory: att.run_directory.clone(),
+                canonical_run_id: att.canonical_run_id.clone(),
                 approved_commit: conclusion.approved_commit.clone(),
                 approval_report_ref: conclusion.approval_report_ref.clone(),
                 approval_report_sha256: conclusion.approval_report_sha256.clone(),
@@ -1241,6 +1246,7 @@ impl AppState {
                 plan_revision: conclusion.chain.plan_revision,
                 plan_sha256: conclusion.chain.plan_sha256.clone(),
                 outline_target: authorized,
+                writeback_event_id: wb_event,
                 outcome,
                 concluded_at_ms: now_ms(),
             })
@@ -2017,6 +2023,7 @@ fn trace_matches(
     conclusion: &a2a_core::review_cycle::Conclusion,
     att: &Attachment,
     wb: &WritebackOutcome,
+    wb_event: Option<&str>,
 ) -> bool {
     trace.approved_commit == conclusion.approved_commit
         && trace.requirements_sha256 == conclusion.chain.requirements_sha256
@@ -2024,7 +2031,12 @@ fn trace_matches(
         && trace.plan_sha256 == conclusion.chain.plan_sha256
         && trace.approval_report_sha256 == conclusion.approval_report_sha256
         && trace.run_directory == att.run_directory
+        && trace.canonical_run_id == att.canonical_run_id
         && trace.outline_target == att.outline_document_id
+        // The trace binds to the exact validated writeback source event: if the
+        // current correlated writeback event differs (a changed or absent
+        // publication), the recorded conclusion no longer holds.
+        && trace.writeback_event_id.as_deref() == wb_event
         && outcome_matches(&trace.outcome, wb)
 }
 
@@ -2505,6 +2517,7 @@ pub mod test_support {
 mod review_tests {
     use super::test_support::seeded;
     use super::*;
+    use crate::client;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -2515,10 +2528,13 @@ mod review_tests {
     const DOC: &str = "doc-013";
     const PLAN_BODY: &str = "# Plan\n\nApproved plan r5.\n";
 
-    /// How the fixture's canonical run should present its writeback.
+    /// How the fixture's canonical run should present its writeback. In the real
+    /// harness the `OUTLINE_UPDATED`/`OUTLINE_WRITEBACK_SKIPPED` event is bare and
+    /// correlates to the accepted audit by `in_reply_to`; the §12 proof (document,
+    /// revision, read-back) lives in completion.md.
     enum WbEvent {
         None,
-        Updated { doc: String, revision: Option<u32> },
+        Updated,
         Skipped,
     }
 
@@ -2528,6 +2544,7 @@ mod review_tests {
     /// writeback correlated to the approved audit.
     struct Fixture {
         run_id: String,
+        status: String,
         review_mode: String,
         decomposition: String,
         auditor: String,
@@ -2539,6 +2556,13 @@ mod review_tests {
         plan_body: String,
         writeback_enabled: bool,
         writeback: WbEvent,
+        /// The document id the §12 completion report records as updated.
+        completion_doc: String,
+        /// Whether the completion report states a read-back verification.
+        completion_verified: bool,
+        /// Whether a completion report is written at all (an update without one
+        /// is an incomplete, pending proof).
+        include_completion: bool,
     }
 
     impl Fixture {
@@ -2546,6 +2570,7 @@ mod review_tests {
             // Pin impl and audit to the repository's real HEAD commit.
             Self {
                 run_id: RUN_ID.into(),
+                status: "CODE_APPROVED".into(),
                 review_mode: "single".into(),
                 decomposition: "us".into(),
                 auditor: "aud-agent".into(),
@@ -2556,10 +2581,10 @@ mod review_tests {
                 requirements_body: spec_body.to_string(),
                 plan_body: PLAN_BODY.into(),
                 writeback_enabled: true,
-                writeback: WbEvent::Updated {
-                    doc: DOC.into(),
-                    revision: Some(8),
-                },
+                writeback: WbEvent::Updated,
+                completion_doc: DOC.into(),
+                completion_verified: true,
+                include_completion: true,
             }
         }
 
@@ -2575,6 +2600,7 @@ mod review_tests {
             .unwrap();
             let req_sha = content_hash(&self.requirements_body);
             let plan_sha = content_hash(&self.plan_body);
+            let impl_sha = content_hash("# Implementation\n\nSubmission.\n");
 
             let launcher = serde_json::json!({
                 "run_id": self.run_id,
@@ -2600,7 +2626,7 @@ mod review_tests {
                 processed.push("evt-code");
             }
             let state = serde_json::json!({
-                "status": "CODE_APPROVED",
+                "status": self.status,
                 "requirements": { "sha256": req_sha, "snapshot": "requirements.md" },
                 "git": { "base_sha": null, "submitted_sha": self.commit_rev },
                 "plan": {
@@ -2649,8 +2675,10 @@ mod review_tests {
                 events.push(serde_json::json!({
                     "event_id": "evt-code-req", "type": "CODE_REVIEW_REQUEST",
                     "run_id": self.run_id.as_str(), "from": IMPL, "to": self.auditor,
+                    "user_story": "A2A-US-013",
                     "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
                     "iteration": 1, "commit_sha": self.commit_rev, "artifact": "implementation.md",
+                    "artifact_sha256": impl_sha,
                 }));
                 events.push(serde_json::json!({
                     "event_id": "evt-code", "type": "CODE_APPROVED",
@@ -2672,16 +2700,44 @@ mod review_tests {
                 });
             }
 
+            // The writeback event is bare and correlates to the accepted audit by
+            // in_reply_to; the §12 proof is written to completion.md.
             match &self.writeback {
-                WbEvent::Updated { doc, revision } => events.push(serde_json::json!({
-                    "event_id": "evt-wb", "type": "OUTLINE_UPDATED",
-                    "run_id": self.run_id.as_str(), "from": IMPL, "in_reply_to": "evt-code",
-                    "document_id": doc, "revision_after": revision, "verified": true,
-                })),
-                WbEvent::Skipped => events.push(serde_json::json!({
-                    "event_id": "evt-wb", "type": "OUTLINE_WRITEBACK_SKIPPED",
-                    "run_id": self.run_id.as_str(), "from": IMPL, "in_reply_to": "evt-code",
-                })),
+                WbEvent::Updated => {
+                    events.push(serde_json::json!({
+                        "event_id": "evt-wb", "type": "OUTLINE_UPDATED",
+                        "run_id": self.run_id.as_str(), "from": IMPL,
+                        "in_reply_to": "evt-code", "internal": true,
+                    }));
+                    if self.include_completion {
+                        let verify = if self.completion_verified {
+                            "lecture arrière confirmée (vérifié)"
+                        } else {
+                            "publication enregistrée"
+                        };
+                        let completion = format!(
+                            "# Complétion\n\n## Writeback Outline (restreint)\n\n\
+                             - Document épinglé `{}` : UPDATED, révision 8 ; {}.\n\
+                             - Commit approuvé `{}`.\n",
+                            self.completion_doc, verify, self.commit_rev,
+                        );
+                        std::fs::write(dir.join("completion.md"), completion).unwrap();
+                    }
+                }
+                WbEvent::Skipped => {
+                    events.push(serde_json::json!({
+                        "event_id": "evt-wb", "type": "OUTLINE_WRITEBACK_SKIPPED",
+                        "run_id": self.run_id.as_str(), "from": IMPL,
+                        "in_reply_to": "evt-code", "internal": true,
+                    }));
+                    if self.include_completion {
+                        std::fs::write(
+                            dir.join("completion.md"),
+                            "# Complétion\n\nwriteback: skipped (read-only configuration)\n",
+                        )
+                        .unwrap();
+                    }
+                }
                 WbEvent::None => {}
             }
             let mut jsonl = String::new();
@@ -2984,7 +3040,7 @@ mod review_tests {
     }
 
     #[tokio::test]
-    async fn reattaching_to_a_different_run_drops_the_old_conclusion() {
+    async fn reattaching_to_a_different_run_is_refused() {
         let (app, run_id, body, base, repo) = launched().await;
         // Attach and conclude against the first canonical run.
         let dir_a = canon_dir(&base);
@@ -2993,18 +3049,22 @@ mod review_tests {
         app.conclude_flow(&run_id, "doc-013").expect("concluded");
         assert!(app.flow_cycle(&run_id).unwrap().concluded);
 
-        // Re-attach the same flow to a different canonical run (a new run id and
-        // a different plan, so a different chain) that shares the same commit.
+        // Re-pointing the same flow at a different canonical run is refused:
+        // rebinding is a human recovery action, not a silent two-step swap that
+        // could drop a trace without writing the new attachment. The original
+        // attachment and its conclusion survive unchanged.
         let dir_b = canon_dir(&base);
-        let fx = fixture_other_run(&repo, &body);
-        fx.write(&dir_b, &repo);
-        let view = app.attach_run(&run_id, &dir_b.to_string_lossy()).unwrap();
-        // The stale conclusion from the first run is not shown for the new one.
-        assert!(
-            !view.concluded,
-            "a superseded conclusion must not carry over"
+        fixture_other_run(&repo, &body).write(&dir_b, &repo);
+        let err = app
+            .attach_run(&run_id, &dir_b.to_string_lossy())
+            .unwrap_err();
+        assert!(matches!(err, ReviewError::AttachMismatch(_)), "{err:?}");
+        let view = app.flow_cycle(&run_id).unwrap();
+        assert_eq!(
+            view.run_directory.as_deref(),
+            Some(dir_a.to_string_lossy().as_ref())
         );
-        assert!(!app.flow_cycle(&run_id).unwrap().concluded);
+        assert!(view.concluded, "the original conclusion must remain");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -3019,12 +3079,10 @@ mod review_tests {
     async fn a_writeback_to_another_document_is_refused_as_unauthorized() {
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);
-        // The canonical result published a different document than the pinned one.
+        // The §12 completion records an update to a different document than the
+        // pinned one, so the writeback did not cover the authorized target.
         let mut fx = Fixture::complete(&repo, &body);
-        fx.writeback = WbEvent::Updated {
-            doc: "a-different-doc".into(),
-            revision: Some(9),
-        };
+        fx.completion_doc = "11111111-1111-1111-1111-111111111111".into();
         fx.write(&dir, &repo);
         app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
         // The cycle shows the target violation, and concluding on the authorized
@@ -3068,21 +3126,21 @@ mod review_tests {
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);
         Fixture::complete(&repo, &body).write(&dir, &repo);
-        // An earlier failure for the current audit precedes the verified update.
-        // The last applicable result wins, so the conclusion is verified.
+        // An earlier skip for the current audit precedes the verified update (the
+        // run first mis-skipped, then performed the writeback). Among events
+        // correlated to the accepted audit the last one wins, so the conclusion
+        // is verified, not skipped.
         let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        let failed = serde_json::json!({
-            "event_id": "evt-wb-fail", "type": "OUTLINE_WRITEBACK_FAILED",
-            "run_id": RUN_ID, "from": IMPL, "in_reply_to": "evt-code",
+        let skipped = serde_json::json!({
+            "event_id": "evt-wb-skip", "type": "OUTLINE_WRITEBACK_SKIPPED",
+            "run_id": RUN_ID, "from": IMPL, "in_reply_to": "evt-code", "internal": true,
         });
-        // Insert the failure on the line before the verified update, so the
-        // update is the last applicable result in journal order.
         let mut lines: Vec<String> = journal.lines().map(str::to_string).collect();
         let at = lines
             .iter()
             .position(|l| l.contains("OUTLINE_UPDATED"))
             .expect("update line");
-        lines.insert(at, serde_json::to_string(&failed).unwrap());
+        lines.insert(at, serde_json::to_string(&skipped).unwrap());
         std::fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
         app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
         let outcome = app.conclude_flow(&run_id, "doc-013").expect("concluded");
@@ -3124,13 +3182,14 @@ mod review_tests {
         app.conclude_flow(&run_id, "doc-013").expect("concluded");
         assert!(app.flow_cycle(&run_id).unwrap().concluded);
 
-        // The canonical writeback result later changes (the update loses its
-        // verification). The recorded trace no longer matches, so the run is no
-        // longer shown as concluded even though the trace still exists.
-        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        // The canonical writeback result later changes: the §12 completion loses
+        // its read-back confirmation, so the update is no longer verified. The
+        // recorded trace no longer matches, so the run is no longer shown as
+        // concluded even though the trace still exists.
         std::fs::write(
-            dir.join("events.jsonl"),
-            journal.replace("\"verified\":true", "\"verified\":false"),
+            dir.join("completion.md"),
+            "# Complétion\n\n## Writeback Outline (restreint)\n\n\
+             - Document épinglé `doc-013` : publication enregistrée, en attente de relecture.\n",
         )
         .unwrap();
         let view = app.flow_cycle(&run_id).unwrap();
@@ -3140,6 +3199,120 @@ mod review_tests {
             "an invalidated writeback must drop the conclusion"
         );
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn an_unverified_submission_report_is_not_concludable() {
+        // The code-review request commits to a report digest, but the report's
+        // bytes differ (the request's artifact_sha256 is wrong). The submission
+        // is not verified, so the Implementation phase is in progress and the run
+        // cannot conclude, even though an approval exists.
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let real = content_hash("# Implementation\n\nSubmission.\n");
+        std::fs::write(
+            dir.join("events.jsonl"),
+            journal.replace(&real, &"0".repeat(64)),
+        )
+        .unwrap();
+        let view = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let impl_phase = view
+            .phases
+            .iter()
+            .find(|p| p.phase == "implementation")
+            .unwrap();
+        assert_eq!(impl_phase.status, "in_progress");
+        assert!(!view.conclusion_ready);
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::CannotConclude(_)), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    async fn serve_app(app: AppState) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, crate::api::router(app))
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    // C013-05 / T6: the nominal journey runs through the production HTTP entry
+    // points with a canonical-run fixture in the real harness formats: launch
+    // (US-012), attach, read the derived cycle, and conclude, all over the same
+    // router and client the desktop uses, with no self-approval anywhere.
+    #[tokio::test]
+    async fn the_nominal_journey_runs_over_http_end_to_end() {
+        use crate::dto::{AttachRequest, ConcludeRequest};
+
+        let s = seeded();
+        let base_dir = s.dir.parent().unwrap().to_path_buf();
+        let (url, _server) = serve_app(s.app.clone()).await;
+        let client = reqwest::Client::new();
+
+        // Launch over HTTP: open a session, preflight, then launch with the
+        // preflight-resolved source, exactly as the desktop does.
+        let session = client::open_session(&client, &url).await.unwrap();
+        let req = s.request(BTreeMap::new(), None);
+        let pre = client::flow_preflight(&client, &url, &req).await.unwrap();
+        assert!(pre.ok, "preflight: {:?}", pre.failures);
+        let launch_req = s.request(BTreeMap::new(), Some(pre.resolved_source.clone()));
+        let outcome = client::flow_launch(&client, &url, &session.session_id, &launch_req)
+            .await
+            .unwrap();
+        let run_id = outcome.run.expect("launched").run_id;
+
+        // Write a canonical run whose frozen requirements bind to the launch.
+        let spec_body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let dir = canon_dir(&base_dir);
+        Fixture::complete(&s.repo, &spec_body).write(&dir, &s.repo);
+
+        // Attach, read the cycle and conclude over HTTP.
+        let attached = client::attach_run(
+            &client,
+            &url,
+            &run_id,
+            &AttachRequest {
+                run_directory: dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(attached.attached && attached.supported);
+        assert!(attached.conclusion_ready, "blocks: {:?}", attached.blocks);
+
+        let cycle = client::flow_cycle(&client, &url, &run_id).await.unwrap();
+        assert_eq!(cycle.phases.len(), 5);
+        assert_eq!(cycle.writeback.outcome, "verified");
+
+        let concluded = client::conclude_flow(
+            &client,
+            &url,
+            &run_id,
+            &ConcludeRequest {
+                target: DOC.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(concluded.concluded);
+        assert_eq!(concluded.writeback, "verified");
+        assert!(
+            client::flow_cycle(&client, &url, &run_id)
+                .await
+                .unwrap()
+                .concluded
+        );
+        std::fs::remove_dir_all(&base_dir).ok();
     }
 
     #[tokio::test]

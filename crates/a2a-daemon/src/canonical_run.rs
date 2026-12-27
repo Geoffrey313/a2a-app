@@ -147,6 +147,8 @@ struct Envelope {
     #[serde(default)]
     run_id: Option<String>,
     #[serde(default)]
+    user_story: Option<String>,
+    #[serde(default)]
     in_reply_to: Option<String>,
     #[serde(default)]
     requirements_sha256: Option<String>,
@@ -157,18 +159,15 @@ struct Envelope {
     #[serde(default)]
     iteration: Option<u32>,
     #[serde(default)]
+    base_sha: Option<String>,
+    #[serde(default)]
     commit_sha: Option<String>,
     #[serde(default)]
     artifact: Option<String>,
-    // Writeback presentations: US-005 structured fields.
+    // The digest the implementer's code-review request commits its report to, so
+    // the submission's report bytes can be checked against what was submitted.
     #[serde(default)]
-    document_id: Option<String>,
-    #[serde(default)]
-    revision_after: Option<u32>,
-    #[serde(default)]
-    revision: Option<u32>,
-    #[serde(default)]
-    verified: Option<bool>,
+    artifact_sha256: Option<String>,
 }
 
 /// A canonical harness run opened read-only.
@@ -295,6 +294,19 @@ impl CanonicalRun {
         })
     }
 
+    /// Whether an envelope's user story and base commit, where present, name
+    /// this run's. A missing field is permitted (an abridged ack); a present
+    /// field that names another story or base breaks correlation (C013-01).
+    fn decision_scope_ok(&self, e: &Envelope) -> bool {
+        e.user_story
+            .as_deref()
+            .is_none_or(|us| us == self.launcher.user_story)
+            && match (e.base_sha.as_deref(), self.state.git.base_sha.as_deref()) {
+                (Some(ev), Some(st)) => ev == st,
+                _ => true,
+            }
+    }
+
     /// Processed auditor verdicts of a kind that belong to this run.
     fn verdicts<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Envelope> + 'a {
         let auditor = self.auditor();
@@ -392,14 +404,19 @@ impl CanonicalRun {
         let mut request_event_id = String::new();
         let mut report_ref = String::new();
         let mut report_sha256 = String::new();
+        let mut submission_verified = false;
         if let Some(req) = self.events.iter().find(|e| {
             e.kind == "CODE_REVIEW_REQUEST"
                 && implementer.is_some()
                 && e.from.as_deref() == implementer
                 && self.belongs(e)
+                && e.user_story
+                    .as_deref()
+                    .is_none_or(|us| us == self.launcher.user_story)
                 && e.iteration == Some(iter)
                 && e.requirements_sha256.as_deref() == Some(chain.requirements_sha256.as_str())
                 && e.plan_sha256.as_deref() == Some(chain.plan_sha256.as_str())
+                && e.plan_revision.is_none_or(|r| r == chain.plan_revision)
                 && e.commit_sha
                     .as_deref()
                     .and_then(|c| resolve_opt(repository, c))
@@ -409,8 +426,17 @@ impl CanonicalRun {
             request_event_id = req.event_id.clone().unwrap_or_default();
             if let Some(artifact) = req.artifact.as_deref() {
                 if let Some(body) = self.confined_read_opt(Path::new(artifact), None)? {
+                    let hash = content_hash(&body);
                     report_ref = artifact.to_string();
-                    report_sha256 = content_hash(&body);
+                    // The submission is verified only when the report's bytes
+                    // match the digest the request committed to. A request that
+                    // carries no digest is verified by the report's existence for
+                    // the exact submission; a present, divergent digest is not.
+                    submission_verified = req
+                        .artifact_sha256
+                        .as_deref()
+                        .is_none_or(|committed| committed == hash);
+                    report_sha256 = hash;
                 }
             }
         }
@@ -422,6 +448,7 @@ impl CanonicalRun {
             request_event_id,
             report_ref,
             report_sha256,
+            submission_verified,
         })
     }
 
@@ -519,6 +546,20 @@ impl CanonicalRun {
             {
                 continue;
             }
+            // The verdict is addressed to the implementer: a present recipient
+            // that names anyone else is not this run's verdict (C013-01).
+            if verdict
+                .to
+                .as_deref()
+                .is_some_and(|to| Some(to) != self.implementer())
+            {
+                continue;
+            }
+            // The user story and base commit the request names, when present,
+            // must be this run's (protocol §5 carries both in the request).
+            if !self.decision_scope_ok(request) {
+                continue;
+            }
             // The request pins the chain (and, for code, the submission).
             if request.requirements_sha256.as_deref() != Some(chain.requirements_sha256.as_str())
                 || request.plan_sha256.as_deref() != Some(chain.plan_sha256.as_str())
@@ -562,22 +603,28 @@ impl CanonicalRun {
             {
                 continue;
             }
+            // The report envelope is addressed to the implementer and names this
+            // run's story and base, like the verdict it reproduces.
+            if embedded
+                .to
+                .as_deref()
+                .is_some_and(|to| Some(to) != self.implementer())
+                || !self.decision_scope_ok(&embedded)
+            {
+                continue;
+            }
             if embedded.requirements_sha256.as_deref() != Some(chain.requirements_sha256.as_str())
                 || embedded.plan_sha256.as_deref() != Some(chain.plan_sha256.as_str())
             {
                 continue;
             }
-            if embedded
-                .plan_revision
-                .is_some_and(|r| r != chain.plan_revision)
-            {
+            // The immutable report must carry the plan revision and its own path,
+            // not leave them out: it is what completes an abridged journal ack, so
+            // its decision fields are required, not optional (C013-01).
+            if embedded.plan_revision != Some(chain.plan_revision) {
                 continue;
             }
-            if embedded
-                .artifact
-                .as_deref()
-                .is_some_and(|a| a != report_ref)
-            {
+            if embedded.artifact.as_deref() != Some(report_ref.as_str()) {
                 continue;
             }
             if let Some(want) = want_commit {
@@ -604,6 +651,7 @@ impl CanonicalRun {
                 || verdict
                     .plan_revision
                     .is_some_and(|r| r != chain.plan_revision)
+                || !self.decision_scope_ok(verdict)
             {
                 continue;
             }
@@ -629,96 +677,113 @@ impl CanonicalRun {
         Ok(None)
     }
 
-    /// The canonical writeback result for the current audit. A writeback event is
-    /// trusted only from the implementer, for this run, with every correlator it
-    /// carries agreeing with the current audit: an `in_reply_to` must name the
-    /// audit event and a `commit_sha` must resolve to the approved commit, so a
-    /// publication tied to an earlier review of the same commit is excluded. The
-    /// last applicable result wins (a later skip or success is not overridden by
-    /// an earlier failure). An update to any other document is a target violation,
-    /// not an absent result, so the conclusion is refused rather than left pending.
+    /// The canonical writeback result for the current audit, read from the run's
+    /// own state machine and its completion report (protocol §12), never from a
+    /// structured field a journal line could assert.
+    ///
+    /// A writeback event is this run's only when it comes from the implementer,
+    /// belongs to the run, and replies to the exact accepted audit
+    /// (`in_reply_to == audit_event_id`). A bare commit match is never enough: a
+    /// commit may be audited more than once, so a publication tied to an earlier
+    /// review of the same commit is excluded. The §12 proof of a verified update
+    /// is in `completion.md`: the authorized document, an available revision and
+    /// a read-back confirmation, tied to the approved commit. A completion that
+    /// records another document is a target violation (D2); a run the harness
+    /// blocked on after approval is a failure; an absent or incomplete proof is
+    /// pending. The last correlated event wins, so a retry after a block
+    /// supersedes it.
     pub fn writeback_result(
         &self,
-        repository: &Path,
         approved_commit: Option<&str>,
         audit_event_id: Option<&str>,
     ) -> Result<WritebackResult, CanonicalError> {
-        let implementer = self.implementer();
-        let target = self.authorized_target();
+        let target = self.authorized_target().to_string();
 
-        let last = self.events.iter().rev().find(|e| {
+        match self
+            .correlated_writeback(audit_event_id)
+            .map(|e| e.kind.clone())
+        {
+            Some(kind) if kind == "OUTLINE_WRITEBACK_SKIPPED" => Ok(WritebackResult::Skipped),
+            Some(kind) if kind == "OUTLINE_UPDATED" => {
+                let proof = self.completion_proof()?;
+                Ok(self.classify_update(&target, approved_commit, proof))
+            }
+            _ => {
+                // No correlated writeback success or skip. Once an audit has been
+                // accepted, a run still in the BLOCKED state blocked at or after
+                // approval, which is a writeback failure, not a pending result.
+                if self.state.status == "BLOCKED" && audit_event_id.is_some() {
+                    Ok(WritebackResult::Failed)
+                } else {
+                    Ok(WritebackResult::None)
+                }
+            }
+        }
+    }
+
+    /// The last writeback event (`OUTLINE_UPDATED` or `OUTLINE_WRITEBACK_SKIPPED`)
+    /// from the implementer, belonging to this run, that replies to the exact
+    /// accepted audit. None when there is no current audit to correlate against.
+    fn correlated_writeback(&self, audit_event_id: Option<&str>) -> Option<&Envelope> {
+        let implementer = self.implementer()?;
+        let audit = audit_event_id?;
+        self.events.iter().rev().find(|e| {
             matches!(
                 e.kind.as_str(),
-                "OUTLINE_UPDATED" | "OUTLINE_WRITEBACK_FAILED" | "OUTLINE_WRITEBACK_SKIPPED"
-            ) && implementer.is_some()
-                && e.from.as_deref() == implementer
+                "OUTLINE_UPDATED" | "OUTLINE_WRITEBACK_SKIPPED"
+            ) && e.from.as_deref() == Some(implementer)
                 && self.belongs(e)
-                && self.writeback_correlates(e, approved_commit, audit_event_id, repository)
-        });
-
-        let Some(e) = last else {
-            return Ok(WritebackResult::None);
-        };
-        Ok(match e.kind.as_str() {
-            "OUTLINE_WRITEBACK_FAILED" => WritebackResult::Failed,
-            "OUTLINE_WRITEBACK_SKIPPED" => WritebackResult::Skipped,
-            "OUTLINE_UPDATED" => match e.document_id.as_deref() {
-                Some(doc) if doc == target => {
-                    let revision = e.revision_after.or(e.revision);
-                    let verified = e.verified.unwrap_or(false) && revision.is_some();
-                    WritebackResult::Updated {
-                        target: target.to_string(),
-                        revision,
-                        verified,
-                    }
-                }
-                // An update that names another document, or none, is not proof of
-                // the authorized target: a target violation, refused at conclusion.
-                Some(doc) => WritebackResult::WrongTarget {
-                    target: doc.to_string(),
-                },
-                None => WritebackResult::WrongTarget {
-                    target: String::new(),
-                },
-            },
-            _ => WritebackResult::None,
+                && e.in_reply_to.as_deref() == Some(audit)
         })
     }
 
-    /// Whether a writeback event correlates to the current audit without
-    /// contradiction: every correlator it carries must agree, and at least one
-    /// must be present. Absent a current audit, nothing correlates.
-    fn writeback_correlates(
+    /// The event id of the correlated writeback, so the conclusion trace binds to
+    /// the exact validated writeback source event (DD3), not merely to a commit.
+    pub fn correlated_writeback_event(&self, audit_event_id: Option<&str>) -> Option<String> {
+        self.correlated_writeback(audit_event_id)
+            .and_then(|e| e.event_id.clone())
+    }
+
+    /// Classify an `OUTLINE_UPDATED` from its §12 completion proof. A completion
+    /// that records the authorized document, the approved commit and a read-back
+    /// confirmation is a verified update; one that records only another document
+    /// is a target violation; anything else is an incomplete, pending update.
+    fn classify_update(
         &self,
-        e: &Envelope,
+        target: &str,
         approved_commit: Option<&str>,
-        audit_event_id: Option<&str>,
-        repository: &Path,
-    ) -> bool {
-        let mut any = false;
-        if let Some(reply) = e.in_reply_to.as_deref() {
-            match audit_event_id {
-                Some(audit) => {
-                    any = true;
-                    if reply != audit {
-                        return false;
-                    }
-                }
-                None => return false,
+        proof: Option<CompletionProof>,
+    ) -> WritebackResult {
+        let Some(proof) = proof else {
+            // No completion report yet: the update is recorded but not verifiable.
+            return WritebackResult::Updated {
+                target: target.to_string(),
+                revision: None,
+                verified: false,
+            };
+        };
+        if proof.records_document(target) {
+            let verified = proof.verified && approved_commit.is_some_and(|c| proof.mentions(c));
+            WritebackResult::Updated {
+                target: target.to_string(),
+                revision: proof.revision,
+                verified,
+            }
+        } else {
+            // The completion exists but does not record the authorized target:
+            // the writeback concerned another document (D2).
+            WritebackResult::WrongTarget {
+                target: proof.documents.into_iter().next().unwrap_or_default(),
             }
         }
-        if let Some(commit) = e.commit_sha.as_deref() {
-            match approved_commit {
-                Some(approved) => {
-                    any = true;
-                    if resolve_opt(repository, commit).as_deref() != Some(approved) {
-                        return false;
-                    }
-                }
-                None => return false,
-            }
-        }
-        any
+    }
+
+    /// Read and parse the run's completion report (§12), if present. It is read
+    /// through the same confined, bounded gate as every other artifact.
+    fn completion_proof(&self) -> Result<Option<CompletionProof>, CanonicalError> {
+        Ok(self
+            .confined_read_opt(Path::new("completion.md"), None)?
+            .map(|text| CompletionProof::parse(&text)))
     }
 
     /// The current approved code verdict's event id and commit, for correlating
@@ -777,6 +842,95 @@ struct Correlated {
     verdict_from: String,
     report_ref: String,
     report_sha256: String,
+}
+
+/// The §12 writeback proof read from `completion.md`: the document ids it
+/// records, an available revision, whether it states a read-back verification,
+/// and the raw text so the approved commit can be matched. Parsed leniently from
+/// the report's own prose, since the protocol fixes the content to record, not a
+/// machine schema.
+struct CompletionProof {
+    documents: Vec<String>,
+    revision: Option<u32>,
+    verified: bool,
+    raw: String,
+}
+
+impl CompletionProof {
+    fn parse(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let verified = [
+            "vérifi",
+            "verifi",
+            "lecture arrière",
+            "lecture arriere",
+            "read back",
+            "read-back",
+            "relu",
+            "relue",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        CompletionProof {
+            documents: id_tokens(text),
+            revision: first_revision(&lower),
+            verified,
+            raw: text.to_string(),
+        }
+    }
+
+    /// Whether the completion records the given document, either as an extracted
+    /// id token or as a literal substring (the id need not be UUID-shaped).
+    fn records_document(&self, doc: &str) -> bool {
+        !doc.is_empty() && (self.documents.iter().any(|d| d == doc) || self.raw.contains(doc))
+    }
+
+    /// Whether the completion names the approved commit, so a verified result is
+    /// tied to this audit's commit and not a stale one.
+    fn mentions(&self, commit: &str) -> bool {
+        !commit.is_empty() && self.raw.contains(commit)
+    }
+}
+
+/// Extract UUID-shaped id tokens from completion prose, so a target violation can
+/// name the other document when it is UUID-shaped.
+fn id_tokens(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for run in text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')) {
+        if is_uuid(run) && !out.iter().any(|x| x == run) {
+            out.push(run.to_string());
+        }
+    }
+    out
+}
+
+/// Whether `s` is a canonical 8-4-4-4-12 hex UUID.
+fn is_uuid(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    s.chars().enumerate().all(|(i, ch)| match i {
+        8 | 13 | 18 | 23 => ch == '-',
+        _ => ch.is_ascii_hexdigit(),
+    })
+}
+
+/// The first revision number after a `revision`/`révision` marker, if any.
+fn first_revision(lower: &str) -> Option<u32> {
+    for marker in ["révision", "revision"] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 /// Whether an optional field, when present, equals the expected value. A missing
@@ -875,20 +1029,28 @@ fn read_confined(
             )));
         }
     }
-    let meta = std::fs::metadata(&resolved)?;
-    if !meta.is_file() {
-        return Err(CanonicalError::Malformed(format!(
-            "artifact is not a regular file: {}",
+    // Open and read through the shared bounded reader: it inspects the opened
+    // descriptor (a FIFO, device or directory is rejected, not blocked on) and
+    // bounds the read on that same descriptor, so neither the type check nor the
+    // size bound can be defeated by a change between a stale stat and the read.
+    let bytes = match a2a_core::bounded_read::read_file_bounded(&resolved, MAX_ARTIFACT_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            return Err(CanonicalError::Malformed(format!(
+                "artifact is not a bounded regular file: {}: {e}",
+                rel.display()
+            )))
+        }
+        Err(e) => return Err(CanonicalError::Io(e)),
+    };
+    let text = String::from_utf8(bytes).map_err(|e| {
+        CanonicalError::Malformed(format!(
+            "artifact is not valid UTF-8: {}: {e}",
             rel.display()
-        )));
-    }
-    if meta.len() > MAX_ARTIFACT_BYTES {
-        return Err(CanonicalError::Malformed(format!(
-            "artifact exceeds the size bound: {}",
-            rel.display()
-        )));
-    }
-    Ok(Some(std::fs::read_to_string(&resolved)?))
+        ))
+    })?;
+    Ok(Some(text))
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(text: &str, what: &str) -> Result<T, CanonicalError> {
