@@ -468,10 +468,6 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
             out.push_str(&redacted);
             return redact_tail(&token[consumed..], out);
         }
-        UrlScan::Fragment(consumed) => {
-            out.push_str(REDACTED);
-            return redact_tail(&token[consumed..], out);
-        }
         UrlScan::LineUnsafe => {
             out.push_str(REDACTED);
             return Carry::RedactUntilLineEnd;
@@ -600,10 +596,6 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
             out.push_str(&redacted);
             return redact_tail(&value[consumed..], out);
         }
-        UrlScan::Fragment(consumed) => {
-            out.push_str(REDACTED);
-            return redact_tail(&value[consumed..], out);
-        }
         UrlScan::LineUnsafe => {
             out.push_str(REDACTED);
             return Carry::RedactUntilLineEnd;
@@ -631,8 +623,8 @@ fn emit_quoted_content(inner: &str, out: &mut String) {
             out.push_str(&inner[consumed..]);
         }
         // Inside quotes the value is already one delimited field, so an ambiguous
-        // or undelimitable credential URL is masked whole rather than split.
-        UrlScan::Fragment(_) | UrlScan::LineUnsafe => out.push_str(REDACTED),
+        // credential URL is masked whole rather than guessed.
+        UrlScan::LineUnsafe => out.push_str(REDACTED),
         UrlScan::NotCredential => {
             if is_opaque_secret(inner) {
                 out.push_str(REDACTED);
@@ -739,32 +731,31 @@ fn is_auth_scheme(token: &str) -> bool {
 /// How a value that begins with `scheme://` is treated by the free-text scanner.
 enum UrlScan {
     /// Not a credential URL at this position: either no `scheme://`, or a plain
-    /// host URL with no userinfo and a clean field boundary. The caller handles
-    /// the value by its ordinary rules.
+    /// host URL with no userinfo anywhere. The caller handles the value by its
+    /// ordinary rules.
     NotCredential,
-    /// A credential URL whose userinfo is masked and whose scheme, host and path
-    /// are kept: the rendered text and the number of input bytes it consumed.
+    /// A credential URL with a provably clean userinfo: the userinfo is masked
+    /// and the scheme, host and path are kept. The rendered text and the number
+    /// of input bytes it consumed.
     Masked(String, usize),
-    /// The boundary between the URL and the following field is ambiguous (a field
-    /// delimiter may belong to the userinfo). The first `usize` bytes are the
-    /// ambiguous fragment and are replaced by the marker as a whole; the
-    /// remainder is a clean field and is re-processed.
-    Fragment(usize),
-    /// The ambiguous fragment reaches the end of its token with no field
-    /// delimiter to bound it, so it cannot be delimited with confidence. The
-    /// caller masks it and suppresses the rest of the current line.
+    /// A credential '@' sits past the authority's earliest terminator, so the URL
+    /// boundary is ambiguous in free text and cannot be resolved safely. The
+    /// caller masks it and suppresses the rest of the current line, keeping the
+    /// other lines of the log intact and selectable.
     LineUnsafe,
 }
 
 /// Classify a token that may begin with a credential-bearing URL.
 ///
-/// A URL with a path, query, fragment or trailing whitespace has its authority
-/// bounded by a real URI terminator, so a sub-delim inside the userinfo is
-/// unambiguous and the host and path are kept. A path-less URL runs to the end of
-/// its token, so its userinfo is read only within its own field: when the field
-/// boundary is clear the fields are handled separately, when it is ambiguous the
-/// whole fragment is masked, and when the fragment cannot be bounded the line is
-/// masked. This keeps every part of a sensitive value out of the output.
+/// RFC 3986 allows a userinfo to hold sub-delims such as ',', ';', ')', '=' and
+/// a host (reg-name) to hold them too, so a `scheme://...@...` string packed with
+/// other fields is genuinely ambiguous in free text: the same bytes can be one
+/// URL (userinfo then host) or a URL followed by compact fields. Only one case is
+/// unambiguous: a userinfo '@' reachable from the scheme without crossing a field
+/// delimiter, a path/query/fragment delimiter or whitespace. There the userinfo
+/// is masked and the host and path are kept. In every other case that still holds
+/// a '@', the boundary cannot be resolved, so the rest of the line is masked
+/// rather than guessed. A token with no '@' past the scheme carries no userinfo.
 fn scan_url(value: &str) -> UrlScan {
     let Some(scheme_end) = value.find("://") else {
         return UrlScan::NotCredential;
@@ -781,71 +772,38 @@ fn scan_url(value: &str) -> UrlScan {
     let scheme = &value[..scheme_end];
     let after_scheme = scheme_end + 3;
     let rest = &value[after_scheme..];
-    // The authority ends at the first path, query or fragment delimiter, or at
-    // whitespace. A quote or an apostrophe does not end it: the apostrophe is a
-    // legal userinfo sub-delim (RFC 3986 §2.2, §3.2.1).
+    // The authority ends at the earliest of a path/query/fragment delimiter, a
+    // field delimiter, or whitespace. Taking the field delimiter too keeps the
+    // authority from reaching into a following compact field; and a '/', '?' or
+    // '#' in a later field always sits after a field delimiter, so it is never
+    // mistaken for this authority's end. A quote or an apostrophe does not end
+    // the authority: the apostrophe is a legal userinfo sub-delim.
     let path_delim = rest
         .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
         .unwrap_or(rest.len());
+    let field_delim = bare_value_end(rest);
+    let auth_end = path_delim.min(field_delim);
 
-    if path_delim < rest.len() {
-        // A real URI terminator bounds the authority, so a field delimiter within
-        // it belongs to the userinfo. The userinfo '@' is the first '@' before the
-        // terminator; the host and path are kept, bounded past the '@' by the next
-        // field delimiter so a following packed field is not consumed.
-        let Some(at) = rest[..path_delim].find('@') else {
-            return UrlScan::NotCredential;
-        };
+    // A userinfo '@' before the earliest terminator has no field delimiter in
+    // front of it, so the credential URL is unambiguous: mask the userinfo and
+    // keep the scheme, host and path (the host and path run to the next field
+    // delimiter, so a following packed field is not consumed).
+    if let Some(at) = rest[..auth_end].find('@') {
         let end = at + bare_value_end(&rest[at..]);
         return UrlScan::Masked(
             format!("{scheme}://{REDACTED}{}", &rest[at..end]),
             after_scheme + end,
         );
     }
-
-    // Path-less: the authority runs to the end of the token, so it is read within
-    // its own field. The userinfo '@' is sought only before the first field
-    // delimiter; a '@' past that delimiter does not belong to this field.
-    let field_delim = bare_value_end(rest);
-    if let Some(at) = rest[..field_delim].find('@') {
-        return UrlScan::Masked(
-            format!("{scheme}://{REDACTED}{}", &rest[at..field_delim]),
-            after_scheme + field_delim,
-        );
-    }
-    // No userinfo in this field. With no '@' later either, it is a plain host URL
-    // with a clean boundary and carries nothing to mask here.
-    if !rest[field_delim..].contains('@') {
+    // No '@' before the terminator, and none later either: a plain host URL with
+    // no credentials to mask.
+    if !rest[auth_end..].contains('@') {
         return UrlScan::NotCredential;
     }
-    // An '@' lies past the field delimiter. When the next field is a clean
-    // `key<sep>` start, the boundary is unambiguous: this URL has no credentials
-    // and the following field is masked by its own key.
-    if is_clear_field_start(&rest[field_delim..]) {
-        return UrlScan::NotCredential;
-    }
-    // Ambiguous: the field delimiter may sit inside the userinfo. Mask the whole
-    // fragment through the field that holds the '@'; if that field has no
-    // delimiter to bound it, the fragment is undelimitable and the line is masked.
-    let at = rest.find('@').unwrap_or(rest.len());
-    match rest[at..].find([',', '}', ']', ')', ';']) {
-        Some(d) => UrlScan::Fragment(after_scheme + at + d),
-        None => UrlScan::LineUnsafe,
-    }
-}
-
-/// Whether `s`, which starts at a field delimiter, is followed by a clean
-/// `key<sep>` field start: an identifier, then a `:` or `=`. Such a boundary is
-/// unambiguous, so the fields on either side are handled separately.
-fn is_clear_field_start(s: &str) -> bool {
-    let s = s
-        .strip_prefix([',', ';', ')', ']', '}'])
-        .unwrap_or(s)
-        .trim_start();
-    let key_end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-        .unwrap_or(s.len());
-    key_end > 0 && matches!(s[key_end..].chars().next(), Some(':' | '='))
+    // A '@' lies past the earliest terminator. A field delimiter before it may be
+    // part of the userinfo, or the '@' may belong to a later field, and the two
+    // cannot be told apart in free text. Mask the rest of the line conservatively.
+    UrlScan::LineUnsafe
 }
 
 /// Whether `token` is a whole opaque credential whose only `=` characters are
@@ -1333,27 +1291,22 @@ mod tests {
     }
 
     #[test]
-    fn url_userinfo_with_uri_punctuation_is_still_masked() {
-        // The password holds URI sub-delims (',' ';' ')') that are legal in
-        // userinfo. The '@' is found within the authority, so the userinfo is
-        // masked and does not survive by truncating the field scan early.
+    fn url_userinfo_with_internal_delimiters_is_masked_conservatively() {
+        // A userinfo holding a field delimiter (',' ';' ')') cannot be told apart
+        // from a URL followed by compact fields, since those characters are legal
+        // in both userinfo and host. The ambiguous fragment is masked whole rather
+        // than guessed, so no part of the credential survives.
         let bare = redact_secrets("https://alice:s3cr3t,Tok;en)v@git.example.com/repo");
-        assert!(bare.contains("https://«redacted»@git.example.com/repo"));
+        assert!(bare.contains("«redacted»"));
         assert!(!bare.contains("s3cr3t"));
         assert!(!bare.contains("Tok;en"));
+        assert!(!bare.contains("git.example.com"));
 
-        // The same inside a JSON string value under an ordinary key.
+        // The same inside a JSON string value: the whole scalar is masked.
         let in_json = redact_secrets(r#"{"endpoint":"https://u:p,a;b)c@host.example.com/x"}"#);
-        assert!(in_json.contains("\"https://«redacted»@host.example.com/x\""));
+        assert!(in_json.contains("\"endpoint\":\"«redacted»\""));
         assert!(!in_json.contains("p,a;b)c"));
-
-        // A packed field after the URL is still preserved and re-processed, with
-        // the punctuated userinfo masked.
-        let packed = redact_secrets("url=https://u:a,b;c@host.example.com/p,token=def456");
-        assert!(packed.contains("url=https://«redacted»@host.example.com/p"));
-        assert!(packed.contains("token=«redacted»"));
-        assert!(!packed.contains("a,b;c"));
-        assert!(!packed.contains("def456"));
+        assert!(!in_json.contains("host.example.com"));
     }
 
     #[test]
@@ -1380,51 +1333,43 @@ mod tests {
     }
 
     #[test]
-    fn url_redaction_separates_clear_fields_and_masks_ambiguous_ones() {
-        // Clear boundary: a path-less URL with no userinfo, followed by a
-        // sensitive field whose value itself contains an '@'. The URL keeps its
-        // host, the next field is masked by its own key, and no part of the value
-        // leaks (the case the i16 audit raised).
-        let clear = redact_secrets("url=https://host.example.com,token=user@secret.example");
-        assert!(clear.contains("url=https://host.example.com"));
-        assert!(clear.contains("token=«redacted»"));
-        assert!(!clear.contains("secret.example"));
-        assert!(!clear.contains("user@"));
+    fn url_redaction_masks_ambiguous_field_boundaries() {
+        // A path-less URL with no userinfo, followed by a sensitive field whose
+        // value contains an '@': the '@' could be a userinfo separator reachable
+        // from the scheme without crossing a path delimiter, so the boundary is
+        // ambiguous and the fragment (here the rest of the line) is masked. No
+        // part of the value leaks (the case the i16 and i17 audits raised).
+        let line = redact_secrets("url=https://host.example.com,token=user@secret.example");
+        assert!(line.contains("url=«redacted»"));
+        assert!(!line.contains("secret.example"));
+        assert!(!line.contains("user@"));
 
-        // The same with the URL standing alone before the sensitive field.
-        let clear_alone = redact_secrets("https://host.example.com,password=p@ss.example");
-        assert!(clear_alone.contains("https://host.example.com"));
-        assert!(clear_alone.contains("password=«redacted»"));
-        assert!(!clear_alone.contains("p@ss.example"));
+        // Ambiguous fragment on a line with other content: the line is masked from
+        // the fragment on, while the other lines stay intact and selectable.
+        let multi = redact_secrets("before\nfoo https://u:pa,ss@host.example.com bar\nafter");
+        assert!(multi.contains("before"));
+        assert!(multi.contains("after"));
+        assert!(multi.contains("foo «redacted»"));
+        assert!(!multi.contains("pa,ss"));
+        assert!(!multi.contains("bar"));
+        assert_eq!(multi.lines().count(), 3);
 
-        // Ambiguous boundary: a path-less URL whose userinfo itself holds a field
-        // delimiter, followed by another field. The whole ambiguous fragment is
-        // replaced by the marker; the trailing clean field is kept.
-        let ambiguous = redact_secrets("url=https://u:pa,ss@host.example.com,name=keep");
-        assert!(ambiguous.contains("url=«redacted»"));
-        assert!(ambiguous.contains("name=keep"));
-        assert!(!ambiguous.contains("pa,ss"));
-        assert!(!ambiguous.contains("host.example.com"));
+        // A '/', '?' or '#' in a following field is not taken for this authority's
+        // end: the field delimiter before it bounds the authority first, so the
+        // ambiguous credential is still masked, not emitted raw.
+        let next_field_slash = redact_secrets("https://host.example.com,p=/x@secret.example");
+        assert!(next_field_slash.contains("«redacted»"));
+        assert!(!next_field_slash.contains("secret.example"));
 
-        // Undelimitable fragment: the ambiguous userinfo runs to the end of its
-        // token with no delimiter, so the rest of that line is masked while the
-        // other lines stay intact and selectable.
-        let undelimitable =
-            redact_secrets("before\nfoo https://u:pa,ss@host.example.com bar\nafter");
-        assert!(undelimitable.contains("before"));
-        assert!(undelimitable.contains("after"));
-        assert!(undelimitable.contains("foo «redacted»"));
-        assert!(!undelimitable.contains("pa,ss"));
-        assert!(!undelimitable.contains("bar"));
-        assert_eq!(undelimitable.lines().count(), 3);
+        // A clean credential URL (userinfo with no field delimiter) still keeps its
+        // host and path; only the userinfo is masked.
+        let clean = redact_secrets("clone https://alice:s3cr3tToken@git.example.com/repo.git now");
+        assert!(clean.contains("https://«redacted»@git.example.com/repo.git"));
+        assert!(clean.contains("clone "));
+        assert!(clean.contains(" now"));
+        assert!(!clean.contains("s3cr3tToken"));
 
-        // Allowed userinfo punctuation with a path stays masked, host and path
-        // kept.
-        let punct = redact_secrets("https://u:a,b;c')@host.example.com/p");
-        assert!(punct.contains("https://«redacted»@host.example.com/p"));
-        assert!(!punct.contains("a,b;c"));
-
-        // A plain URL with neither userinfo nor a trailing '@' field is untouched.
+        // A plain URL with no userinfo and no trailing '@' is untouched.
         let plain = redact_secrets("open https://docs.example.com/guide now");
         assert_eq!(plain, "open https://docs.example.com/guide now");
     }
