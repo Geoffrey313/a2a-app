@@ -612,27 +612,13 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
     redact_tail(&value[end..], out)
 }
 
-/// Emit the content of a quoted value, applying the content checks that do not
-/// depend on the field name: a credential-bearing URL keeps its scheme, host and
-/// path but loses its userinfo, an opaque credential is masked whole, and any
-/// other content is kept verbatim.
+/// Emit the content of a quoted value. The content is run through the same
+/// redaction as any other text, so a credential URL keeps its scheme, host and
+/// path but loses its userinfo, an opaque credential is masked whole, a
+/// `key=value` secret or a credential URL embedded in the content is masked, and
+/// nothing after a recognized URL is copied out raw. Everything else is kept.
 fn emit_quoted_content(inner: &str, out: &mut String) {
-    match scan_url(inner) {
-        UrlScan::Masked(redacted, consumed) => {
-            out.push_str(&redacted);
-            out.push_str(&inner[consumed..]);
-        }
-        // Inside quotes the value is already one delimited field, so an ambiguous
-        // credential URL is masked whole rather than guessed.
-        UrlScan::LineUnsafe => out.push_str(REDACTED),
-        UrlScan::NotCredential => {
-            if is_opaque_secret(inner) {
-                out.push_str(REDACTED);
-            } else {
-                out.push_str(inner);
-            }
-        }
-    }
+    out.push_str(&redact_secrets(inner));
 }
 
 /// Re-process the remainder of a fragment left after a field has been handled,
@@ -1372,6 +1358,30 @@ mod tests {
         // A plain URL with no userinfo and no trailing '@' is untouched.
         let plain = redact_secrets("open https://docs.example.com/guide now");
         assert_eq!(plain, "open https://docs.example.com/guide now");
+    }
+
+    #[test]
+    fn a_quoted_value_redacts_its_whole_content() {
+        // After a credential URL inside a quoted value (under an ordinary key), the
+        // packed text that follows is re-processed, not copied raw, so a trailing
+        // secret is masked.
+        let after_url = redact_secrets(
+            r#"endpoint="https://u:pw@host.example.com,token=sk-abcdef0123456789ABCDEF""#,
+        );
+        assert!(after_url.contains("https://«redacted»@host.example.com"));
+        assert!(after_url.contains("token=«redacted»"));
+        assert!(!after_url.contains("sk-abcdef0123456789ABCDEF"));
+
+        // A key=value secret embedded in the text of a quoted value is masked too.
+        let embedded = redact_secrets(r#"note="env password=hunter2SuperSecret set""#);
+        assert!(embedded.contains("password=«redacted»"));
+        assert!(embedded.contains("env "));
+        assert!(embedded.contains(" set"));
+        assert!(!embedded.contains("hunter2SuperSecret"));
+
+        // Ordinary quoted prose is kept verbatim.
+        let prose = redact_secrets(r#"msg="the build is green now""#);
+        assert_eq!(prose, r#"msg="the build is green now""#);
     }
 
     #[test]
