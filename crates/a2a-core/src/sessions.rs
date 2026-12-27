@@ -705,20 +705,24 @@ fn redact_url_prefix(value: &str) -> Option<(String, usize)> {
     let after_scheme = scheme_end + 3;
     let rest_all = &value[after_scheme..];
     // The authority (userinfo, host, port) runs to the first path, query or
-    // fragment delimiter, or to a character that cannot appear in it (whitespace
-    // or a quote). The userinfo '@' is found inside the authority: userinfo may
-    // itself contain URI sub-delims such as ',', ';' or ')', so bounding the
-    // search at a field delimiter would truncate it before the '@' and leave the
-    // userinfo unmasked. An '@' only after the first path separator is excluded,
-    // since the authority ends there.
+    // fragment delimiter, or to whitespace: only '/', '?', '#' and whitespace
+    // end it. A quote or an apostrophe does not, because the apostrophe is a
+    // legal userinfo sub-delim (RFC 3986 §2.2, §3.2.1); ending the authority on
+    // it would hide the '@' and leave the userinfo unmasked. The userinfo '@' is
+    // found inside the authority: userinfo may itself hold sub-delims such as
+    // ',', ';', ')' or '\'', so bounding the search at a field delimiter would
+    // truncate it before the '@'. An '@' only after the first path separator is
+    // excluded, since the authority ends there.
     let authority_end = rest_all
-        .find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'') || c.is_whitespace())
+        .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
         .unwrap_or(rest_all.len());
     let at = rest_all[..authority_end].find('@')?;
-    // The host, port and path are bounded to the next field delimiter so packed
-    // fields that follow are not consumed; the URL extends at least through the
-    // authority, because a field delimiter before the '@' belongs to the userinfo.
-    let end = bare_value_end(rest_all).max(authority_end);
+    // The host, port and path are bounded to the next field delimiter counted
+    // *from after the '@'*, so a packed field that follows the URL is not
+    // consumed even when the URL has no path (the authority then runs to the end
+    // of the token). Starting the scan after the '@' also stops a sub-delim in
+    // the userinfo from cutting it short; the caller re-processes the remainder.
+    let end = at + bare_value_end(&rest_all[at..]);
     let redacted = format!(
         "{}://{}{}",
         &value[..scheme_end],
@@ -1234,6 +1238,29 @@ mod tests {
         assert!(packed.contains("token=«redacted»"));
         assert!(!packed.contains("a,b;c"));
         assert!(!packed.contains("def456"));
+    }
+
+    #[test]
+    fn url_userinfo_with_an_apostrophe_and_a_path_less_url_are_masked() {
+        // An apostrophe is a legal userinfo sub-delim; it must not end the
+        // authority early and leave the credential in clear.
+        let apos = redact_secrets("https://alice:s3cr3t'quote@git.example.com/repo");
+        assert!(apos.contains("https://«redacted»@git.example.com/repo"));
+        assert!(!apos.contains("s3cr3t'quote"));
+
+        // The same inside a JSON string value under an ordinary key.
+        let in_json = redact_secrets(r#"{"endpoint":"https://u:p'q@host.example.com/x"}"#);
+        assert!(in_json.contains("\"https://«redacted»@host.example.com/x\""));
+        assert!(!in_json.contains("p'q"));
+
+        // A URL with no path, followed by a packed sensitive field: the field is
+        // not absorbed into the URL. It is re-processed and masked, and the
+        // apostrophe in the userinfo is still masked.
+        let path_less = redact_secrets("url=https://u:secret'pw@host.example.com,token=def456");
+        assert!(path_less.contains("url=https://«redacted»@host.example.com"));
+        assert!(path_less.contains("token=«redacted»"));
+        assert!(!path_less.contains("secret'pw"));
+        assert!(!path_less.contains("def456"));
     }
 
     #[test]
