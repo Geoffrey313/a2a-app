@@ -87,6 +87,10 @@ struct StateRequirements {
     sha256: String,
     #[serde(default)]
     snapshot: Option<String>,
+    /// The Outline document the run froze its requirements from: the pinned
+    /// source the writeback must concern.
+    #[serde(default)]
+    document_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -109,6 +113,31 @@ struct StatePlan {
 struct StateCode {
     #[serde(default)]
     iteration: u32,
+    /// The commit the run recorded as approved, used to tie the structured
+    /// writeback result to the exact audited commit.
+    #[serde(default)]
+    approved_commit: Option<String>,
+}
+
+/// The canonical structured writeback result the harness records in `state.json`
+/// after the restricted writeback (protocol §12). It is the authoritative result
+/// the reader derives from: it names the operation, whether the pinned source was
+/// updated or preserved, the published managed document, the verification and the
+/// source revision. The reader never infers any of this from report prose.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StateWriteback {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    verified: Option<bool>,
+    /// The managed status document the harness published and read back.
+    #[serde(default)]
+    progress_document_id: Option<String>,
+    /// How the pinned requirements/source document was handled.
+    #[serde(default)]
+    requirements_action: Option<String>,
+    #[serde(default)]
+    requirements_revision: Option<u32>,
 }
 
 /// The subset of `state.json` the reader needs.
@@ -123,6 +152,9 @@ pub struct RunState {
     code: StateCode,
     #[serde(default)]
     processed_event_ids: Vec<String>,
+    /// The structured writeback result, present once the harness has written it.
+    #[serde(default)]
+    outline_writeback: Option<StateWriteback>,
 }
 
 impl RunState {
@@ -295,8 +327,9 @@ impl CanonicalRun {
     }
 
     /// Whether an envelope's user story and base commit, where present, name
-    /// this run's. A missing field is permitted (an abridged ack); a present
-    /// field that names another story or base breaks correlation (C013-01).
+    /// this run's. A missing field is permitted (an abridged journal ack); a
+    /// present field that names another story or base breaks correlation. Used
+    /// for the journal verdict, whose decisive copy is the immutable report.
     fn decision_scope_ok(&self, e: &Envelope) -> bool {
         e.user_story
             .as_deref()
@@ -304,6 +337,18 @@ impl CanonicalRun {
             && match (e.base_sha.as_deref(), self.state.git.base_sha.as_deref()) {
                 (Some(ev), Some(st)) => ev == st,
                 _ => true,
+            }
+    }
+
+    /// Whether an envelope carries the full decision context this run requires:
+    /// the user story and the base commit, both present and this run's. Applied
+    /// to the authoritative request and the immutable report (protocol §5), so an
+    /// approval proves which story and base were reviewed (C013-01).
+    fn decision_context_required(&self, e: &Envelope) -> bool {
+        e.user_story.as_deref() == Some(self.launcher.user_story.as_str())
+            && match (e.base_sha.as_deref(), self.state.git.base_sha.as_deref()) {
+                (Some(ev), Some(st)) => ev == st,
+                _ => false,
             }
     }
 
@@ -428,14 +473,11 @@ impl CanonicalRun {
                 if let Some(body) = self.confined_read_opt(Path::new(artifact), None)? {
                     let hash = content_hash(&body);
                     report_ref = artifact.to_string();
-                    // The submission is verified only when the report's bytes
-                    // match the digest the request committed to. A request that
-                    // carries no digest is verified by the report's existence for
-                    // the exact submission; a present, divergent digest is not.
-                    submission_verified = req
-                        .artifact_sha256
-                        .as_deref()
-                        .is_none_or(|committed| committed == hash);
+                    // The submission is verified only when the request committed
+                    // to a report digest and the report's bytes match it. A
+                    // request without a digest leaves the report unattested, so it
+                    // is not presented as verified (C013-05).
+                    submission_verified = req.artifact_sha256.as_deref() == Some(hash.as_str());
                     report_sha256 = hash;
                 }
             }
@@ -506,6 +548,7 @@ impl CanonicalRun {
                     commit: current_commit.to_string(),
                     approved,
                     auditor: c.verdict_from,
+                    request_event_id: c.request_event_id,
                     report_ref: c.report_ref,
                     report_sha256: c.report_sha256,
                 }));
@@ -534,16 +577,16 @@ impl CanonicalRun {
             let Some(request) = self.request_for(verdict) else {
                 continue;
             };
-            // The reply must be the matching request type, addressed to the
-            // assigned auditor when the field is present.
+            // The reply must be the matching request type. The authoritative
+            // request carries the full decision context (protocol §5): it is
+            // addressed to the assigned auditor, and names this run's user story,
+            // base commit and plan revision. These are required, not merely
+            // non-contradictory, so an approval always proves which story, base
+            // and plan revision were reviewed (C013-01).
             if request.kind != request_kind {
                 continue;
             }
-            if request
-                .to
-                .as_deref()
-                .is_some_and(|to| Some(to) != self.auditor())
-            {
+            if request.to.as_deref() != self.auditor() {
                 continue;
             }
             // The verdict is addressed to the implementer: a present recipient
@@ -555,9 +598,7 @@ impl CanonicalRun {
             {
                 continue;
             }
-            // The user story and base commit the request names, when present,
-            // must be this run's (protocol §5 carries both in the request).
-            if !self.decision_scope_ok(request) {
+            if !self.decision_context_required(request) {
                 continue;
             }
             // The request pins the chain (and, for code, the submission).
@@ -566,10 +607,7 @@ impl CanonicalRun {
             {
                 continue;
             }
-            if request
-                .plan_revision
-                .is_some_and(|r| r != chain.plan_revision)
-            {
+            if request.plan_revision != Some(chain.plan_revision) {
                 continue;
             }
             if let Some(want) = want_commit {
@@ -603,13 +641,12 @@ impl CanonicalRun {
             {
                 continue;
             }
-            // The report envelope is addressed to the implementer and names this
-            // run's story and base, like the verdict it reproduces.
-            if embedded
-                .to
-                .as_deref()
-                .is_some_and(|to| Some(to) != self.implementer())
-                || !self.decision_scope_ok(&embedded)
+            // The report reproduces the full decision: it is addressed to the
+            // implementer and carries this run's story and base, required, so the
+            // immutable copy that completes an abridged journal ack is itself
+            // complete (C013-01).
+            if embedded.to.as_deref() != self.implementer()
+                || !self.decision_context_required(&embedded)
             {
                 continue;
             }
@@ -670,6 +707,7 @@ impl CanonicalRun {
             return Ok(Some(Correlated {
                 verdict_event_id: verdict.event_id.clone().unwrap_or_default(),
                 verdict_from: verdict.from.clone().unwrap_or_default(),
+                request_event_id: request.event_id.clone().unwrap_or_default(),
                 report_ref,
                 report_sha256: content_hash(&report_body),
             }));
@@ -677,36 +715,39 @@ impl CanonicalRun {
         Ok(None)
     }
 
-    /// The canonical writeback result for the current audit, read from the run's
-    /// own state machine and its completion report (protocol §12), never from a
-    /// structured field a journal line could assert.
+    /// The canonical writeback result for the current audit, derived from the
+    /// run's own state machine and the structured `outline_writeback` result in
+    /// `state.json` (protocol §12), never inferred from report prose.
     ///
     /// A writeback event is this run's only when it comes from the implementer,
     /// belongs to the run, and replies to the exact accepted audit
     /// (`in_reply_to == audit_event_id`). A bare commit match is never enough: a
     /// commit may be audited more than once, so a publication tied to an earlier
-    /// review of the same commit is excluded. The §12 proof of a verified update
-    /// is in `completion.md`: the authorized document, an available revision and
-    /// a read-back confirmation, tied to the approved commit. A completion that
-    /// records another document is a target violation (D2); a run the harness
-    /// blocked on after approval is a failure; an absent or incomplete proof is
-    /// pending. The last correlated event wins, so a retry after a block
-    /// supersedes it.
+    /// review of the same commit is excluded. The structured result then decides
+    /// the outcome, linking the operation, the document actually published and
+    /// verified, the source revision and the approved commit:
+    ///
+    /// - The authorized target is the run's pinned source document. A run whose
+    ///   frozen source is not that document is a target violation (D2).
+    /// - A verified update needs `action == UPDATED`, `verified == true`, the
+    ///   structured result tied to the approved commit, and a concrete published
+    ///   document: the source itself (`requirements_action == UPDATED`) or a
+    ///   managed child (`progress_document_id`). A preserved source alone
+    ///   (`SOURCE_UNCHANGED`) with no published document is not a verified update.
+    /// - A run blocked after approval is a failure; anything else is pending. The
+    ///   last correlated event wins, so a retry after a block supersedes it.
     pub fn writeback_result(
         &self,
         approved_commit: Option<&str>,
         audit_event_id: Option<&str>,
     ) -> Result<WritebackResult, CanonicalError> {
-        let target = self.authorized_target().to_string();
-
         match self
             .correlated_writeback(audit_event_id)
             .map(|e| e.kind.clone())
         {
             Some(kind) if kind == "OUTLINE_WRITEBACK_SKIPPED" => Ok(WritebackResult::Skipped),
             Some(kind) if kind == "OUTLINE_UPDATED" => {
-                let proof = self.completion_proof()?;
-                Ok(self.classify_update(&target, approved_commit, proof))
+                Ok(self.classify_structured_writeback(approved_commit))
             }
             _ => {
                 // No correlated writeback success or skip. Once an audit has been
@@ -718,6 +759,53 @@ impl CanonicalRun {
                     Ok(WritebackResult::None)
                 }
             }
+        }
+    }
+
+    /// Classify a correlated `OUTLINE_UPDATED` from the structured writeback
+    /// result in `state.json`, distinguishing a preserved source from a published
+    /// document and the authorized document from an id merely cited.
+    fn classify_structured_writeback(&self, approved_commit: Option<&str>) -> WritebackResult {
+        let target = self.authorized_target();
+
+        // The authorized target must be the document this run froze its source
+        // from; otherwise the run concerns another document (D2).
+        if let Some(source) = self.state.requirements.document_id.as_deref() {
+            if source != target {
+                return WritebackResult::WrongTarget {
+                    target: source.to_string(),
+                };
+            }
+        }
+
+        let Some(wb) = self.state.outline_writeback.as_ref() else {
+            // The event is present but the harness has not recorded the
+            // structured result yet: the update is not verifiable.
+            return WritebackResult::Updated {
+                target: target.to_string(),
+                revision: None,
+                verified: false,
+            };
+        };
+
+        let commit_tied = match (self.state.code.approved_commit.as_deref(), approved_commit) {
+            (Some(recorded), Some(approved)) => recorded == approved,
+            _ => false,
+        };
+        let source_published = wb.requirements_action.as_deref() == Some("UPDATED");
+        let child_published = wb
+            .progress_document_id
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty());
+        let verified = wb.action.as_deref() == Some("UPDATED")
+            && wb.verified == Some(true)
+            && commit_tied
+            && (source_published || child_published);
+
+        WritebackResult::Updated {
+            target: target.to_string(),
+            revision: wb.requirements_revision,
+            verified,
         }
     }
 
@@ -742,48 +830,6 @@ impl CanonicalRun {
     pub fn correlated_writeback_event(&self, audit_event_id: Option<&str>) -> Option<String> {
         self.correlated_writeback(audit_event_id)
             .and_then(|e| e.event_id.clone())
-    }
-
-    /// Classify an `OUTLINE_UPDATED` from its §12 completion proof. A completion
-    /// that records the authorized document, the approved commit and a read-back
-    /// confirmation is a verified update; one that records only another document
-    /// is a target violation; anything else is an incomplete, pending update.
-    fn classify_update(
-        &self,
-        target: &str,
-        approved_commit: Option<&str>,
-        proof: Option<CompletionProof>,
-    ) -> WritebackResult {
-        let Some(proof) = proof else {
-            // No completion report yet: the update is recorded but not verifiable.
-            return WritebackResult::Updated {
-                target: target.to_string(),
-                revision: None,
-                verified: false,
-            };
-        };
-        if proof.records_document(target) {
-            let verified = proof.verified && approved_commit.is_some_and(|c| proof.mentions(c));
-            WritebackResult::Updated {
-                target: target.to_string(),
-                revision: proof.revision,
-                verified,
-            }
-        } else {
-            // The completion exists but does not record the authorized target:
-            // the writeback concerned another document (D2).
-            WritebackResult::WrongTarget {
-                target: proof.documents.into_iter().next().unwrap_or_default(),
-            }
-        }
-    }
-
-    /// Read and parse the run's completion report (§12), if present. It is read
-    /// through the same confined, bounded gate as every other artifact.
-    fn completion_proof(&self) -> Result<Option<CompletionProof>, CanonicalError> {
-        Ok(self
-            .confined_read_opt(Path::new("completion.md"), None)?
-            .map(|text| CompletionProof::parse(&text)))
     }
 
     /// The current approved code verdict's event id and commit, for correlating
@@ -840,97 +886,9 @@ impl CanonicalRun {
 struct Correlated {
     verdict_event_id: String,
     verdict_from: String,
+    request_event_id: String,
     report_ref: String,
     report_sha256: String,
-}
-
-/// The §12 writeback proof read from `completion.md`: the document ids it
-/// records, an available revision, whether it states a read-back verification,
-/// and the raw text so the approved commit can be matched. Parsed leniently from
-/// the report's own prose, since the protocol fixes the content to record, not a
-/// machine schema.
-struct CompletionProof {
-    documents: Vec<String>,
-    revision: Option<u32>,
-    verified: bool,
-    raw: String,
-}
-
-impl CompletionProof {
-    fn parse(text: &str) -> Self {
-        let lower = text.to_lowercase();
-        let verified = [
-            "vérifi",
-            "verifi",
-            "lecture arrière",
-            "lecture arriere",
-            "read back",
-            "read-back",
-            "relu",
-            "relue",
-        ]
-        .iter()
-        .any(|k| lower.contains(k));
-        CompletionProof {
-            documents: id_tokens(text),
-            revision: first_revision(&lower),
-            verified,
-            raw: text.to_string(),
-        }
-    }
-
-    /// Whether the completion records the given document, either as an extracted
-    /// id token or as a literal substring (the id need not be UUID-shaped).
-    fn records_document(&self, doc: &str) -> bool {
-        !doc.is_empty() && (self.documents.iter().any(|d| d == doc) || self.raw.contains(doc))
-    }
-
-    /// Whether the completion names the approved commit, so a verified result is
-    /// tied to this audit's commit and not a stale one.
-    fn mentions(&self, commit: &str) -> bool {
-        !commit.is_empty() && self.raw.contains(commit)
-    }
-}
-
-/// Extract UUID-shaped id tokens from completion prose, so a target violation can
-/// name the other document when it is UUID-shaped.
-fn id_tokens(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for run in text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-')) {
-        if is_uuid(run) && !out.iter().any(|x| x == run) {
-            out.push(run.to_string());
-        }
-    }
-    out
-}
-
-/// Whether `s` is a canonical 8-4-4-4-12 hex UUID.
-fn is_uuid(s: &str) -> bool {
-    if s.len() != 36 {
-        return false;
-    }
-    s.chars().enumerate().all(|(i, ch)| match i {
-        8 | 13 | 18 | 23 => ch == '-',
-        _ => ch.is_ascii_hexdigit(),
-    })
-}
-
-/// The first revision number after a `revision`/`révision` marker, if any.
-fn first_revision(lower: &str) -> Option<u32> {
-    for marker in ["révision", "revision"] {
-        if let Some(pos) = lower.find(marker) {
-            let rest = &lower[pos + marker.len()..];
-            let digits: String = rest
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(n) = digits.parse::<u32>() {
-                return Some(n);
-            }
-        }
-    }
-    None
 }
 
 /// Whether an optional field, when present, equals the expected value. A missing

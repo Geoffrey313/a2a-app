@@ -75,6 +75,15 @@ struct ConclusionsData {
     conclusions: Vec<ConclusionRecord>,
 }
 
+/// The result of an atomic attach: the flow was bound (or re-bound to the same
+/// run), or the bind was refused because the flow is already bound to a
+/// different canonical run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachOutcome {
+    Bound,
+    Conflict,
+}
+
 /// Why a review store operation failed.
 #[derive(Debug)]
 pub enum StoreError {
@@ -134,9 +143,23 @@ impl ReviewStore {
             .cloned()
     }
 
-    /// Record or replace an attachment.
-    pub fn put_attachment(&self, attachment: Attachment) -> Result<(), StoreError> {
+    /// Bind an application flow to a canonical run, comparing and inserting under
+    /// a single lock so concurrent binds cannot race. Re-binding to the **same**
+    /// canonical run refreshes the record (idempotent replay); binding to a
+    /// **different** canonical run while one is already recorded is refused with
+    /// `Conflict` and writes nothing, so two concurrent binds to distinct runs
+    /// can never both succeed and strand a conclusion on a changed attachment.
+    pub fn attach(&self, attachment: Attachment) -> Result<AttachOutcome, StoreError> {
         let mut data = self.attachments.lock().expect("attachments mutex poisoned");
+        if let Some(existing) = data
+            .attachments
+            .iter()
+            .find(|a| a.app_run_id == attachment.app_run_id)
+        {
+            if existing.canonical_run_id != attachment.canonical_run_id {
+                return Ok(AttachOutcome::Conflict);
+            }
+        }
         let mut candidate = data.clone();
         candidate
             .attachments
@@ -144,7 +167,7 @@ impl ReviewStore {
         candidate.attachments.push(attachment);
         persist(&self.attachments_path, &candidate).map_err(StoreError::Io)?;
         *data = candidate;
-        Ok(())
+        Ok(AttachOutcome::Bound)
     }
 
     /// The conclusion trace for an application flow, if any.
@@ -257,11 +280,34 @@ mod tests {
     fn attachment_round_trips_on_reload() {
         let dir = tempdir();
         let store = ReviewStore::open(&dir).unwrap();
-        store.put_attachment(attachment("app-1")).unwrap();
+        assert_eq!(
+            store.attach(attachment("app-1")).unwrap(),
+            AttachOutcome::Bound
+        );
         let reopened = ReviewStore::open(&dir).unwrap();
         assert_eq!(
             reopened.attachment("app-1").unwrap().outline_document_id,
             "doc-1"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn attaching_to_a_different_run_is_refused_without_writing() {
+        let dir = tempdir();
+        let store = ReviewStore::open(&dir).unwrap();
+        store.attach(attachment("app-1")).unwrap();
+        // A second attach for the same flow but a different canonical run is a
+        // conflict and leaves the existing binding untouched.
+        let mut other = attachment("app-1");
+        other.canonical_run_id = "run-y".into();
+        other.run_directory = "/runs/y".into();
+        assert_eq!(store.attach(other).unwrap(), AttachOutcome::Conflict);
+        assert_eq!(store.attachment("app-1").unwrap().canonical_run_id, "run-x");
+        // Re-binding to the same run refreshes idempotently.
+        assert_eq!(
+            store.attach(attachment("app-1")).unwrap(),
+            AttachOutcome::Bound
         );
         std::fs::remove_dir_all(&dir).ok();
     }

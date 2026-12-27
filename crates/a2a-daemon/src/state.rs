@@ -1039,22 +1039,15 @@ impl AppState {
         run.cycle_inputs(repo)?;
 
         // Re-pointing a flow at a different canonical run is refused, not silently
-        // swapped: it would mean two durable effects (drop the old trace, write
-        // the new attachment), and a failure between them could leave an
-        // attachment without its trace. Rebinding is a human recovery action.
-        // Re-attaching to the same canonical run is idempotent and safe; a stale
-        // conclusion from a superseded chain is already hidden by the trace guard
-        // in `flow_cycle`, not by mutating the store here.
-        if let Some(previous) = self.inner.reviews.attachment(app_run_id) {
-            if previous.canonical_run_id != canonical_run_id {
-                return Err(ReviewError::AttachMismatch(
-                    "the flow is already attached to a different canonical run".into(),
-                ));
-            }
-        }
-        self.inner
+        // swapped. The store compares and inserts under one lock, so the decision
+        // and the write cannot be split by a concurrent bind: two concurrent
+        // binds to distinct runs can never both succeed and strand a conclusion
+        // on a changed attachment. Re-binding to the same run is idempotent;
+        // rebinding to another is a human recovery action.
+        let outcome = self
+            .inner
             .reviews
-            .put_attachment(Attachment {
+            .attach(Attachment {
                 app_run_id: app_run_id.to_string(),
                 run_directory: root.to_string_lossy().into_owned(),
                 canonical_run_id,
@@ -1062,6 +1055,11 @@ impl AppState {
                 attached_at_ms: now_ms(),
             })
             .map_err(persist_error)?;
+        if outcome == crate::review_store::AttachOutcome::Conflict {
+            return Err(ReviewError::AttachMismatch(
+                "the flow is already attached to a different canonical run".into(),
+            ));
+        }
         self.flow_cycle(app_run_id)
     }
 
@@ -2556,13 +2554,14 @@ mod review_tests {
         plan_body: String,
         writeback_enabled: bool,
         writeback: WbEvent,
-        /// The document id the §12 completion report records as updated.
-        completion_doc: String,
-        /// Whether the completion report states a read-back verification.
-        completion_verified: bool,
-        /// Whether a completion report is written at all (an update without one
-        /// is an incomplete, pending proof).
-        include_completion: bool,
+        /// The Outline document the run froze its source from (the authorized
+        /// target). A different id models a writeback to an unauthorized target.
+        requirements_doc: String,
+        /// Whether the structured writeback result reports a verified publication.
+        writeback_verified: bool,
+        /// Whether the structured `outline_writeback` result is present at all (an
+        /// update event without it is an incomplete, pending proof).
+        include_writeback_struct: bool,
     }
 
     impl Fixture {
@@ -2582,9 +2581,9 @@ mod review_tests {
                 plan_body: PLAN_BODY.into(),
                 writeback_enabled: true,
                 writeback: WbEvent::Updated,
-                completion_doc: DOC.into(),
-                completion_verified: true,
-                include_completion: true,
+                requirements_doc: DOC.into(),
+                writeback_verified: true,
+                include_writeback_struct: true,
             }
         }
 
@@ -2625,17 +2624,38 @@ mod review_tests {
             if self.include_code_approved {
                 processed.push("evt-code");
             }
+            // The structured writeback result the harness records (§12), present
+            // only for a verified/attempted update with the structure written.
+            let outline_writeback =
+                if matches!(self.writeback, WbEvent::Updated) && self.include_writeback_struct {
+                    serde_json::json!({
+                        "action": "UPDATED",
+                        "verified": self.writeback_verified,
+                        "requirements_action": "UPDATED",
+                        "requirements_revision": 8,
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
             let state = serde_json::json!({
                 "status": self.status,
-                "requirements": { "sha256": req_sha, "snapshot": "requirements.md" },
-                "git": { "base_sha": null, "submitted_sha": self.commit_rev },
+                "requirements": {
+                    "sha256": req_sha,
+                    "snapshot": "requirements.md",
+                    "document_id": self.requirements_doc,
+                },
+                "git": { "base_sha": self.commit_rev, "submitted_sha": self.commit_rev },
                 "plan": {
                     "revision": 5,
                     "sha256": plan_sha,
                     "approved_sha256": if self.plan_approved { Some(plan_sha.clone()) } else { None },
                 },
-                "code": { "iteration": 1 },
+                "code": {
+                    "iteration": 1,
+                    "approved_commit": if self.include_code_approved { Some(self.commit_rev.clone()) } else { None },
+                },
                 "processed_event_ids": processed,
+                "outline_writeback": outline_writeback,
             });
             std::fs::write(
                 dir.join("state.json"),
@@ -2648,6 +2668,7 @@ mod review_tests {
                 serde_json::json!({
                     "event_id": "evt-plan-req", "type": "PLAN_REVIEW_REQUEST",
                     "run_id": self.run_id.as_str(), "from": IMPL, "to": self.auditor,
+                    "user_story": "A2A-US-013", "base_sha": self.commit_rev,
                     "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
                 }),
                 serde_json::json!({
@@ -2675,7 +2696,7 @@ mod review_tests {
                 events.push(serde_json::json!({
                     "event_id": "evt-code-req", "type": "CODE_REVIEW_REQUEST",
                     "run_id": self.run_id.as_str(), "from": IMPL, "to": self.auditor,
-                    "user_story": "A2A-US-013",
+                    "user_story": "A2A-US-013", "base_sha": self.commit_rev,
                     "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
                     "iteration": 1, "commit_sha": self.commit_rev, "artifact": "implementation.md",
                     "artifact_sha256": impl_sha,
@@ -2701,43 +2722,18 @@ mod review_tests {
             }
 
             // The writeback event is bare and correlates to the accepted audit by
-            // in_reply_to; the §12 proof is written to completion.md.
+            // in_reply_to; the structured result lives in state.json (§12).
             match &self.writeback {
-                WbEvent::Updated => {
-                    events.push(serde_json::json!({
-                        "event_id": "evt-wb", "type": "OUTLINE_UPDATED",
-                        "run_id": self.run_id.as_str(), "from": IMPL,
-                        "in_reply_to": "evt-code", "internal": true,
-                    }));
-                    if self.include_completion {
-                        let verify = if self.completion_verified {
-                            "lecture arrière confirmée (vérifié)"
-                        } else {
-                            "publication enregistrée"
-                        };
-                        let completion = format!(
-                            "# Complétion\n\n## Writeback Outline (restreint)\n\n\
-                             - Document épinglé `{}` : UPDATED, révision 8 ; {}.\n\
-                             - Commit approuvé `{}`.\n",
-                            self.completion_doc, verify, self.commit_rev,
-                        );
-                        std::fs::write(dir.join("completion.md"), completion).unwrap();
-                    }
-                }
-                WbEvent::Skipped => {
-                    events.push(serde_json::json!({
-                        "event_id": "evt-wb", "type": "OUTLINE_WRITEBACK_SKIPPED",
-                        "run_id": self.run_id.as_str(), "from": IMPL,
-                        "in_reply_to": "evt-code", "internal": true,
-                    }));
-                    if self.include_completion {
-                        std::fs::write(
-                            dir.join("completion.md"),
-                            "# Complétion\n\nwriteback: skipped (read-only configuration)\n",
-                        )
-                        .unwrap();
-                    }
-                }
+                WbEvent::Updated => events.push(serde_json::json!({
+                    "event_id": "evt-wb", "type": "OUTLINE_UPDATED",
+                    "run_id": self.run_id.as_str(), "from": IMPL,
+                    "in_reply_to": "evt-code", "internal": true,
+                })),
+                WbEvent::Skipped => events.push(serde_json::json!({
+                    "event_id": "evt-wb", "type": "OUTLINE_WRITEBACK_SKIPPED",
+                    "run_id": self.run_id.as_str(), "from": IMPL,
+                    "in_reply_to": "evt-code", "internal": true,
+                })),
                 WbEvent::None => {}
             }
             let mut jsonl = String::new();
@@ -2756,8 +2752,9 @@ mod review_tests {
         fn write_report(&self, spec: ReportSpec) {
             let mut envelope = serde_json::json!({
                 "event_id": spec.event_id, "type": spec.kind,
-                "run_id": self.run_id.as_str(),
+                "run_id": self.run_id.as_str(), "user_story": "A2A-US-013",
                 "from": spec.from, "to": IMPL, "in_reply_to": spec.reply,
+                "base_sha": self.commit_rev,
                 "requirements_sha256": spec.req_sha, "plan_revision": 5,
                 "plan_sha256": spec.plan_sha, "artifact": spec.rel,
             });
@@ -3079,10 +3076,10 @@ mod review_tests {
     async fn a_writeback_to_another_document_is_refused_as_unauthorized() {
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);
-        // The §12 completion records an update to a different document than the
-        // pinned one, so the writeback did not cover the authorized target.
+        // The run's frozen source document is not the authorized target, so the
+        // writeback concerns another document and is refused (D2).
         let mut fx = Fixture::complete(&repo, &body);
-        fx.completion_doc = "11111111-1111-1111-1111-111111111111".into();
+        fx.requirements_doc = "11111111-1111-1111-1111-111111111111".into();
         fx.write(&dir, &repo);
         app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
         // The cycle shows the target violation, and concluding on the authorized
@@ -3182,14 +3179,16 @@ mod review_tests {
         app.conclude_flow(&run_id, "doc-013").expect("concluded");
         assert!(app.flow_cycle(&run_id).unwrap().concluded);
 
-        // The canonical writeback result later changes: the §12 completion loses
-        // its read-back confirmation, so the update is no longer verified. The
+        // The canonical writeback result later changes: the structured result
+        // loses its verification, so the update is no longer verified. The
         // recorded trace no longer matches, so the run is no longer shown as
         // concluded even though the trace still exists.
+        let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        let mut state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        state["outline_writeback"]["verified"] = serde_json::Value::Bool(false);
         std::fs::write(
-            dir.join("completion.md"),
-            "# Complétion\n\n## Writeback Outline (restreint)\n\n\
-             - Document épinglé `doc-013` : publication enregistrée, en attente de relecture.\n",
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
         )
         .unwrap();
         let view = app.flow_cycle(&run_id).unwrap();

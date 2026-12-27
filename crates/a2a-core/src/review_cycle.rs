@@ -107,6 +107,8 @@ pub struct ImplFacts {
 
 /// An independent code-review verdict: the chain and commit it reviewed, the
 /// assigned auditor who emitted it, and the immutable report it is backed by.
+/// `request_event_id` is the implementer's code-review request this verdict
+/// replied to, so the approval and the shown submission are tied to one request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditFacts {
     pub chain: ChainKey,
@@ -114,6 +116,7 @@ pub struct AuditFacts {
     pub commit: String,
     pub approved: bool,
     pub auditor: String,
+    pub request_event_id: String,
     pub report_ref: String,
     pub report_sha256: String,
 }
@@ -318,6 +321,11 @@ impl ReviewCycle {
                 && &a.chain == chain
                 && a.commit == implementation.commit
                 && a.iteration == implementation.iteration
+                // The approval must reply to the exact request that carries the
+                // shown submission proof, so the report displayed in the
+                // Implementation phase is the one the auditor approved.
+                && !a.request_event_id.trim().is_empty()
+                && a.request_event_id == implementation.request_event_id
                 && !a.auditor.trim().is_empty()
         })
     }
@@ -485,6 +493,7 @@ mod tests {
                 commit: "c0ffee".into(),
                 approved: true,
                 auditor: "a2a-us-013-codex".into(),
+                request_event_id: "evt-code-req".into(),
                 report_ref: "audits/code-i1.md".into(),
                 report_sha256: "deadbeef".into(),
             }),
@@ -572,6 +581,7 @@ mod tests {
                 commit: "c0ffee".into(),
                 approved: true,
                 auditor: "a2a-us-013-codex".into(),
+                request_event_id: "evt-code-req-old".into(),
                 report_ref: "audits/code-i1.md".into(),
                 report_sha256: "deadbeef".into(),
             }),
@@ -609,6 +619,17 @@ mod tests {
         );
         let err = cycle.conclusion().unwrap_err();
         assert!(err.contains(&ConclusionBlock::NoCurrentImplementation));
+        assert!(err.contains(&ConclusionBlock::NoIndependentApproval));
+    }
+
+    #[test]
+    fn an_approval_of_a_different_request_does_not_conclude() {
+        // The approval replies to a request other than the one carrying the shown
+        // submission proof. Even on the same chain, commit and iteration, it does
+        // not approve this submission.
+        let mut inputs = ready_inputs();
+        inputs.audit.as_mut().unwrap().request_event_id = "evt-other-request".into();
+        let err = ReviewCycle::from_inputs(inputs).conclusion().unwrap_err();
         assert!(err.contains(&ConclusionBlock::NoIndependentApproval));
     }
 
