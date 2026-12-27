@@ -169,6 +169,8 @@ function previewPreflight(request: FlowLaunchRequest): PreflightView {
     ok: failures.length === 0,
     failures,
     resolved_source: {
+      project_id: request.project_id,
+      repository: project?.repository ?? '',
       provider_id: null,
       locator: request.spec_source,
       spec_sha256: `preview-${request.spec_source}`,
@@ -1044,6 +1046,27 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     case 'flow_launch': {
       const request = args?.request as FlowLaunchRequest;
       const preflight = previewPreflight(request);
+      // A launch must carry the confirmation a dry run captured, and it must
+      // still match the current resolution, like the daemon.
+      const prepared = request.prepared_source ?? null;
+      const current = preflight.resolved_source;
+      const drifted =
+        !prepared ||
+        prepared.spec_sha256 !== current.spec_sha256 ||
+        prepared.base_sha !== current.base_sha ||
+        prepared.locator !== current.locator;
+      if (drifted) {
+        preflight.ok = false;
+        preflight.failures = [
+          ...preflight.failures,
+          {
+            code: 'source_changed',
+            message: prepared
+              ? 'The source changed since the dry run; run a dry run again.'
+              : 'The launch was not prepared; run a dry run first.',
+          },
+        ];
+      }
       if (!preflight.ok) {
         const outcome: LaunchOutcome = { launched: false, run: null, preflight };
         return Promise.resolve(outcome as unknown as T);

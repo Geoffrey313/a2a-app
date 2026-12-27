@@ -68,6 +68,7 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
   // Step 2: workflow and topology.
   const [workflowId, setWorkflowId] = useState('');
   const [detail, setDetail] = useState<WorkflowDetail | null>(null);
+  const [revision, setRevision] = useState(0);
   const [reviewMode, setReviewMode] = useState<ReviewMode>('single');
   const [decomposition, setDecomposition] = useState<Decomposition>('us');
 
@@ -118,6 +119,7 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
           return;
         }
         setDetail(d);
+        setRevision(d.revision);
         setReviewMode(d.review_mode === 'multi' ? 'multi' : 'single');
         setDecomposition(d.decomposition === 'tickets' ? 'tickets' : 'us');
       })
@@ -140,8 +142,8 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     if (!detail) {
       return '';
     }
-    return detail.versions.find((v) => v.revision === detail.revision)?.manifest_sha256 ?? '';
-  }, [detail]);
+    return detail.versions.find((v) => v.revision === revision)?.manifest_sha256 ?? '';
+  }, [detail, revision]);
 
   const requiredRoles = useMemo(() => effectiveRoles(reviewMode), [reviewMode]);
 
@@ -159,7 +161,7 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
       decomposition,
       host_id: hostId,
       template_id: workflowId,
-      template_revision: detail?.revision ?? 0,
+      template_revision: revision,
       manifest_sha256: manifestSha,
       roles: picked,
       tracker: tracker.trim() === '' ? null : tracker.trim(),
@@ -174,11 +176,21 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     decomposition,
     hostId,
     workflowId,
-    detail,
+    revision,
     manifestSha,
     tracker,
     writeback,
   ]);
+
+  // Every launch field feeds this signature. Any edit after a dry run changes
+  // it, which invalidates the captured confirmation so Start cannot reuse a
+  // stale resolution.
+  const requestSignature = useMemo(() => JSON.stringify(buildRequest()), [buildRequest]);
+
+  useEffect(() => {
+    setDryRun(null);
+    setOutcome(null);
+  }, [requestSignature]);
 
   const runDryRun = useCallback(async () => {
     setBusy(true);
@@ -193,12 +205,18 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     }
   }, [buildRequest]);
 
+  // Start launches only the draft a passing dry run confirmed; the captured
+  // resolution travels as prepared_source so the daemon compares it.
   const start = useCallback(async () => {
+    if (!dryRun?.ok) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const session = await openFlowSession();
-      const result = await flowLaunch(session.session_id, buildRequest());
+      const request = { ...buildRequest(), prepared_source: dryRun.resolved_source };
+      const result = await flowLaunch(session.session_id, request);
       setOutcome(result);
       if (result.launched) {
         onLaunched?.();
@@ -208,7 +226,7 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
     } finally {
       setBusy(false);
     }
-  }, [buildRequest, onLaunched]);
+  }, [buildRequest, dryRun, onLaunched]);
 
   const canLeaveStep = (index: number): boolean => {
     if (index === 0) {
@@ -307,9 +325,17 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                 onChange={(e) => setWorkflowId(e.target.value)}
               />
               {detail && (
-                <p className={styles.muted}>
-                  <Badge tone="neutral">v{detail.revision}</Badge> pinned
-                </p>
+                <Select
+                  label="Revision"
+                  options={detail.versions
+                    .map((v) => ({
+                      value: String(v.revision),
+                      label: v.revision === detail.revision ? `v${v.revision} (latest)` : `v${v.revision}`,
+                    }))
+                    .reverse()}
+                  value={String(revision)}
+                  onChange={(e) => setRevision(Number(e.target.value))}
+                />
               )}
               <Select
                 label="Review mode"
@@ -377,7 +403,7 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                 <dd className={styles.mono}>{specSource}</dd>
                 <dt>Workflow</dt>
                 <dd className={styles.mono}>
-                  {workflowId} v{detail?.revision ?? '-'}
+                  {workflowId} v{revision || '-'}
                 </dd>
                 <dt>Topology</dt>
                 <dd>
@@ -391,16 +417,34 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                 </dd>
                 <dt>Writeback</dt>
                 <dd>{writeback ? 'on' : 'off'}</dd>
+                {dryRun?.resolved_source && (
+                  <>
+                    <dt>Resolved source</dt>
+                    <dd className={styles.mono}>{dryRun.resolved_source.locator}</dd>
+                    <dt>Base</dt>
+                    <dd className={styles.mono}>
+                      {dryRun.resolved_source.base_branch} @ {dryRun.resolved_source.base_sha ?? '-'}
+                    </dd>
+                  </>
+                )}
               </dl>
 
               <div className={styles.actions}>
                 <Button variant="default" onClick={() => void runDryRun()} loading={busy}>
                   Dry run
                 </Button>
-                <Button variant="primary" onClick={() => void start()} loading={busy}>
+                <Button
+                  variant="primary"
+                  onClick={() => void start()}
+                  loading={busy}
+                  disabled={!dryRun?.ok}
+                >
                   Start
                 </Button>
               </div>
+              {!dryRun?.ok && (
+                <p className={styles.muted}>Run a passing dry run before starting the flow.</p>
+              )}
 
               {verdict && (
                 <div className={styles.verdict} aria-label="Launch verdict">

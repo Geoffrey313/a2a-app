@@ -5,16 +5,19 @@ import { listFlows } from '../api/flows';
 import type { FlowRunView, FlowState } from '../api/types';
 import styles from './ActiveFlowsScreen.module.css';
 
-function statusOf(state: FlowState): Status {
+// A launched flow carries only its Started event; no agent runs yet in this
+// scope, so its running state reads as launched with the plan still pending,
+// never as agent activity. Pause and stop keep their lifecycle meaning.
+function presentation(state: FlowState): { status: Status; label: string } {
   switch (state) {
     case 'running':
-      return 'active';
+      return { status: 'review', label: 'launched · plan pending' };
     case 'paused':
-      return 'waiting';
+      return { status: 'waiting', label: 'paused' };
     case 'stopped':
-      return 'offline';
+      return { status: 'offline', label: 'stopped' };
     default:
-      return 'idle';
+      return { status: 'idle', label: 'idle' };
   }
 }
 
@@ -78,7 +81,10 @@ export function ActiveFlowsScreen() {
     {
       key: 'state',
       header: 'State',
-      render: (f) => <StatusIndicator status={statusOf(f.state)} label={f.state} />,
+      render: (f) => {
+        const p = presentation(f.state);
+        return <StatusIndicator status={p.status} label={p.label} />;
+      },
     },
   ];
 

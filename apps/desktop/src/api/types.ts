@@ -379,6 +379,8 @@ export type Decomposition = 'us' | 'tickets';
 // A source resolved to a stable fingerprint, compared at launch against the
 // value captured when the launch was prepared.
 export interface ResolvedSource {
+  project_id: string;
+  repository: string;
   provider_id: string | null;
   locator: string;
   spec_sha256: string;

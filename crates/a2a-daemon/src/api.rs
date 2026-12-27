@@ -631,10 +631,12 @@ async fn post_flow_launch(
         Err(r) => return r,
     };
     match app.launch_flow(req).await {
-        // A refused launch returns 200 with `launched: false` and its preflight,
-        // the same verdict shape the preflight endpoint returns, so the UI reads
-        // one contract. Only a persistence or engine fault is an error status.
-        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        // A launch that proceeds returns 200 with the run. A launch refused by
+        // preflight, a confirmation conflict or occupancy returns 409 carrying
+        // the same outcome, so a client can read the failures. Only a
+        // persistence or engine fault is a different error status.
+        Ok(outcome) if outcome.launched => (StatusCode::OK, Json(outcome)).into_response(),
+        Ok(outcome) => (StatusCode::CONFLICT, Json(outcome)).into_response(),
         Err(e) => flow_error(e),
     }
 }

@@ -61,6 +61,8 @@ function okVerdict() {
     ok: true,
     failures: [],
     resolved_source: {
+      project_id: 'p1',
+      repository: '/repos/demo',
       provider_id: null,
       locator: 'spec://demo',
       spec_sha256: 'abc',
@@ -108,8 +110,8 @@ async function advanceToReview(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole('button', { name: 'Next' }));
 
   await user.selectOptions(await screen.findByLabelText('Workflow template'), 'wf1');
-  // The revision pins asynchronously once the workflow detail loads.
-  await screen.findByText('v2');
+  // The revision selector appears once the workflow detail loads.
+  await screen.findByLabelText('Revision');
   await user.click(screen.getByRole('button', { name: 'Next' }));
 
   await user.selectOptions(await screen.findByLabelText('implementer'), 'eng1');

@@ -88,9 +88,13 @@ fn role_file_key(role: Role) -> &'static str {
 /// value captured when the launch was prepared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSource {
+    /// The project the source belongs to.
+    pub project_id: String,
+    /// The project's repository, canonicalized.
+    pub repository: String,
     /// The project's specification provider, when one is bound.
     pub provider_id: Option<String>,
-    /// The locator the provider resolved.
+    /// The locator the provider resolved, canonicalized within the project.
     pub locator: String,
     /// SHA-256 of the resolved specification body.
     pub spec_sha256: String,
@@ -159,7 +163,8 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(code: FailureCode, message: impl Into<String>) -> Self {
+    /// Build a refusal with a stable code and a human-readable message.
+    pub fn new(code: FailureCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -271,13 +276,21 @@ impl Preflight<'_> {
             ));
             return;
         }
-        if current.spec_sha256 != prepared.spec_sha256 {
+        // The canonical identity of the source must match the confirmation: the
+        // project, its repository, the bound provider and the resolved locator,
+        // as well as the content fingerprint.
+        if current.project_id != prepared.project_id
+            || current.repository != prepared.repository
+            || current.provider_id != prepared.provider_id
+            || current.locator != prepared.locator
+            || current.spec_sha256 != prepared.spec_sha256
+        {
             out.push(Failure::new(
                 FailureCode::SourceChanged,
                 "the specification changed since the launch was prepared",
             ));
         }
-        if current.base_sha != prepared.base_sha {
+        if current.base_branch != prepared.base_branch || current.base_sha != prepared.base_sha {
             out.push(Failure::new(
                 FailureCode::BaseChanged,
                 "the base commit changed since the launch was prepared",
@@ -522,6 +535,8 @@ mod tests {
 
     fn source() -> ResolvedSource {
         ResolvedSource {
+            project_id: "proj".to_string(),
+            repository: "/repos/demo".to_string(),
             provider_id: Some("specs".to_string()),
             locator: "US.md".to_string(),
             spec_sha256: "abc".to_string(),

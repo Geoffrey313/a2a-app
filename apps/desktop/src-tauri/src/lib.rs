@@ -1173,8 +1173,10 @@ mod tests {
     }
 
     // The New Flow IPC commands reach the daemon: listing is empty on a fresh
-    // daemon, and a dry run of an unknown project refuses with a typed reason
-    // and writes nothing, so the listing stays empty (CA-02).
+    // daemon, a dry run of an unknown project refuses with a typed reason and
+    // writes nothing (CA-02), and a launch of that same config is refused across
+    // the boundary as a decoded outcome, not a transport error, leaving the
+    // listing empty.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn flow_ipc_commands_reach_the_daemon_without_effect() {
         let base = spawn_daemon().await;
@@ -1215,6 +1217,30 @@ mod tests {
         .unwrap();
         assert!(!view.ok);
         assert!(view
+            .failures
+            .iter()
+            .any(|f| f.code == a2a_core::flow_launch::FailureCode::ProjectInvalid));
+
+        // Start the flow through IPC. The daemon refuses with 409; the client
+        // decodes the body into an outcome instead of failing the command.
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+        let outcome: LaunchOutcome = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "flow_launch",
+                json!({ "sessionId": handshake.session_id, "request": request }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(!outcome.launched);
+        assert!(outcome.run.is_none());
+        assert!(outcome
+            .preflight
+            .expect("a refused launch carries its preflight")
             .failures
             .iter()
             .any(|f| f.code == a2a_core::flow_launch::FailureCode::ProjectInvalid));

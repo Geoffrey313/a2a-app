@@ -108,6 +108,8 @@ function tauriStub(fixture) {
       ok: failures.length === 0,
       failures,
       resolved_source: {
+        project_id: request.project_id ?? '',
+        repository: project?.repository ?? '',
         provider_id: null,
         locator: request.spec_source ?? '',
         spec_sha256: `preview-${request.spec_source ?? ''}`,
@@ -351,6 +353,26 @@ function tauriStub(fixture) {
         case 'flow_launch': {
           const request = args.request ?? {};
           const preflight = preflightOf(request);
+          // The launch must carry the dry run's confirmation and still match it.
+          const prepared = request.prepared_source ?? null;
+          const current = preflight.resolved_source;
+          const drifted =
+            !prepared ||
+            prepared.spec_sha256 !== current.spec_sha256 ||
+            prepared.base_sha !== current.base_sha ||
+            prepared.locator !== current.locator;
+          if (drifted) {
+            preflight.ok = false;
+            preflight.failures = [
+              ...preflight.failures,
+              {
+                code: 'source_changed',
+                message: prepared
+                  ? 'The source changed since the dry run; run a dry run again.'
+                  : 'The launch was not prepared; run a dry run first.',
+              },
+            ];
+          }
           if (!preflight.ok) return { launched: false, run: null, preflight };
           const run = {
             run_id: `preview-run-${flows.length + 1}`,
@@ -801,7 +823,7 @@ async function main() {
 
       // Step 2: workflow and topology; the revision pins before Next enables.
       await page.getByLabel('Workflow template').selectOption('wf-review');
-      await page.getByText('pinned').waitFor();
+      await page.getByLabel('Revision').waitFor();
       await page.getByRole('button', { name: 'Next' }).click();
 
       // Step 3: roles, host.

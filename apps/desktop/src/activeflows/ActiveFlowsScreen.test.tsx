@@ -39,6 +39,8 @@ describe('ActiveFlowsScreen', () => {
     renderScreen();
     expect(await screen.findByText('run-1')).toBeInTheDocument();
     expect(screen.getByText('wf1 v2')).toBeInTheDocument();
+    // A launched run shows as pending its plan, not as agent activity.
+    expect(screen.getByText('launched · plan pending')).toBeInTheDocument();
   });
 
   it('shows an empty state when no flow is active', async () => {

@@ -712,7 +712,22 @@ pub async fn flow_launch(
         .json(request)
         .send()
         .await?;
-    decode_json(resp).await
+    // A refused launch is a 409 carrying the outcome, not an error body, so it
+    // is decoded like a success. Other non-success statuses are errors.
+    let status = resp.status();
+    if status.is_success() || status == reqwest::StatusCode::CONFLICT {
+        let bytes = resp.bytes().await?;
+        return Ok(serde_json::from_slice(&bytes)?);
+    }
+    let bytes = resp.bytes().await?;
+    let error = serde_json::from_slice::<ApiError>(&bytes).unwrap_or(ApiError {
+        code: "unknown".to_string(),
+        message: format!("status {status}"),
+    });
+    Err(ClientError::Api {
+        status: status.as_u16(),
+        error,
+    })
 }
 
 /// List the launched flows for the Active Flows view.

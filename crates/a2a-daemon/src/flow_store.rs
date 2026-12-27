@@ -93,9 +93,16 @@ impl FlowStore {
         self.lock().runs.clone()
     }
 
-    /// The run with the given idempotency key, if any.
-    pub fn get_by_key(&self, key: &str) -> Option<FlowRecord> {
-        self.lock().runs.iter().find(|r| r.key == key).cloned()
+    /// Every run with the given idempotency key, in insertion order. A key can
+    /// have several records when an earlier attempt failed before a later one
+    /// committed, so callers pick the committed record rather than the first.
+    pub fn records_for_key(&self, key: &str) -> Vec<FlowRecord> {
+        self.lock()
+            .runs
+            .iter()
+            .filter(|r| r.key == key)
+            .cloned()
+            .collect()
     }
 
     /// The run with the given id, if any.
@@ -170,6 +177,8 @@ mod tests {
             manifest: LaunchManifest {
                 project_id: "p".to_string(),
                 source: ResolvedSource {
+                    project_id: "p".to_string(),
+                    repository: "/repos/demo".to_string(),
                     provider_id: Some("specs".to_string()),
                     locator: "US.md".to_string(),
                     spec_sha256: "abc".to_string(),
@@ -211,11 +220,17 @@ mod tests {
     }
 
     #[test]
-    fn lookup_by_key_finds_the_run() {
+    fn records_for_key_returns_every_record_in_order() {
         let store = FlowStore::in_memory();
         store.put_pending(record("r1", "k1", 1)).unwrap();
-        assert_eq!(store.get_by_key("k1").unwrap().run_id, "r1");
-        assert!(store.get_by_key("nope").is_none());
+        store.put_pending(record("r2", "k1", 2)).unwrap();
+        store.put_pending(record("r3", "k2", 3)).unwrap();
+        let k1 = store.records_for_key("k1");
+        assert_eq!(
+            k1.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(),
+            vec!["r1", "r2"]
+        );
+        assert!(store.records_for_key("nope").is_empty());
     }
 
     #[test]
