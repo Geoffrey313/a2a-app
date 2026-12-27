@@ -141,6 +141,12 @@ fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
 /// the same surface to callers.
 pub trait SpecProvider {
     fn resolve(&self, locator: &str) -> Result<SpecDocument, SpecError>;
+
+    /// Resolve the locator to the final file path that holds the specification,
+    /// without reading its content. A directory resolves to its representative
+    /// Markdown file by the same rule as `resolve`. The caller can apply its own
+    /// scope to this destination before any content read.
+    fn locate(&self, locator: &str) -> Result<String, SpecError>;
 }
 
 /// A provider that resolves a specification from the local file system.
@@ -175,8 +181,10 @@ impl LocalSpecProvider {
     }
 }
 
-impl SpecProvider for LocalSpecProvider {
-    fn resolve(&self, locator: &str) -> Result<SpecDocument, SpecError> {
+impl LocalSpecProvider {
+    /// The final file path a locator resolves to, following a directory to its
+    /// representative Markdown file, without reading any content.
+    fn resolve_file_path(&self, locator: &str) -> Result<PathBuf, SpecError> {
         if locator.trim().is_empty() {
             return Err(SpecError::NotFound);
         }
@@ -190,12 +198,25 @@ impl SpecProvider for LocalSpecProvider {
                 })
             }
         };
-        let file_path = if meta.is_dir() {
-            resolve_directory(&path)?
+        if meta.is_dir() {
+            resolve_directory(&path)
         } else {
-            path
-        };
+            Ok(path)
+        }
+    }
+}
+
+impl SpecProvider for LocalSpecProvider {
+    fn resolve(&self, locator: &str) -> Result<SpecDocument, SpecError> {
+        let file_path = self.resolve_file_path(locator)?;
         read_markdown_file(&file_path)
+    }
+
+    fn locate(&self, locator: &str) -> Result<String, SpecError> {
+        Ok(self
+            .resolve_file_path(locator)?
+            .to_string_lossy()
+            .into_owned())
     }
 }
 

@@ -370,3 +370,87 @@ export interface SessionLogView {
   text: string;
   truncated: boolean;
 }
+
+// --- New Flow (launch) ---
+
+export type ReviewMode = 'single' | 'multi';
+export type Decomposition = 'us' | 'tickets';
+
+// A source resolved to a stable fingerprint, compared at launch against the
+// value captured when the launch was prepared.
+export interface ResolvedSource {
+  project_id: string;
+  repository: string;
+  provider_id: string | null;
+  locator: string;
+  spec_sha256: string;
+  base_branch: string;
+  base_sha: string | null;
+}
+
+export type FailureCode =
+  | 'project_invalid'
+  | 'source_missing'
+  | 'source_changed'
+  | 'base_changed'
+  | 'workflow_unknown'
+  | 'workflow_version_conflict'
+  | 'workflow_incompatible_topology'
+  | 'roles_incomplete'
+  | 'engine_unknown'
+  | 'profile_missing'
+  | 'skill_missing'
+  | 'host_unreachable'
+  | 'host_capacity_unverified'
+  | 'host_at_capacity'
+  | 'flow_already_active';
+
+export interface Failure {
+  code: FailureCode;
+  message: string;
+}
+
+// The verdict of a preflight or dry run.
+export interface PreflightView {
+  ok: boolean;
+  failures: Failure[];
+  resolved_source: ResolvedSource;
+  manifest_key: string;
+}
+
+// The body that drives preflight, dry run and launch.
+export interface FlowLaunchRequest {
+  project_id: string;
+  spec_source: string;
+  review_mode: ReviewMode;
+  decomposition: Decomposition;
+  host_id: string;
+  template_id: string;
+  template_revision: number;
+  manifest_sha256: string;
+  roles: Record<string, string>;
+  tracker?: string | null;
+  writeback?: boolean;
+  prepared_source?: ResolvedSource | null;
+}
+
+// A launched flow as listed in Active Flows.
+export interface FlowRunView {
+  run_id: string;
+  flow_id: string;
+  state: FlowState;
+  project_id: string;
+  review_mode: ReviewMode;
+  decomposition: Decomposition;
+  host_id: string;
+  template_id: string;
+  template_revision: number;
+  launched_at_ms: number;
+}
+
+// The outcome of a launch attempt: the run, or the preflight that refused it.
+export interface LaunchOutcome {
+  launched: boolean;
+  run?: FlowRunView | null;
+  preflight?: PreflightView | null;
+}

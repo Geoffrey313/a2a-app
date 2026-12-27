@@ -28,6 +28,28 @@ fn resolves_file_and_reads_title_from_heading() {
 }
 
 #[test]
+fn locate_returns_the_final_file_path_without_reading() {
+    let dir = scratch();
+    // A directory whose sole Markdown is the file locate must resolve to.
+    let specdir = dir.join("feature");
+    fs::create_dir_all(&specdir).unwrap();
+    let file = specdir.join("spec.md");
+    fs::write(&file, b"# Feature\n\nBody.\n").unwrap();
+
+    let located = LocalSpecProvider::new()
+        .locate(specdir.to_str().unwrap())
+        .unwrap();
+    assert_eq!(located, file.to_string_lossy());
+
+    // A plain file locates to itself.
+    let direct = LocalSpecProvider::new()
+        .locate(file.to_str().unwrap())
+        .unwrap();
+    assert_eq!(direct, file.to_string_lossy());
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn title_falls_back_to_file_stem_without_heading() {
     let dir = scratch();
     let path = dir.join("my-feature.md");

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use a2a_core::agents::{EngineKind, EngineProfile, Role};
+use a2a_core::flow_launch::{Decomposition, Failure, ResolvedSource, ReviewMode};
 use a2a_core::hosts::Host;
 use a2a_core::projects::WorktreeOwner;
 use a2a_core::skills::{Skill, SkillProvenance, ValidationStatus};
@@ -251,4 +252,67 @@ pub struct HostView {
 pub struct SessionLogView {
     pub text: String,
     pub truncated: bool,
+}
+
+/// A request to preflight, dry run or launch a flow. The same body serves all
+/// three, so the wizard carries one shape through its steps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowLaunchRequest {
+    pub project_id: String,
+    /// The specification locator chosen in the wizard, resolved to a fingerprint.
+    #[serde(default)]
+    pub spec_source: String,
+    pub review_mode: ReviewMode,
+    pub decomposition: Decomposition,
+    pub host_id: String,
+    pub template_id: String,
+    pub template_revision: u32,
+    pub manifest_sha256: String,
+    /// Effective role key to profile id.
+    #[serde(default)]
+    pub roles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tracker: Option<String>,
+    #[serde(default)]
+    pub writeback: bool,
+    /// The source fingerprint captured when the launch was prepared, echoed at
+    /// launch to detect drift. Absent on a first preflight.
+    #[serde(default)]
+    pub prepared_source: Option<ResolvedSource>,
+}
+
+/// The verdict of a preflight or dry run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightView {
+    pub ok: bool,
+    pub failures: Vec<Failure>,
+    /// The source resolved now, so the UI carries it into the launch request.
+    pub resolved_source: ResolvedSource,
+    /// The idempotency key of the normalized manifest.
+    pub manifest_key: String,
+}
+
+/// A launched flow, as listed in Active Flows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowRunView {
+    pub run_id: String,
+    pub flow_id: String,
+    pub state: FlowState,
+    pub project_id: String,
+    pub review_mode: ReviewMode,
+    pub decomposition: Decomposition,
+    pub host_id: String,
+    pub template_id: String,
+    pub template_revision: u32,
+    pub launched_at_ms: u64,
+}
+
+/// The outcome of a launch attempt: the run, or the preflight that refused it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchOutcome {
+    pub launched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<FlowRunView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<PreflightView>,
 }

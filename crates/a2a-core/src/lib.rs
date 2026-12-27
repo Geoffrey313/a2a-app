@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod config;
 pub mod event_log;
+pub mod flow_launch;
 pub mod hosts;
 pub mod onboarding;
 pub mod projects;

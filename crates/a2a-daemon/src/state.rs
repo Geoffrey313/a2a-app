@@ -1,35 +1,44 @@
 //! Shared daemon state: the service-owned engine, the durable store, the event
 //! broadcast channel and the session registry.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use a2a_core::agents::EngineKind;
+use a2a_core::agents::{EngineKind, EngineProfile, Role, RoleAssignments};
 use a2a_core::event_log::{EventStore, FileEventLog};
+use a2a_core::flow_launch::{
+    effective_roles, Decomposition, Failure, FailureCode, HostFacts, LaunchManifest, Occupancy,
+    Preflight, PreflightReport, ResolvedSource, ReviewMode, WorkflowResolution,
+};
 use a2a_core::hosts::{
     health_from_probe, is_stale, Executor, Host, HostHealth, HostInput, HostKind, HostPatch,
     ProbeOutcome,
 };
 use a2a_core::projects::{
     HostPolicy, LaunchIntent, Project, ProjectError, ProjectInput, ProjectPatch, ProjectRegistry,
-    ProjectStore, Worktree, WorktreeInput, WorktreeOwner,
+    ProjectStore, ProviderKind, Worktree, WorktreeInput, WorktreeOwner,
 };
 use a2a_core::sessions::{
     in_scope, reconcile, redact_secrets, session_in_scope, used_slots, Session as ExecSession,
 };
+use a2a_core::skills::Skill;
 use a2a_core::spec::{LocalSpecProvider, SpecDocument, SpecError, SpecProvider};
+use a2a_core::templates::VersionedTemplate;
 use a2a_core::tickets::Ticket;
-use a2a_core::workflow::{Command, CommandError, Engine, Event};
+use a2a_core::workflow::{Command, CommandError, Engine, Event, EventKind, FlowState};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agents_store::AgentsStore;
 use crate::config::DaemonConfig;
 use crate::dto::{
-    AttachedSpec, HostView, SessionHandshake, SessionLogView, StateView, PROTOCOL_VERSION,
+    AttachedSpec, FlowLaunchRequest, FlowRunView, HostView, LaunchOutcome, PreflightView,
+    SessionHandshake, SessionLogView, StateView, PROTOCOL_VERSION,
 };
+use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
 use crate::herdr::{
     executor_installed, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
 };
@@ -114,6 +123,7 @@ struct Inner {
     hosts: HostsStore,
     exec_sessions: SessionsStore,
     herdr: Arc<dyn HerdrControl>,
+    flows: FlowStore,
 }
 
 impl AppState {
@@ -197,6 +207,7 @@ impl AppState {
             HostsStore::in_memory(),
             SessionsStore::in_memory(),
             Arc::new(OfflineHerdr),
+            FlowStore::in_memory(),
         )
     }
 
@@ -214,6 +225,7 @@ impl AppState {
         hosts: HostsStore,
         exec_sessions: SessionsStore,
         herdr: Arc<dyn HerdrControl>,
+        flows: FlowStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -232,6 +244,7 @@ impl AppState {
                 hosts,
                 exec_sessions,
                 herdr,
+                flows,
             }),
         }
     }
@@ -259,6 +272,7 @@ impl AppState {
             hosts,
             exec_sessions,
             herdr,
+            FlowStore::in_memory(),
         )
     }
 
@@ -287,6 +301,33 @@ impl AppState {
             .map_err(|e| SpecError::Unreadable {
                 reason: e.to_string(),
             })?
+    }
+
+    /// Resolve a locator to the final specification file path without reading
+    /// its content, so a caller can scope that destination before any read.
+    pub async fn locate_document(&self, source: String) -> Result<String, SpecError> {
+        let provider = self.inner.provider.clone();
+        tokio::task::spawn_blocking(move || provider.locate(&source))
+            .await
+            .map_err(|e| SpecError::Unreadable {
+                reason: e.to_string(),
+            })?
+    }
+
+    /// Resolve a launch's specification locator within the project repository
+    /// and return its canonical in-repository path and content hash, or None if
+    /// the destination escapes the repository, is missing, or is unreadable. The
+    /// final Markdown file is scoped before any content read.
+    async fn resolve_in_scope_source(
+        &self,
+        repository: &str,
+        locator_input: &str,
+    ) -> Option<(String, String)> {
+        let scoped = scoped_source_path(repository, locator_input)?;
+        let final_path = self.locate_document(scoped).await.ok()?;
+        let in_scope = scoped_source_path(repository, &final_path)?;
+        let doc = self.resolve_document(in_scope).await.ok()?;
+        Some((doc.source, a2a_core::skills::content_hash(&doc.body)))
     }
 
     /// Resolve a specification and attach it to the flow, replacing any current
@@ -767,6 +808,532 @@ impl AppState {
         let (text, truncated) = bound_text(redacted);
         Ok(SessionLogView { text, truncated })
     }
+
+    // --- New Flow: preflight, dry run, launch, and Active Flows ---
+
+    /// Run the launch preflight without any effect. Resolves the source and
+    /// reads the stores, then evaluates the pure validator. A dry run calls
+    /// exactly this, so it cannot change any state.
+    pub async fn preflight_flow(&self, req: FlowLaunchRequest) -> Result<PreflightView, FlowError> {
+        let facts = self.gather_launch_facts(req).await?;
+        let occupancy = self.occupancy_for(&facts.manifest_key);
+        Ok(self.preflight_view(&facts, occupancy))
+    }
+
+    /// Launch a flow: an atomic preflight, then a single durable commit. The
+    /// `Started` event carries the run id, so the launch is matched to its exact
+    /// event and never to a sequence a failed append may leave reusable. A
+    /// replay of the same request returns the run already launched rather than
+    /// starting a second one.
+    pub async fn launch_flow(&self, req: FlowLaunchRequest) -> Result<LaunchOutcome, FlowError> {
+        // A launch must carry the confirmation captured at a dry run. A request
+        // without it was never prepared and is refused rather than silently
+        // launched on the current resolution.
+        let prepared = req.prepared_source.is_some();
+        let facts = self.gather_launch_facts(req).await?;
+        let now = now_ms();
+        let run_id = Uuid::new_v4().to_string();
+        // Every launch decision is serialized under the engine lock: the replay
+        // lookup, the occupancy check and the single commit, so two concurrent
+        // requests never decide on different states, and the `Started` is
+        // broadcast in commit order like `submit`.
+        let mut engine = self.inner.engine.lock().expect("engine mutex poisoned");
+        // Idempotent replay: the same request already committed returns its run,
+        // even if the source has since changed, because the launch already ran.
+        // The committed record is chosen among all of the key's records, so an
+        // earlier failed attempt never masks a later success.
+        if let Some(existing) = self.committed_launch_for_key(&facts.manifest_key) {
+            let state = engine.state();
+            return Ok(LaunchOutcome {
+                launched: true,
+                run: Some(self.flow_run_view_with_state(&existing, state)),
+                preflight: None,
+            });
+        }
+        let occupancy = if engine.state() == FlowState::Idle {
+            Occupancy::Available
+        } else {
+            Occupancy::OtherFlowActive
+        };
+        let mut report = facts.report(occupancy);
+        if report.ok && !prepared {
+            report.ok = false;
+            report.failures.push(Failure::new(
+                FailureCode::SourceChanged,
+                "the launch was not prepared; run a dry run first",
+            ));
+        }
+        if !report.ok {
+            return Ok(LaunchOutcome {
+                launched: false,
+                run: None,
+                preflight: Some(PreflightView {
+                    ok: report.ok,
+                    failures: report.failures,
+                    resolved_source: facts.current_source.clone(),
+                    manifest_key: facts.manifest_key.clone(),
+                }),
+            });
+        }
+        // The pending manifest is written before the append. The append is the
+        // single durable commit; a crash before finalize still leaves the run
+        // launched, derived from the journal. The `run_id` is carried on the
+        // event, so only this launch's event can confirm this manifest.
+        let event = engine
+            .prepare_labeled(Command::Start, now, Some(run_id.clone()))
+            .map_err(FlowError::Rejected)?;
+        let record = FlowRecord {
+            run_id: run_id.clone(),
+            key: facts.manifest_key.clone(),
+            launch_seq: event.seq,
+            manifest: facts.manifest.clone(),
+            status: FlowStatus::Pending,
+            created_at_ms: now,
+        };
+        self.inner
+            .flows
+            .put_pending(record.clone())
+            .map_err(flow_store_error)?;
+        self.inner
+            .store
+            .append(&event)
+            .map_err(FlowError::Persist)?;
+        engine
+            .commit(&event)
+            .expect("a prepared event always follows the cursor");
+        // Broadcast under the lock, so a concurrent command cannot publish the
+        // next sequence before this `Started` reaches subscribers in order.
+        let _ = self.inner.events_tx.send(event.clone());
+        let state = engine.state();
+        drop(engine);
+        // Finalizing the status is cosmetic and off the critical path: the
+        // launched outcome is derived from the journal, so a failed finalize
+        // does not change it.
+        let _ = self.inner.flows.set_status(&run_id, FlowStatus::Launched);
+        Ok(LaunchOutcome {
+            launched: true,
+            run: Some(self.flow_run_view_with_state(&record, state)),
+            preflight: None,
+        })
+    }
+
+    /// The committed record for a key, chosen among all of the key's records so
+    /// an earlier failed attempt never hides a later success. Does not lock the
+    /// engine, so a caller may hold that lock.
+    fn committed_launch_for_key(&self, key: &str) -> Option<FlowRecord> {
+        self.inner
+            .flows
+            .records_for_key(key)
+            .into_iter()
+            .find(|r| self.launch_committed(r))
+    }
+
+    /// Every launched flow, for the Active Flows view. A record is listed only
+    /// when the journal holds its committing `Started`; its state is the
+    /// engine's current state.
+    pub fn list_flows(&self) -> Vec<FlowRunView> {
+        self.inner
+            .flows
+            .runs()
+            .into_iter()
+            .filter(|r| self.launch_committed(r))
+            .map(|r| self.flow_run_view(&r))
+            .collect()
+    }
+
+    /// At startup, mark aborted any pending manifest whose committing event is
+    /// absent, so an interrupted launch is never shown as a run.
+    pub fn reconcile_launches(&self) {
+        for record in self.inner.flows.runs() {
+            if record.status != FlowStatus::Aborted && !self.launch_committed(&record) {
+                let _ = self
+                    .inner
+                    .flows
+                    .set_status(&record.run_id, FlowStatus::Aborted);
+            }
+        }
+    }
+
+    /// Whether the journal holds the exact `Started` that commits a record: an
+    /// event at the recorded sequence whose `launch_id` is the record's run id.
+    /// The sequence only locates the event; the id decides.
+    fn launch_committed(&self, record: &FlowRecord) -> bool {
+        let before = record.launch_seq.saturating_sub(1);
+        match self.events_since(before, 1) {
+            Ok(events) => events.first().is_some_and(|e| {
+                e.seq == record.launch_seq
+                    && e.kind == EventKind::Started
+                    && e.launch_id.as_deref() == Some(record.run_id.as_str())
+            }),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether the single flow is free for a launch of the given key: idle, or
+    /// already holding this exact committed launch.
+    fn occupancy_for(&self, key: &str) -> Occupancy {
+        let idle = {
+            let engine = self.inner.engine.lock().expect("engine mutex poisoned");
+            engine.state() == FlowState::Idle
+        };
+        if idle {
+            return Occupancy::Available;
+        }
+        match self.committed_launch_for_key(key) {
+            Some(_) => Occupancy::Available,
+            None => Occupancy::OtherFlowActive,
+        }
+    }
+
+    fn preflight_view(&self, facts: &LaunchFacts, occupancy: Occupancy) -> PreflightView {
+        let report = facts.report(occupancy);
+        PreflightView {
+            ok: report.ok,
+            failures: report.failures,
+            resolved_source: facts.current_source.clone(),
+            manifest_key: facts.manifest_key.clone(),
+        }
+    }
+
+    fn flow_run_view(&self, record: &FlowRecord) -> FlowRunView {
+        let state = self
+            .inner
+            .engine
+            .lock()
+            .expect("engine mutex poisoned")
+            .state();
+        self.flow_run_view_with_state(record, state)
+    }
+
+    /// Build a run view with an already-read engine state, so a caller holding
+    /// the engine lock does not deadlock.
+    fn flow_run_view_with_state(&self, record: &FlowRecord, state: FlowState) -> FlowRunView {
+        let m = &record.manifest;
+        FlowRunView {
+            run_id: record.run_id.clone(),
+            flow_id: LOCAL_FLOW_ID.to_string(),
+            state,
+            project_id: m.project_id.clone(),
+            review_mode: m.review_mode,
+            decomposition: m.decomposition,
+            host_id: m.host_id.clone(),
+            template_id: m.template_id.clone(),
+            template_revision: m.template_revision,
+            launched_at_ms: record.created_at_ms,
+        }
+    }
+
+    fn host_facts(&self, host_id: &str) -> HostFacts {
+        let now = now_ms();
+        match self.inner.hosts.get(host_id) {
+            Some(host) => {
+                let used = used_slots(&self.in_scope_sessions(&host));
+                HostFacts {
+                    health: host.health,
+                    observed_at_ms: host.observed_at_ms,
+                    concurrency_limit: host.concurrency_limit,
+                    used_slots: used,
+                    now_ms: now,
+                    capacity_ttl_ms: HOST_FRESHNESS_TTL_MS,
+                }
+            }
+            None => HostFacts {
+                health: HostHealth::Offline,
+                observed_at_ms: None,
+                concurrency_limit: 0,
+                used_slots: 0,
+                now_ms: now,
+                capacity_ttl_ms: HOST_FRESHNESS_TTL_MS,
+            },
+        }
+    }
+
+    /// Resolve the source and read every store the launch validator needs, so
+    /// it can borrow the owned facts together. Read-only.
+    async fn gather_launch_facts(&self, req: FlowLaunchRequest) -> Result<LaunchFacts, FlowError> {
+        let project_id = req.project_id.clone();
+        let (project_valid, project) = {
+            let projects = self.projects();
+            let valid = projects.validate(&project_id).is_ok();
+            let project = projects.get(&project_id).ok().cloned();
+            (valid, project)
+        };
+        let provider_id = project.as_ref().and_then(|p| {
+            p.bindings
+                .iter()
+                .find(|b| b.kind == ProviderKind::Specs)
+                .map(|b| b.provider_id.clone())
+        });
+        let provider_in_scope = match (&project, &provider_id) {
+            (Some(p), Some(id)) => p.scope.permits(id),
+            _ => false,
+        };
+        let base_branch = project
+            .as_ref()
+            .map(|p| p.base_branch.clone())
+            .unwrap_or_default();
+        let repository = project
+            .as_ref()
+            .map(|p| canonical_path(&p.repository.to_string_lossy()))
+            .unwrap_or_default();
+        let locator_input = req.spec_source.trim().to_string();
+        // Bind the source to the project before any content read. The input
+        // locator is scoped to the repository, then the provider resolves the
+        // final Markdown destination (a directory to its file) without reading
+        // it, and that destination is scoped again: a directory whose file is a
+        // symlink out of the repository is caught here. Only an in-scope final
+        // path is read. Anything out of scope or missing leaves the source
+        // unresolved without a content read.
+        let (locator, spec_sha256) = if project_valid
+            && provider_in_scope
+            && !repository.is_empty()
+            && !locator_input.is_empty()
+        {
+            self.resolve_in_scope_source(&repository, &locator_input)
+                .await
+                .unwrap_or_default()
+        } else {
+            (String::new(), String::new())
+        };
+        let base_sha = {
+            let projects = self.projects();
+            projects.resolve_base_commit(&project_id).ok().flatten()
+        };
+        let current_source = ResolvedSource {
+            project_id: project_id.clone(),
+            repository,
+            provider_id,
+            locator,
+            spec_sha256,
+            base_branch,
+            base_sha,
+        };
+        // The confirmation captured at the dry run is frozen into the manifest,
+        // so the idempotency key is stable even if the content later drifts; the
+        // current resolution is kept only to detect that drift at launch.
+        let prepared_source = req
+            .prepared_source
+            .clone()
+            .unwrap_or_else(|| current_source.clone());
+        let template = self.inner.templates.get(&req.template_id);
+        // The run's effective assignments: the chosen profiles, with the global
+        // preferences as defaults, not the global assignments alone. These are
+        // validated and persisted in the manifest, so the record shows every
+        // profile the flow will use, including those filled from globals.
+        let assignments = effective_assignments(&self.inner.agents.assignments(), &req.roles);
+        let effective_roles_map = effective_roles(req.review_mode)
+            .into_iter()
+            .filter_map(|r| {
+                assignments
+                    .by_role
+                    .get(&r)
+                    .map(|id| (role_key(r).to_string(), id.clone()))
+            })
+            .collect::<BTreeMap<String, String>>();
+        // The replay identity carries only the roles the request stated
+        // explicitly, not the globally resolved defaults, so the idempotency key
+        // stays stable when a global preference later changes.
+        let requested_roles = effective_roles(req.review_mode)
+            .into_iter()
+            .filter_map(|r| {
+                req.roles
+                    .get(role_key(r))
+                    .filter(|id| !id.trim().is_empty())
+                    .map(|id| (role_key(r).to_string(), id.clone()))
+            })
+            .collect::<BTreeMap<String, String>>();
+        let profiles = self.inner.agents.profiles();
+        let available = self.inner.agents.available_engines();
+        let skills = self.inner.skills.skills();
+        let host = self.host_facts(&req.host_id);
+        let manifest = LaunchManifest {
+            project_id: req.project_id.clone(),
+            source: prepared_source.clone(),
+            review_mode: req.review_mode,
+            decomposition: req.decomposition,
+            host_id: req.host_id.clone(),
+            template_id: req.template_id.clone(),
+            template_revision: req.template_revision,
+            manifest_sha256: req.manifest_sha256.clone(),
+            roles: effective_roles_map,
+            requested_roles,
+            tracker: req.tracker.clone(),
+            writeback: req.writeback,
+        };
+        let manifest_key = manifest.idempotency_key();
+        Ok(LaunchFacts {
+            project_valid,
+            prepared_source,
+            current_source,
+            provider_in_scope,
+            template,
+            requested_revision: req.template_revision,
+            expected_manifest_sha256: req.manifest_sha256,
+            review_mode: req.review_mode,
+            decomposition: req.decomposition,
+            assignments,
+            profiles,
+            available,
+            skills,
+            host,
+            manifest,
+            manifest_key,
+        })
+    }
+}
+
+/// Why a flow launch could not be evaluated or committed, apart from the
+/// preflight refusals it returns in its report.
+#[derive(Debug)]
+pub enum FlowError {
+    /// The engine refused the start command. Preflight prevents this in normal
+    /// operation; it is kept as a typed outcome rather than a panic.
+    Rejected(CommandError),
+    /// The manifest or event could not be persisted; state is unchanged.
+    Persist(io::Error),
+}
+
+/// The snake_case key a role is addressed by in a launch request.
+fn role_key(role: Role) -> &'static str {
+    match role {
+        Role::Implementer => "implementer",
+        Role::Auditor => "auditor",
+        Role::A1 => "a1",
+        Role::A2 => "a2",
+        Role::Arbitrator => "arbitrator",
+    }
+}
+
+/// Parse a launch request's role key back to a role.
+fn role_from_key(key: &str) -> Option<Role> {
+    match key {
+        "implementer" => Some(Role::Implementer),
+        "auditor" => Some(Role::Auditor),
+        "a1" => Some(Role::A1),
+        "a2" => Some(Role::A2),
+        "arbitrator" => Some(Role::Arbitrator),
+        _ => None,
+    }
+}
+
+/// The assignments a launch is validated against: the chosen profiles, with the
+/// global preferences as defaults for any role the request left unset.
+fn effective_assignments(
+    global: &RoleAssignments,
+    chosen: &BTreeMap<String, String>,
+) -> RoleAssignments {
+    let mut by_role = global.by_role.clone();
+    for (key, profile_id) in chosen {
+        if profile_id.trim().is_empty() {
+            continue;
+        }
+        if let Some(role) = role_from_key(key) {
+            by_role.insert(role, profile_id.clone());
+        }
+    }
+    RoleAssignments { by_role }
+}
+
+/// Canonicalize a path to an absolute form, falling back to the input when the
+/// path does not yet resolve on disk.
+fn canonical_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// Resolve a launch locator within the project repository before any read: an
+/// absolute locator must already lie inside the repository, a relative one is
+/// joined to it. Returns the canonical in-repository path, or None when the
+/// destination does not resolve inside the repository, so the provider is never
+/// handed a path outside the project's authorized space.
+fn scoped_source_path(repository: &str, locator: &str) -> Option<String> {
+    let candidate = {
+        let p = Path::new(locator);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new(repository).join(p)
+        }
+    };
+    let repo_canon = std::fs::canonicalize(repository).ok()?;
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    if canon.starts_with(&repo_canon) {
+        Some(canon.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn flow_store_error(err: crate::flow_store::StoreError) -> FlowError {
+    match err {
+        crate::flow_store::StoreError::Io(e) => FlowError::Persist(e),
+        crate::flow_store::StoreError::UnknownRun => {
+            FlowError::Persist(io::Error::new(io::ErrorKind::NotFound, "unknown run"))
+        }
+    }
+}
+
+/// The owned facts a launch needs, gathered from the stores so the pure
+/// validator can borrow them together.
+struct LaunchFacts {
+    project_valid: bool,
+    prepared_source: ResolvedSource,
+    current_source: ResolvedSource,
+    provider_in_scope: bool,
+    template: Option<VersionedTemplate>,
+    requested_revision: u32,
+    expected_manifest_sha256: String,
+    review_mode: ReviewMode,
+    decomposition: Decomposition,
+    assignments: RoleAssignments,
+    profiles: Vec<EngineProfile>,
+    available: BTreeSet<EngineKind>,
+    skills: Vec<Skill>,
+    host: HostFacts,
+    manifest: LaunchManifest,
+    manifest_key: String,
+}
+
+impl LaunchFacts {
+    fn workflow_resolution(&self) -> WorkflowResolution<'_> {
+        match &self.template {
+            None => WorkflowResolution::Unknown,
+            Some(template) => match template
+                .versions
+                .iter()
+                .find(|v| v.revision == self.requested_revision)
+            {
+                None => WorkflowResolution::RevisionNotFound,
+                Some(version) => WorkflowResolution::Resolved {
+                    manifest: &version.body.manifest,
+                    manifest_sha_matches: version.manifest_sha256 == self.expected_manifest_sha256,
+                },
+            },
+        }
+    }
+
+    fn report(&self, occupancy: Occupancy) -> PreflightReport {
+        Preflight {
+            project_valid: self.project_valid,
+            prepared_source: &self.prepared_source,
+            current_source: &self.current_source,
+            provider_in_scope: self.provider_in_scope,
+            workflow: self.workflow_resolution(),
+            review_mode: self.review_mode,
+            decomposition: self.decomposition,
+            assignments: &self.assignments,
+            profiles: &self.profiles,
+            available_engines: &self.available,
+            skills: &self.skills,
+            host: &self.host,
+            occupancy,
+        }
+        .run()
+    }
 }
 
 /// Probe a host's execution service without side effects. A local Herdr host is
@@ -1058,7 +1625,8 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let tickets = TicketsStore::open(&config.data_dir)?;
     let hosts = HostsStore::open(&config.data_dir)?;
     let exec_sessions = SessionsStore::open(&config.data_dir)?;
-    Ok(AppState::build_full(
+    let flows = FlowStore::open(&config.data_dir)?;
+    let app = AppState::build_full(
         engine,
         Arc::new(opened.log),
         agents,
@@ -1069,7 +1637,327 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         hosts,
         exec_sessions,
         Arc::new(SocketHerdrControl::from_env()),
-    ))
+        flows,
+    );
+    app.reconcile_launches();
+    Ok(app)
+}
+
+/// Seeding helpers for a fully valid New Flow launch, shared by this crate's
+/// tests and the desktop IPC test. Compiled only under `cfg(test)` or the
+/// `test-support` feature, so none of it enters the release binary.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+    use crate::agents_store::ProfileInput;
+    use crate::dto::FlowLaunchRequest;
+    use a2a_core::agents::ReasoningEffort;
+    use a2a_core::projects::{ProjectScope, ProviderBinding};
+    use a2a_core::templates::{Parameter, StateDef, TemplateBody, WorkflowManifest};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command as SysCommand, Stdio};
+
+    /// The specs provider id bound in the seeded project.
+    pub const PROVIDER: &str = "specs";
+
+    fn git(path: &Path, args: &[&str]) {
+        let status = SysCommand::new("git")
+            .args(args)
+            .current_dir(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// Initialize a git repository with one commit on `main`.
+    pub fn init_repo(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        git(path, &["init", "-b", "main"]);
+        git(path, &["config", "user.email", "it@example.com"]);
+        git(path, &["config", "user.name", "it"]);
+        git(path, &["commit", "--allow-empty", "-m", "root"]);
+    }
+
+    fn demo_manifest() -> WorkflowManifest {
+        let states = BTreeMap::from([
+            (
+                "planning".to_string(),
+                StateDef {
+                    agent: Some("implementer".to_string()),
+                    agent_by_mode: BTreeMap::new(),
+                    transitions: BTreeMap::from([("go".to_string(), "completed".to_string())]),
+                    extra: BTreeMap::new(),
+                },
+            ),
+            (
+                "completed".to_string(),
+                StateDef {
+                    agent: Some("implementer".to_string()),
+                    agent_by_mode: BTreeMap::new(),
+                    transitions: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                },
+            ),
+        ]);
+        let parameters = BTreeMap::from([(
+            "review_mode".to_string(),
+            Parameter {
+                config_key: None,
+                default: serde_json::json!("single"),
+                allowed: Some(vec![
+                    serde_json::json!("single"),
+                    serde_json::json!("multi"),
+                ]),
+            },
+        )]);
+        WorkflowManifest {
+            name: "implementation-review".to_string(),
+            version: 1,
+            description: None,
+            initial_state: "planning".to_string(),
+            terminal_states: vec!["completed".to_string()],
+            paused_states: vec![],
+            state_owner: Some("implementer".to_string()),
+            role_files: BTreeMap::from([
+                ("implementer".to_string(), "implementer.md".to_string()),
+                ("auditor".to_string(), "auditor.md".to_string()),
+            ]),
+            protocol_file: "protocol.md".to_string(),
+            parameters,
+            states,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn template_files() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("protocol.md".to_string(), "protocol".to_string()),
+            ("implementer.md".to_string(), "impl".to_string()),
+            ("auditor.md".to_string(), "audit".to_string()),
+        ])
+    }
+
+    fn profile(name: &str, engine: EngineKind) -> ProfileInput {
+        ProfileInput {
+            name: name.to_string(),
+            engine,
+            model: "m".to_string(),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+            secret_env: None,
+        }
+    }
+
+    /// A seeded daemon and the facts a launch request pins.
+    pub struct SeededLaunch {
+        pub app: AppState,
+        pub dir: PathBuf,
+        pub repo: PathBuf,
+        pub spec_path: String,
+        pub project_id: String,
+        pub template_id: String,
+        pub manifest_sha: String,
+        pub host_id: String,
+    }
+
+    impl SeededLaunch {
+        /// A single/us launch request for the seeded facts, with the given role
+        /// overrides and prepared confirmation.
+        pub fn request(
+            &self,
+            roles: BTreeMap<String, String>,
+            prepared: Option<ResolvedSource>,
+        ) -> FlowLaunchRequest {
+            self.request_with_source(&self.spec_path, roles, prepared)
+        }
+
+        /// As `request`, but addressing a specific spec locator, so a test can
+        /// use a locator relative to the project repository.
+        pub fn request_with_source(
+            &self,
+            spec_source: &str,
+            roles: BTreeMap<String, String>,
+            prepared: Option<ResolvedSource>,
+        ) -> FlowLaunchRequest {
+            FlowLaunchRequest {
+                project_id: self.project_id.clone(),
+                spec_source: spec_source.to_string(),
+                review_mode: ReviewMode::Single,
+                decomposition: Decomposition::Us,
+                host_id: self.host_id.clone(),
+                template_id: self.template_id.clone(),
+                template_revision: 1,
+                manifest_sha256: self.manifest_sha.clone(),
+                roles,
+                tracker: None,
+                writeback: false,
+                prepared_source: prepared,
+            }
+        }
+
+        /// Remove the whole temporary workspace.
+        pub fn cleanup(&self) {
+            if let Some(parent) = self.dir.parent() {
+                std::fs::remove_dir_all(parent).ok();
+            }
+        }
+    }
+
+    /// Build a daemon over the given directories with the event store the
+    /// factory returns, seeding every store a valid launch needs. Reused across
+    /// a simulated restart, and with an injected store for failure tests.
+    pub fn build_over_with_store(
+        dir: &Path,
+        repo: &Path,
+        make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
+    ) -> SeededLaunch {
+        let opened = FileEventLog::open(dir).unwrap();
+        let engine = Engine::replay(&opened.events).unwrap();
+        std::fs::create_dir_all(dir.join("projects")).unwrap();
+        std::fs::create_dir_all(dir.join("flows")).unwrap();
+
+        // The repository lives under the temporary base, so the policy's allowed
+        // root is that base; project creation refuses anything else.
+        let allowed = repo.parent().unwrap().to_path_buf();
+        let mut projects = ProjectRegistry::load(
+            ProjectStore::new(&dir.join("projects")),
+            HostPolicy {
+                allowed_root: Some(allowed.clone()),
+                worktrees_root: Some(allowed.join("wt")),
+            },
+        )
+        .unwrap();
+        // Reuse a persisted project on a restart; the id must be stable because
+        // the idempotency key depends on it.
+        let project = match projects.list().first() {
+            Some(existing) => existing.clone(),
+            None => projects
+                .create(
+                    ProjectInput {
+                        name: "Demo".to_string(),
+                        repository: repo.to_path_buf(),
+                        base_branch: "main".to_string(),
+                        scope: ProjectScope {
+                            allowed_providers: vec![PROVIDER.to_string()],
+                        },
+                        bindings: vec![ProviderBinding {
+                            provider_id: PROVIDER.to_string(),
+                            kind: ProviderKind::Specs,
+                        }],
+                    },
+                    now_ms(),
+                )
+                .unwrap(),
+        };
+
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        let templates = TemplatesStore::open(&dir.join("templates")).unwrap();
+        let template = match templates.list().into_iter().next() {
+            Some(existing) => existing,
+            None => templates
+                .import(TemplateBody {
+                    manifest: demo_manifest(),
+                    files: template_files(),
+                })
+                .unwrap(),
+        };
+        let version = template.current();
+        let manifest_sha = version.manifest_sha256.clone();
+        let template_id = template.id.clone();
+
+        // Persist the profiles and assignments so a simulated restart reopens the
+        // same profile ids.
+        let available = [EngineKind::Claude, EngineKind::Codex]
+            .into_iter()
+            .collect();
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        let agents = AgentsStore::open_with(&dir.join("agents"), available).unwrap();
+        if agents.profiles().is_empty() {
+            let p1 = agents
+                .create_profile(profile("impl", EngineKind::Claude))
+                .unwrap();
+            let p2 = agents
+                .create_profile(profile("aud", EngineKind::Codex))
+                .unwrap();
+            let by_role = BTreeMap::from([
+                (Role::Implementer, p1.id.clone()),
+                (Role::Auditor, p2.id.clone()),
+            ]);
+            agents.set_assignments(RoleAssignments { by_role }).unwrap();
+        }
+
+        std::fs::create_dir_all(dir.join("hosts")).unwrap();
+        let hosts = HostsStore::open(&dir.join("hosts")).unwrap();
+        let host = match hosts.hosts().into_iter().next() {
+            Some(existing) => existing,
+            None => hosts
+                .create(HostInput {
+                    name: "local".to_string(),
+                    kind: HostKind::Local,
+                    executor: Executor::Herdr,
+                    address: "local".to_string(),
+                    os: Some("Linux".to_string()),
+                    worktrees_root: repo.join("wt").to_string_lossy().into_owned(),
+                    concurrency_limit: 4,
+                    a2a_scope: Some("demo-scope".to_string()),
+                })
+                .unwrap(),
+        };
+        // Fresh capacity so the preflight host check passes.
+        hosts
+            .record_observation(
+                &host.id,
+                HostHealth::Connected,
+                Some("0.1.23".to_string()),
+                now_ms(),
+            )
+            .unwrap();
+
+        let flows = FlowStore::open(&dir.join("flows")).unwrap();
+        let app = AppState::build_full(
+            engine,
+            make_store(opened.log),
+            agents,
+            projects,
+            SkillsStore::in_memory(),
+            templates,
+            TicketsStore::in_memory(),
+            hosts,
+            SessionsStore::in_memory(),
+            Arc::new(OfflineHerdr),
+            flows,
+        );
+        app.reconcile_launches();
+
+        SeededLaunch {
+            app,
+            dir: dir.to_path_buf(),
+            repo: repo.to_path_buf(),
+            spec_path: repo.join("US.md").to_string_lossy().into_owned(),
+            project_id: project.id,
+            template_id,
+            manifest_sha,
+            host_id: host.id,
+        }
+    }
+
+    /// Build a daemon over the given directories on the durable journal.
+    pub fn build_over(dir: &Path, repo: &Path) -> SeededLaunch {
+        build_over_with_store(dir, repo, |log| Arc::new(log))
+    }
+
+    /// A fresh seeded daemon in a new temporary workspace with an initial spec.
+    pub fn seeded() -> SeededLaunch {
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        build_over(&dir, &repo)
+    }
 }
 
 #[cfg(test)]
@@ -1471,6 +2359,597 @@ mod tests {
         }
         fn load_from(&self, _after_seq: u64, _limit: usize) -> io::Result<Vec<Event>> {
             Ok(Vec::new())
+        }
+    }
+
+    mod flow_launch_daemon {
+        use super::*;
+        use a2a_core::flow_launch::{Decomposition, LaunchManifest, ResolvedSource, ReviewMode};
+        use std::path::PathBuf;
+
+        /// An app backed by a real journal in a temp dir, so launch detection can
+        /// read committed events. The flow store starts empty and in memory.
+        fn flow_app() -> (AppState, PathBuf) {
+            let dir = std::env::temp_dir().join(format!("a2a-flow-state-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let opened = FileEventLog::open(&dir).unwrap();
+            let engine = Engine::replay(&opened.events).unwrap();
+            let app = AppState::with_execution(
+                engine,
+                Arc::new(opened.log),
+                HostsStore::in_memory(),
+                SessionsStore::in_memory(),
+                Arc::new(OfflineHerdr),
+            );
+            (app, dir)
+        }
+
+        /// Append a transition to the journal and commit it, mirroring the launch
+        /// commit path. The launch id tags only the `Started`.
+        fn commit(app: &AppState, command: Command, launch_id: Option<String>) -> Event {
+            let mut engine = app.inner.engine.lock().unwrap();
+            let event = engine.prepare_labeled(command, 1_000, launch_id).unwrap();
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+            event
+        }
+
+        fn manifest() -> LaunchManifest {
+            LaunchManifest {
+                project_id: "p".to_string(),
+                source: ResolvedSource {
+                    project_id: "p".to_string(),
+                    repository: "/repos/demo".to_string(),
+                    provider_id: Some("specs".to_string()),
+                    locator: "US.md".to_string(),
+                    spec_sha256: "abc".to_string(),
+                    base_branch: "main".to_string(),
+                    base_sha: Some("deadbeef".to_string()),
+                },
+                review_mode: ReviewMode::Single,
+                decomposition: Decomposition::Us,
+                host_id: "h".to_string(),
+                template_id: "t".to_string(),
+                template_revision: 1,
+                manifest_sha256: "sha".to_string(),
+                roles: std::collections::BTreeMap::new(),
+                requested_roles: std::collections::BTreeMap::new(),
+                tracker: None,
+                writeback: true,
+            }
+        }
+
+        fn seed(app: &AppState, run_id: &str, launch_seq: u64) {
+            app.inner
+                .flows
+                .put_pending(FlowRecord {
+                    run_id: run_id.to_string(),
+                    key: format!("key-{run_id}"),
+                    launch_seq,
+                    manifest: manifest(),
+                    status: FlowStatus::Launched,
+                    created_at_ms: 1,
+                })
+                .unwrap();
+        }
+
+        #[test]
+        fn ca03_a_launched_flow_is_listed_with_its_state() {
+            let (app, dir) = flow_app();
+            commit(&app, Command::Start, Some("R".to_string()));
+            seed(&app, "R", 1);
+            let runs = app.list_flows();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].run_id, "R");
+            assert_eq!(runs[0].state, FlowState::Running);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn a_launched_run_stays_detectable_after_pause_and_stop() {
+            let (app, dir) = flow_app();
+            commit(&app, Command::Start, Some("R".to_string()));
+            seed(&app, "R", 1);
+            commit(&app, Command::Pause, None);
+            commit(&app, Command::Stop, None);
+            let runs = app.list_flows();
+            assert_eq!(runs.len(), 1, "the launched run is still listed");
+            assert_eq!(runs[0].state, FlowState::Stopped);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn p012_01_a_reused_sequence_does_not_promote_the_manifest() {
+            let (app, dir) = flow_app();
+            // A historical Start (no launch id) takes sequence 1.
+            commit(&app, Command::Start, None);
+            // The wizard manifest expects its own Started at sequence 1.
+            seed(&app, "R", 1);
+            // The event at seq 1 does not carry R, so the run never launched.
+            assert!(app.list_flows().is_empty());
+            app.reconcile_launches();
+            assert_eq!(
+                app.inner.flows.get("R").unwrap().status,
+                FlowStatus::Aborted
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn reconcile_aborts_an_intention_with_no_committing_event() {
+            let (app, dir) = flow_app();
+            // No event was appended; the engine stays idle.
+            seed(&app, "R", 1);
+            assert!(app.list_flows().is_empty());
+            app.reconcile_launches();
+            assert_eq!(
+                app.inner.flows.get("R").unwrap().status,
+                FlowStatus::Aborted
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Launches driven through the real service entry points on a fully seeded
+    /// daemon: a validatable project with a git repository, a registered
+    /// workflow, engine profiles with assignments, and a host with fresh
+    /// capacity. These exercise preflight, dry run and launch end to end, the
+    /// paths a hand-journaled fixture cannot cover.
+    /// Launches driven through the real service entry points on a fully seeded
+    /// daemon, with the seeding shared from `crate::state::test_support`. These
+    /// exercise preflight, dry run and launch end to end, and a real append
+    /// failure, paths a hand-journaled fixture cannot cover.
+    mod flow_launch_service {
+        use super::*;
+        use crate::state::test_support::{build_over, build_over_with_store, init_repo, seeded};
+        use a2a_core::flow_launch::FailureCode;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// An event store that fails `append` while armed, then delegates once
+        /// disarmed, to drive the exact path a real append failure takes.
+        struct FailAppendStore {
+            inner: FileEventLog,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl EventStore for FailAppendStore {
+            fn append(&self, event: &Event) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("injected append failure"));
+                }
+                self.inner.append(event)
+            }
+            fn load(&self) -> io::Result<Vec<Event>> {
+                self.inner.load()
+            }
+            fn load_from(&self, after_seq: u64, limit: usize) -> io::Result<Vec<Event>> {
+                self.inner.load_from(after_seq, limit)
+            }
+        }
+
+        #[tokio::test]
+        async fn a_valid_launch_goes_through_the_real_path_and_lists_the_run() {
+            let s = seeded();
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(dry.ok, "dry run should pass: {:?}", dry.failures);
+
+            let outcome = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+                .await
+                .unwrap();
+            assert!(outcome.launched, "{:?}", outcome.preflight);
+            let run = outcome.run.unwrap();
+            assert_eq!(run.state, FlowState::Running);
+
+            let flows = s.app.list_flows();
+            assert_eq!(flows.len(), 1);
+            assert_eq!(flows[0].run_id, run.run_id);
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_dry_run_through_the_service_has_no_effect() {
+            let s = seeded();
+            let before = s.app.events_since(0, 100).unwrap();
+            let _ = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert_eq!(s.app.events_since(0, 100).unwrap(), before);
+            assert!(s.app.list_flows().is_empty());
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn the_chosen_role_profiles_are_validated_not_only_the_global_defaults() {
+            let s = seeded();
+            // The global auditor is valid, but the request overrides it with an
+            // unknown profile; the preflight must validate the chosen value.
+            let roles = BTreeMap::from([("auditor".to_string(), "ghost".to_string())]);
+            let view = s.app.preflight_flow(s.request(roles, None)).await.unwrap();
+            assert!(!view.ok);
+            assert!(view
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::ProfileMissing));
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_launch_without_a_preparation_is_refused() {
+            let s = seeded();
+            let outcome = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(!outcome.launched);
+            assert!(outcome
+                .preflight
+                .unwrap()
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::SourceChanged));
+            assert!(s.app.list_flows().is_empty());
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_source_change_between_preparation_and_launch_is_refused() {
+            let s = seeded();
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            // The spec content drifts after the confirmation was captured.
+            std::fs::write(s.repo.join("US.md"), "# Spec\n\nChanged.\n").unwrap();
+            let outcome = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+                .await
+                .unwrap();
+            assert!(!outcome.launched);
+            assert!(outcome
+                .preflight
+                .unwrap()
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::SourceChanged));
+            assert!(s.app.list_flows().is_empty());
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_replay_returns_the_same_run_after_restart_and_a_source_change() {
+            let s = seeded();
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            let prepared = dry.resolved_source.clone();
+            let first = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(first.launched);
+            let run_id = first.run.unwrap().run_id;
+
+            // Restart: drop the whole daemon to release the journal lock, then a
+            // fresh daemon over the same journal and flow store, a source change,
+            // and the same confirmed request replayed.
+            let dir = s.dir.clone();
+            let repo = s.repo.clone();
+            drop(s);
+            let s2 = build_over(&dir, &repo);
+            std::fs::write(repo.join("US.md"), "# Spec\n\nDrifted.\n").unwrap();
+            let replay = s2
+                .app
+                .launch_flow(s2.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(replay.launched);
+            assert_eq!(
+                replay.run.unwrap().run_id,
+                run_id,
+                "replay returns the same run"
+            );
+            // No second Started was appended.
+            let starts = s2
+                .app
+                .events_since(0, 100)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == EventKind::Started)
+                .count();
+            assert_eq!(starts, 1);
+            s2.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_different_request_while_a_flow_is_active_is_refused() {
+            let s = seeded();
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            let first = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+                .await
+                .unwrap();
+            assert!(first.launched);
+
+            // A request with a different key (writeback flips) while the flow is
+            // active is refused as already active, not launched again.
+            let mut other = s.request(BTreeMap::new(), Some(dry.resolved_source.clone()));
+            other.writeback = true;
+            let outcome = s.app.launch_flow(other).await.unwrap();
+            assert!(!outcome.launched);
+            assert!(outcome
+                .preflight
+                .unwrap()
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::FlowAlreadyActive));
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn the_persisted_manifest_keeps_the_globally_resolved_roles() {
+            let s = seeded();
+            // The request states no role overrides and relies on the global
+            // preferences for every role.
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            let launched = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+                .await
+                .unwrap();
+            assert!(launched.launched);
+            let run_id = launched.run.unwrap().run_id;
+
+            // The persisted manifest still records the profiles resolved from the
+            // globals for every topology role, while the replay identity keeps
+            // only the explicit overrides, here none.
+            let records = s.app.inner.flows.runs();
+            let record = records.iter().find(|r| r.run_id == run_id).unwrap();
+            assert!(record.manifest.roles.contains_key("implementer"));
+            assert!(record.manifest.roles.contains_key("auditor"));
+            assert!(record.manifest.requested_roles.is_empty());
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_replay_survives_a_global_role_preference_change() {
+            let s = seeded();
+            // The request omits role assignments and relies on the global
+            // preferences, so its identity must not move when a preference does.
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            let prepared = dry.resolved_source.clone();
+            let first = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(first.launched);
+            let run_id = first.run.unwrap().run_id;
+
+            // Point the global auditor at the other valid profile.
+            let profiles = s.app.inner.agents.profiles();
+            let other = profiles
+                .iter()
+                .find(|p| p.engine == EngineKind::Claude)
+                .map(|p| p.id.clone())
+                .unwrap();
+            let implementer = other.clone();
+            s.app
+                .inner
+                .agents
+                .set_assignments(RoleAssignments {
+                    by_role: BTreeMap::from([
+                        (Role::Implementer, implementer),
+                        (Role::Auditor, other),
+                    ]),
+                })
+                .unwrap();
+
+            // The same omitted-roles request replays to the same run, not a 409.
+            let replay = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(replay.launched, "{:?}", replay.preflight);
+            assert_eq!(replay.run.unwrap().run_id, run_id);
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_relative_locator_resolves_within_the_project_repository() {
+            let s = seeded();
+            // A locator relative to the project repository resolves and launches.
+            let dry = s
+                .app
+                .preflight_flow(s.request_with_source("US.md", BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(
+                dry.ok,
+                "relative locator should resolve: {:?}",
+                dry.failures
+            );
+            let outcome = s
+                .app
+                .launch_flow(s.request_with_source(
+                    "US.md",
+                    BTreeMap::new(),
+                    Some(dry.resolved_source.clone()),
+                ))
+                .await
+                .unwrap();
+            assert!(outcome.launched);
+
+            // An absolute path outside the repository is never read or resolved.
+            let s2 = seeded();
+            let outside = s2
+                .app
+                .preflight_flow(s2.request_with_source("/etc/hostname", BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(!outside.ok);
+            assert!(outside
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::SourceMissing));
+            s.cleanup();
+            s2.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_directory_locator_with_an_in_repo_markdown_resolves() {
+            let s = seeded();
+            let specdir = s.repo.join("spec");
+            std::fs::create_dir_all(&specdir).unwrap();
+            std::fs::write(specdir.join("README.md"), "# Dir spec\n\nbody\n").unwrap();
+            let dry = s
+                .app
+                .preflight_flow(s.request_with_source(
+                    &specdir.to_string_lossy(),
+                    BTreeMap::new(),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert!(
+                dry.ok,
+                "directory should resolve to its file: {:?}",
+                dry.failures
+            );
+            s.cleanup();
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_locator_whose_markdown_escapes_the_repo_is_refused() {
+            let s = seeded();
+            // A real Markdown file outside the repository (in the temp base).
+            let outside = s.repo.parent().unwrap().join("outside.md");
+            std::fs::write(&outside, "# Outside\n\nleaked\n").unwrap();
+            // An in-repo directory whose only Markdown is a symlink to it.
+            let specdir = s.repo.join("specs");
+            std::fs::create_dir_all(&specdir).unwrap();
+            std::os::unix::fs::symlink(&outside, specdir.join("US.md")).unwrap();
+
+            // The directory is inside the repo, but its resolved file escapes it,
+            // so the scope applied to the final destination refuses the launch
+            // and nothing outside the repository is read.
+            let dry = s
+                .app
+                .preflight_flow(s.request_with_source(
+                    &specdir.to_string_lossy(),
+                    BTreeMap::new(),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert!(!dry.ok);
+            assert!(dry
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::SourceMissing));
+            s.cleanup();
+        }
+
+        #[tokio::test]
+        async fn a_real_append_failure_then_a_historical_start_is_never_a_replay() {
+            let base = std::env::temp_dir().join(format!("a2a-flow-fail-{}", Uuid::new_v4()));
+            let dir = base.join("state");
+            let repo = base.join("repo");
+            std::fs::create_dir_all(&dir).unwrap();
+            init_repo(&repo);
+            std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+
+            // A store that fails the launch's single commit append.
+            let armed = Arc::new(AtomicBool::new(true));
+            let armed_for_store = armed.clone();
+            let s = build_over_with_store(&dir, &repo, move |log| {
+                Arc::new(FailAppendStore {
+                    inner: log,
+                    fail: armed_for_store,
+                })
+            });
+
+            let dry = s
+                .app
+                .preflight_flow(s.request(BTreeMap::new(), None))
+                .await
+                .unwrap();
+            assert!(dry.ok, "{:?}", dry.failures);
+            let prepared = dry.resolved_source.clone();
+            let failed = s
+                .app
+                .launch_flow(s.request(BTreeMap::new(), Some(prepared.clone())))
+                .await;
+            assert!(
+                matches!(failed, Err(FlowError::Persist(_))),
+                "the commit append must fail"
+            );
+            // No Started committed: the intention never became a run.
+            assert!(s.app.list_flows().is_empty());
+
+            // Disarm, then a historical plain Start lands at the same sequence
+            // the aborted intention expected.
+            armed.store(false, Ordering::SeqCst);
+            let session = uuid::Uuid::parse_str(&s.app.open_session().session_id).unwrap();
+            s.app.submit(session, Command::Start).unwrap();
+
+            // Restart over the same journal and flow store, then reconcile.
+            let dir2 = s.dir.clone();
+            let repo2 = s.repo.clone();
+            drop(s);
+            let s2 = build_over(&dir2, &repo2);
+
+            // The dead intention is not listed, and replaying the wizard request
+            // never returns it as a committed success.
+            assert!(s2
+                .app
+                .list_flows()
+                .iter()
+                .all(|f| f.state != FlowState::Idle));
+            let replay = s2
+                .app
+                .launch_flow(s2.request(BTreeMap::new(), Some(prepared.clone())))
+                .await
+                .unwrap();
+            assert!(
+                !replay.launched,
+                "a dead intention must never replay as success"
+            );
+            assert!(replay
+                .preflight
+                .unwrap()
+                .failures
+                .iter()
+                .any(|f| f.code == FailureCode::FlowAlreadyActive));
+            s2.cleanup();
         }
     }
 }

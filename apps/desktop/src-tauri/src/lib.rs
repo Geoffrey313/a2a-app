@@ -33,10 +33,10 @@ use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
 use a2a_daemon::config::{DaemonConfig, EnvInputs};
 use a2a_daemon::dto::{
-    AttachedSpec, AttachedSpecView, EngineProfileDto, HostView, ImportWorkflowRequest,
-    NewVersionRequest, ResolvedSpec, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
-    StateView, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary,
-    WorkflowVersionMeta,
+    AttachedSpec, AttachedSpecView, EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView,
+    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
+    SessionHandshake, SessionLogView, SkillDetail, SkillSummary, StateView, ValidationOutcome,
+    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
 };
 use a2a_daemon::skills_store::SkillInput;
 use a2a_daemon::tickets_store::{TicketInput, TicketPatch};
@@ -528,6 +528,44 @@ async fn project_launch_intent(
 }
 
 #[tauri::command]
+async fn flow_preflight(
+    state: State<'_, DesktopState>,
+    request: FlowLaunchRequest,
+) -> Result<PreflightView, CommandError> {
+    client::flow_preflight(&state.client, &state.base, &request)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn flow_dry_run(
+    state: State<'_, DesktopState>,
+    request: FlowLaunchRequest,
+) -> Result<PreflightView, CommandError> {
+    client::flow_dry_run(&state.client, &state.base, &request)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn flow_launch(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    request: FlowLaunchRequest,
+) -> Result<LaunchOutcome, CommandError> {
+    client::flow_launch(&state.client, &state.base, &session_id, &request)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn list_flows(state: State<'_, DesktopState>) -> Result<Vec<FlowRunView>, CommandError> {
+    client::list_flows(&state.client, &state.base)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 async fn add_worktree(
     state: State<'_, DesktopState>,
     session_id: String,
@@ -954,6 +992,10 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             delete_project,
             validate_project,
             project_launch_intent,
+            flow_preflight,
+            flow_dry_run,
+            flow_launch,
+            list_flows,
             confirm_workspace_folder,
             add_worktree,
             remove_worktree,
@@ -1025,6 +1067,22 @@ mod tests {
             worktrees_root: None,
         })
         .await
+    }
+
+    // Serve a daemon seeded for a valid launch and return its base URL with the
+    // facts a launch request pins. The seeding sets fresh host capacity, which
+    // no HTTP route can do, so a nominal launch is only reachable this way.
+    async fn spawn_seeded_daemon() -> (String, a2a_daemon::state::test_support::SeededLaunch) {
+        let seeded = a2a_daemon::state::test_support::seeded();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = seeded.app.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, a2a_daemon::api::router(state))
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), seeded)
     }
 
     fn invoke(
@@ -1128,6 +1186,142 @@ mod tests {
             .expect("flow-event not emitted in time")
             .expect("relay channel closed");
         assert_eq!(emitted.seq, 1);
+    }
+
+    // The New Flow IPC commands reach the daemon: listing is empty on a fresh
+    // daemon, a dry run of an unknown project refuses with a typed reason and
+    // writes nothing (CA-02), and a launch of that same config is refused across
+    // the boundary as a decoded outcome, not a transport error, leaving the
+    // listing empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flow_ipc_commands_reach_the_daemon_without_effect() {
+        let base = spawn_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let flows: Vec<FlowRunView> = serde_json::from_value(body_json(
+            invoke(&webview, "list_flows", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert!(flows.is_empty());
+
+        let request = json!({
+            "project_id": "ghost",
+            "spec_source": "",
+            "review_mode": "single",
+            "decomposition": "us",
+            "host_id": "none",
+            "template_id": "none",
+            "template_revision": 1,
+            "manifest_sha256": "",
+            "roles": {},
+        });
+        let view: PreflightView = serde_json::from_value(body_json(
+            invoke(&webview, "flow_dry_run", json!({ "request": request })).unwrap(),
+        ))
+        .unwrap();
+        assert!(!view.ok);
+        assert!(view
+            .failures
+            .iter()
+            .any(|f| f.code == a2a_core::flow_launch::FailureCode::ProjectInvalid));
+
+        // Start the flow through IPC. The daemon refuses with 409; the client
+        // decodes the body into an outcome instead of failing the command.
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+        let outcome: LaunchOutcome = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "flow_launch",
+                json!({ "sessionId": handshake.session_id, "request": request }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert!(!outcome.launched);
+        assert!(outcome.run.is_none());
+        assert!(outcome
+            .preflight
+            .expect("a refused launch carries its preflight")
+            .failures
+            .iter()
+            .any(|f| f.code == a2a_core::flow_launch::FailureCode::ProjectInvalid));
+
+        let after: Vec<FlowRunView> = serde_json::from_value(body_json(
+            invoke(&webview, "list_flows", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert!(after.is_empty());
+    }
+
+    // A fully valid launch driven through the New Flow IPC commands: a passing
+    // dry run, then Start carrying the confirmation, and the run then surfaces
+    // in Active Flows (CA-03), all across the real command boundary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_valid_launch_through_ipc_appears_in_active_flows() {
+        let (base, seeded) = spawn_seeded_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let request =
+            serde_json::to_value(seeded.request(std::collections::BTreeMap::new(), None)).unwrap();
+        let dry =
+            body_json(invoke(&webview, "flow_dry_run", json!({ "request": request })).unwrap());
+        assert!(dry["ok"].as_bool().unwrap(), "dry run should pass: {dry}");
+
+        // Start carries the captured resolution as prepared_source.
+        let mut launch_request = request.clone();
+        launch_request["prepared_source"] = dry["resolved_source"].clone();
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+        let outcome = body_json(
+            invoke(
+                &webview,
+                "flow_launch",
+                json!({ "sessionId": handshake.session_id, "request": launch_request }),
+            )
+            .unwrap(),
+        );
+        assert!(
+            outcome["launched"].as_bool().unwrap(),
+            "launch should succeed: {outcome}"
+        );
+        let run_id = outcome["run"]["run_id"].as_str().unwrap().to_string();
+
+        let flows = body_json(invoke(&webview, "list_flows", json!({})).unwrap());
+        assert!(flows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["run_id"].as_str() == Some(run_id.as_str())));
+        seeded.cleanup();
     }
 
     // The local client must not follow a redirect to another origin: it returns

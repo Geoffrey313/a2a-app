@@ -31,6 +31,8 @@ tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
+# Enable the daemon's launch-seeding helpers for the New Flow IPC test only.
+a2a-daemon = { workspace = true, features = ["test-support"] }
 axum = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net"] }

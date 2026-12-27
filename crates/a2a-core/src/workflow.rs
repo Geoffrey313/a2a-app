@@ -42,6 +42,12 @@ pub enum EventKind {
 }
 
 /// An ordered, durable record of one accepted transition.
+///
+/// `launch_id` tags the `Started` event of a flow launch with that launch's
+/// run identifier, so a persisted launch can be matched to the exact event
+/// that committed it rather than to a sequence a failed append may leave
+/// reusable. It is absent on every other transition and on events written
+/// before this field existed; such a line still deserializes and replays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub schema_version: u32,
@@ -49,6 +55,8 @@ pub struct Event {
     pub kind: EventKind,
     pub state: FlowState,
     pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
 }
 
 /// A command rejected by the service.
@@ -137,6 +145,19 @@ impl Engine {
     /// Validate a command and produce the event it would commit, without
     /// mutating. `at_ms` is the caller's UNIX epoch timestamp in milliseconds.
     pub fn prepare(&self, command: Command, at_ms: u64) -> Result<Event, CommandError> {
+        self.prepare_labeled(command, at_ms, None)
+    }
+
+    /// Like [`Engine::prepare`], but tags the produced event with a launch
+    /// identifier. A flow launch passes the run's id so its `Started` event
+    /// carries it; a later match on that id, not on the sequence, decides
+    /// whether a persisted launch committed. Other callers pass `None`.
+    pub fn prepare_labeled(
+        &self,
+        command: Command,
+        at_ms: u64,
+        launch_id: Option<String>,
+    ) -> Result<Event, CommandError> {
         let (state, kind) = transition(self.state, command)?;
         Ok(Event {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -144,6 +165,7 @@ impl Engine {
             kind,
             state,
             at_ms,
+            launch_id,
         })
     }
 
@@ -287,6 +309,7 @@ mod tests {
             kind: EventKind::Started,
             state: FlowState::Running,
             at_ms: 0,
+            launch_id: None,
         };
         assert_eq!(
             Engine::replay(&[event]).unwrap_err(),
@@ -306,6 +329,7 @@ mod tests {
             kind: EventKind::Started,
             state: FlowState::Paused,
             at_ms: 0,
+            launch_id: None,
         };
         assert_eq!(
             Engine::replay(&[event]).unwrap_err(),

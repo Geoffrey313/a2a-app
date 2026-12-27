@@ -5,6 +5,8 @@ import {
   Cpu,
   FileText,
   FolderGit2,
+  PlusCircle,
+  Radio,
   Rocket,
   Server,
   TicketCheck,
@@ -22,6 +24,8 @@ import { TicketsScreen } from './tickets/TicketsScreen';
 import { ExecutionScreen } from './execution/ExecutionScreen';
 import { ProjectsView } from './projects/ProjectsView';
 import { NewFlowEntry } from './projects/NewFlowEntry';
+import { NewFlowScreen } from './newflow/NewFlowScreen';
+import { ActiveFlowsScreen } from './activeflows/ActiveFlowsScreen';
 import { useProjects } from './projects/useProjects';
 import { ipcGateway } from './projects/gateway';
 import type { LaunchIntent } from './projects/types';
@@ -33,6 +37,8 @@ import { openSession } from './api/ipc';
 
 type View =
   | 'flow'
+  | 'newflow'
+  | 'activeflows'
   | 'agents'
   | 'skills'
   | 'projects'
@@ -47,6 +53,8 @@ const NAV: SidebarGroup[] = [
     id: 'nav',
     items: [
       { id: 'flow', label: 'Flow', icon: <Activity size={15} /> },
+      { id: 'newflow', label: 'New flow', icon: <PlusCircle size={15} /> },
+      { id: 'activeflows', label: 'Active flows', icon: <Radio size={15} /> },
       { id: 'agents', label: 'Agents', icon: <Cpu size={15} /> },
       { id: 'skills', label: 'Skills', icon: <BookOpen size={15} /> },
       { id: 'workflows', label: 'Workflows', icon: <Workflow size={15} /> },
@@ -133,6 +141,10 @@ export default function App() {
         }
       >
         {view === 'flow' && <FlowView />}
+        {view === 'newflow' && (
+          <NewFlowScreen intent={shownIntent} onLaunched={() => setView('activeflows')} />
+        )}
+        {view === 'activeflows' && <ActiveFlowsScreen />}
         {view === 'agents' && <AgentsScreen />}
         {view === 'skills' && <SkillsScreen />}
         {view === 'workflows' && <WorkflowsScreen />}

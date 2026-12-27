@@ -1,0 +1,148 @@
+.screen {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.heading {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  margin: 0;
+  color: var(--text);
+}
+
+.subheading {
+  color: var(--muted);
+  margin: 0;
+}
+
+.stepper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.step,
+.stepCurrent {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-sm);
+  color: var(--muted);
+  background: var(--panel);
+}
+
+.stepCurrent {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.stepIndex {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--edge);
+  color: var(--text);
+  font-size: var(--font-size-sm);
+}
+
+.stepCurrent .stepIndex {
+  background: var(--accent);
+  color: var(--accent-fg, #fff);
+}
+
+.error {
+  color: var(--red);
+  margin: 0;
+}
+
+.panel {
+  padding: var(--space-1);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 360px;
+}
+
+.meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+}
+
+.meta dt {
+  color: var(--muted);
+  margin: 0;
+}
+
+.meta dd {
+  margin: 0;
+  color: var(--text);
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  word-break: break-all;
+}
+
+.muted {
+  color: var(--muted);
+  margin: 0;
+}
+
+.actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.verdict {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.failures {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+  color: var(--text);
+}
+
+.failureCode {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--red);
+}
+
+.launched {
+  margin: var(--space-2) 0 0;
+  color: var(--text);
+}
+
+.nav {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+}

@@ -4,19 +4,26 @@
 // without a daemon. A production WebView always runs inside Tauri.
 
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import type { Project } from '../projects/types';
 import type {
   EngineProfileDto,
   EngineType,
   ExecSession,
+  Failure,
+  FlowLaunchRequest,
+  FlowRunView,
   HostInput,
   HostView,
   ImportWorkflowRequest,
+  LaunchOutcome,
   NewVersionRequest,
   PipelineStage,
+  PreflightView,
   ProfileInput,
   ProfileTestStatus,
   Role,
   RoleAssignments,
+  SessionHandshake,
   SessionLogView,
   SkillDetail,
   SkillInput,
@@ -81,6 +88,25 @@ let fixtureProfiles: EngineProfileDto[] = [
 
 let fixtureRoles: RoleAssignments = { implementer: 'preview-codex' };
 
+function freshFlowProjectFixtures(): Project[] {
+  return [
+    {
+      id: 'preview-project',
+      name: 'Demo project',
+      repository: '/repos/demo',
+      base_branch: 'main',
+      scope: { allowed_providers: [] },
+      bindings: [],
+      worktrees: [],
+      created_at_ms: 0,
+      updated_at_ms: 0,
+    },
+  ];
+}
+
+let fixtureFlowProjects: Project[] = freshFlowProjectFixtures();
+let fixtureFlows: FlowRunView[] = [];
+
 /** Reset the in-memory fixtures. Used by tests of the preview path. */
 export function resetDevFixtures(): void {
   fixtureProfiles = [
@@ -108,6 +134,51 @@ export function resetDevFixtures(): void {
   fixtureTickets = freshTicketFixtures();
   fixtureHosts = freshHostFixtures();
   fixtureSessions = freshSessionFixtures();
+  fixtureFlowProjects = freshFlowProjectFixtures();
+  fixtureFlows = [];
+}
+
+/** The roles a review topology needs, mirroring the daemon. */
+function previewRequiredRoles(mode: string): string[] {
+  return mode === 'multi'
+    ? ['implementer', 'a1', 'a2', 'arbitrator']
+    : ['implementer', 'auditor'];
+}
+
+/** Evaluate a launch request with the same shape of verdict as the daemon. */
+function previewPreflight(request: FlowLaunchRequest): PreflightView {
+  const failures: Failure[] = [];
+  const project = fixtureFlowProjects.find((p) => p.id === request.project_id) ?? null;
+  if (!project) {
+    failures.push({ code: 'project_invalid', message: 'Unknown project.' });
+  }
+  if (request.template_id.trim() === '') {
+    failures.push({ code: 'workflow_unknown', message: 'No workflow selected.' });
+  } else if (request.manifest_sha256.trim() === '') {
+    failures.push({ code: 'workflow_version_conflict', message: 'Workflow revision not pinned.' });
+  }
+  for (const role of previewRequiredRoles(request.review_mode)) {
+    if (!request.roles[role]) {
+      failures.push({ code: 'roles_incomplete', message: `Role ${role} is unassigned.` });
+    }
+  }
+  if (request.host_id.trim() === '') {
+    failures.push({ code: 'host_unreachable', message: 'No host selected.' });
+  }
+  return {
+    ok: failures.length === 0,
+    failures,
+    resolved_source: {
+      project_id: request.project_id,
+      repository: project?.repository ?? '',
+      provider_id: null,
+      locator: request.spec_source,
+      spec_sha256: `preview-${request.spec_source}`,
+      base_branch: project?.base_branch ?? '',
+      base_sha: 'preview-base',
+    },
+    manifest_key: `preview-${request.project_id}-${request.template_id}`,
+  };
 }
 
 /** Evaluate a fixture profile with the same precedence as the daemon. */
@@ -958,6 +1029,66 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       fixtureTickets = fixtureTickets.filter((t) => t.id !== id);
       return Promise.resolve(undefined as unknown as T);
     }
+    case 'open_session':
+      return Promise.resolve({
+        session_id: 'preview',
+        protocol_version: 1,
+        state: 'idle',
+        cursor: 0,
+      } as SessionHandshake as unknown as T);
+    case 'list_projects':
+      return Promise.resolve(fixtureFlowProjects.slice() as unknown as T);
+    case 'flow_preflight':
+    case 'flow_dry_run':
+      return Promise.resolve(
+        previewPreflight(args?.request as FlowLaunchRequest) as unknown as T,
+      );
+    case 'flow_launch': {
+      const request = args?.request as FlowLaunchRequest;
+      const preflight = previewPreflight(request);
+      // A launch must carry the confirmation a dry run captured, and it must
+      // still match the current resolution, like the daemon.
+      const prepared = request.prepared_source ?? null;
+      const current = preflight.resolved_source;
+      const drifted =
+        !prepared ||
+        prepared.spec_sha256 !== current.spec_sha256 ||
+        prepared.base_sha !== current.base_sha ||
+        prepared.locator !== current.locator;
+      if (drifted) {
+        preflight.ok = false;
+        preflight.failures = [
+          ...preflight.failures,
+          {
+            code: 'source_changed',
+            message: prepared
+              ? 'The source changed since the dry run; run a dry run again.'
+              : 'The launch was not prepared; run a dry run first.',
+          },
+        ];
+      }
+      if (!preflight.ok) {
+        const outcome: LaunchOutcome = { launched: false, run: null, preflight };
+        return Promise.resolve(outcome as unknown as T);
+      }
+      const run: FlowRunView = {
+        run_id: `preview-run-${fixtureFlows.length + 1}`,
+        flow_id: PREVIEW_FLOW_ID,
+        state: 'running',
+        project_id: request.project_id,
+        review_mode: request.review_mode,
+        decomposition: request.decomposition,
+        host_id: request.host_id,
+        template_id: request.template_id,
+        template_revision: request.template_revision,
+        launched_at_ms: 0,
+      };
+      fixtureFlows = [...fixtureFlows, run];
+      const outcome: LaunchOutcome = { launched: true, run, preflight: null };
+      return Promise.resolve(outcome as unknown as T);
+    }
+    case 'list_flows':
+      return Promise.resolve(fixtureFlows.slice() as unknown as T);
     default:
       return Promise.reject(new Error(`no preview fixture for command ${cmd}`));
   }

@@ -85,6 +85,40 @@ function tauriStub(fixture) {
   // refusal and refusal to delete a still-referenced ticket.
   const LOCAL_FLOW = 'local';
   let tickets = (fixture.tickets ?? []).map((t) => ({ ...t }));
+  // Launched flows, appended by a successful launch and read by Active flows.
+  let flows = (fixture.flows ?? []).map((f) => ({ ...f }));
+  const requiredRoles = (mode) =>
+    mode === 'multi' ? ['implementer', 'a1', 'a2', 'arbitrator'] : ['implementer', 'auditor'];
+  const preflightOf = (request) => {
+    const failures = [];
+    const project = (fixture.projects ?? []).find((p) => p.id === request.project_id);
+    if (!project) failures.push({ code: 'project_invalid', message: 'Unknown project.' });
+    if (!request.template_id) {
+      failures.push({ code: 'workflow_unknown', message: 'No workflow selected.' });
+    } else if (!request.manifest_sha256) {
+      failures.push({ code: 'workflow_version_conflict', message: 'Workflow revision not pinned.' });
+    }
+    for (const role of requiredRoles(request.review_mode)) {
+      if (!request.roles?.[role]) {
+        failures.push({ code: 'roles_incomplete', message: `Role ${role} is unassigned.` });
+      }
+    }
+    if (!request.host_id) failures.push({ code: 'host_unreachable', message: 'No host selected.' });
+    return {
+      ok: failures.length === 0,
+      failures,
+      resolved_source: {
+        project_id: request.project_id ?? '',
+        repository: project?.repository ?? '',
+        provider_id: null,
+        locator: request.spec_source ?? '',
+        spec_sha256: `preview-${request.spec_source ?? ''}`,
+        base_branch: project?.base_branch ?? '',
+        base_sha: 'preview-base',
+      },
+      manifest_key: `preview-${request.project_id}-${request.template_id}`,
+    };
+  };
   const hasCycle = (set) => {
     const byId = new Map(set.map((t) => [t.id, t]));
     const mark = new Map();
@@ -292,6 +326,71 @@ function tauriStub(fixture) {
             tracker: null,
             execution: null,
           };
+        case 'list_workflows':
+          return fixture.workflows ?? [];
+        case 'get_workflow': {
+          const detail = (fixture.workflows ?? []).find((w) => w.id === args.id);
+          if (!detail) throw 'unknown_workflow: no such workflow';
+          return {
+            ...detail,
+            manifest: {},
+            manifest_yaml: '',
+            files: {},
+            versions: [
+              { revision: detail.revision, manifest_sha256: `sha-${detail.id}`, created_at_ms: 0 },
+            ],
+          };
+        }
+        case 'list_engines':
+          return fixture.engines ?? [];
+        case 'list_engine_types':
+          return [];
+        case 'get_role_assignments':
+          return fixture.roleAssignments ?? {};
+        case 'flow_preflight':
+        case 'flow_dry_run':
+          return preflightOf(args.request ?? {});
+        case 'flow_launch': {
+          const request = args.request ?? {};
+          const preflight = preflightOf(request);
+          // The launch must carry the dry run's confirmation and still match it.
+          const prepared = request.prepared_source ?? null;
+          const current = preflight.resolved_source;
+          const drifted =
+            !prepared ||
+            prepared.spec_sha256 !== current.spec_sha256 ||
+            prepared.base_sha !== current.base_sha ||
+            prepared.locator !== current.locator;
+          if (drifted) {
+            preflight.ok = false;
+            preflight.failures = [
+              ...preflight.failures,
+              {
+                code: 'source_changed',
+                message: prepared
+                  ? 'The source changed since the dry run; run a dry run again.'
+                  : 'The launch was not prepared; run a dry run first.',
+              },
+            ];
+          }
+          if (!preflight.ok) return { launched: false, run: null, preflight };
+          const run = {
+            run_id: `preview-run-${flows.length + 1}`,
+            flow_id: LOCAL_FLOW,
+            state: 'running',
+            project_id: request.project_id,
+            review_mode: request.review_mode,
+            decomposition: request.decomposition,
+            host_id: request.host_id,
+            template_id: request.template_id,
+            template_revision: request.template_revision,
+            launched_at_ms: 0,
+          };
+          flows = [...flows, run];
+          return { launched: true, run, preflight: null };
+        }
+        case 'list_flows':
+          return flows.slice();
         default:
           return null;
       }
@@ -452,6 +551,31 @@ async function main() {
       'local:t1':
         'TOKEN=\u00abredacted\u00bb\n$ cargo test --workspace\n   Finished test profile\ntest result: ok. 139 passed\ncargo test running\n',
     },
+    workflows: [
+      {
+        id: 'wf-review',
+        name: 'Implementation review',
+        schema_version: 1,
+        revision: 2,
+        review_mode: 'single',
+        decomposition: 'us',
+        roles: ['implementer', 'auditor'],
+        pipeline: [{ label: 'Review', review: true }],
+      },
+    ],
+    engines: [
+      {
+        id: 'eng-claude',
+        name: 'Claude Opus',
+        engine: 'claude',
+        model: 'claude-opus-4-8',
+        reasoning_effort: 'high',
+        secret_env: 'ANTHROPIC_API_KEY',
+        secret_present: true,
+      },
+    ],
+    roleAssignments: { implementer: 'eng-claude' },
+    flows: [],
   };
 
   const server = await serve();
@@ -676,6 +800,48 @@ async function main() {
       await page.getByRole('button', { name: 'Create workspace', exact: true }).click();
       await expectText(page.getByText('Workspace ready'), 'Workspace ready');
       await capture(page, `onboarding-ready-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // New flow parcours: walk the four-step wizard, dry run to a ready verdict,
+    // start the flow, and land on Active flows showing the launched run.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'New flow', exact: true }).click();
+      await expectText(page.getByRole('heading', { name: 'New flow', level: 2 }), 'New flow');
+
+      // Step 1: specification.
+      await page.getByLabel('Project').selectOption('demo');
+      await page.getByLabel('Specification source').fill('spec://demo');
+      await page.getByRole('button', { name: 'Next' }).click();
+
+      // Step 2: workflow and topology; the revision pins before Next enables.
+      await page.getByLabel('Workflow template').selectOption('wf-review');
+      await page.getByLabel('Revision').waitFor();
+      await page.getByRole('button', { name: 'Next' }).click();
+
+      // Step 3: roles, host.
+      await page.getByLabel('implementer').selectOption('eng-claude');
+      await page.getByLabel('auditor').selectOption('eng-claude');
+      await page.getByLabel('Host').selectOption('local');
+      await page.getByRole('button', { name: 'Next' }).click();
+
+      // Step 4: a dry run reports the launch is ready.
+      await page.getByRole('button', { name: 'Dry run' }).click();
+      await expectText(page.getByLabel('Launch verdict'), 'Ready to launch');
+      await capture(page, `newflow-review-${colorScheme}.png`);
+
+      // Start launches the flow and the shell shows it in Active flows.
+      await page.getByRole('button', { name: 'Start' }).click();
+      await expectText(page.getByRole('heading', { name: 'Active flows', level: 2 }), 'Active flows');
+      await expectText(page.getByText('preview-run-1'), 'preview-run-1');
+      await capture(page, `activeflows-${colorScheme}.png`);
       await context.close();
     }
 
