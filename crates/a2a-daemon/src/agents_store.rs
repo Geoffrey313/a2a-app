@@ -110,6 +110,12 @@ impl AgentsStore {
         self.lock().assignments.clone()
     }
 
+    /// The engines detected as available on the host. A role whose profile names
+    /// an engine outside this set cannot run.
+    pub fn available_engines(&self) -> BTreeSet<EngineKind> {
+        self.available_engines.clone()
+    }
+
     /// Create a profile with a server-assigned id.
     pub fn create_profile(&self, input: ProfileInput) -> Result<EngineProfile, StoreError> {
         let profile = EngineProfile {

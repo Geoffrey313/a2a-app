@@ -296,6 +296,15 @@ impl ProjectRegistry {
         })
     }
 
+    /// Resolve the project's base branch to a commit, read-only. Returns `None`
+    /// when the branch does not resolve. Validates the project first, so a
+    /// missing repository or branch is reported rather than silently ignored.
+    pub fn resolve_base_commit(&self, id: &str) -> Result<Option<String>, ProjectError> {
+        self.validate(id)?;
+        let project = self.get(id)?;
+        git::resolve_commit(&project.repository, &project.base_branch, self.git_timeout)
+    }
+
     /// Attach a worktree to a flow or ticket. A durable intent is persisted
     /// before the Git effect, and the in-memory list changes only after each
     /// write, so an interrupted operation leaves a recoverable, reconcilable

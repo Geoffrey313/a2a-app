@@ -1,0 +1,450 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Badge, Button, Card, Input, Select, StatusIndicator } from '../primitives';
+import type { Status } from '../primitives';
+import { getRoleAssignments, listEngines } from '../api/agents';
+import { listHosts } from '../api/execution';
+import { getWorkflow, listWorkflows } from '../api/workflows';
+import {
+  flowDryRun,
+  flowLaunch,
+  listFlowProjects,
+  openFlowSession,
+} from '../api/flows';
+import type {
+  Decomposition,
+  EngineProfileDto,
+  FlowLaunchRequest,
+  HostView,
+  LaunchOutcome,
+  PreflightView,
+  ReviewMode,
+  WorkflowDetail,
+  WorkflowSummary,
+} from '../api/types';
+import type { LaunchIntent, Project } from '../projects/types';
+import styles from './NewFlowScreen.module.css';
+
+export interface NewFlowScreenProps {
+  /** Seed from a project handed off by the Projects screen. */
+  intent?: LaunchIntent | null;
+  /** Called after a flow launches, so the shell can show Active Flows. */
+  onLaunched?: () => void;
+}
+
+const STEPS = ['Specification', 'Workflow', 'Agents & execution', 'Review & launch'];
+
+/** The roles a review topology actually needs. */
+function effectiveRoles(mode: ReviewMode): string[] {
+  return mode === 'multi'
+    ? ['implementer', 'a1', 'a2', 'arbitrator']
+    : ['implementer', 'auditor'];
+}
+
+function messageOf(reason: unknown, fallback: string): string {
+  if (reason instanceof Error && reason.message) {
+    return reason.message;
+  }
+  if (typeof reason === 'string' && reason.trim() !== '') {
+    return reason;
+  }
+  return fallback;
+}
+
+export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
+  const [step, setStep] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Catalogs loaded once, to populate the selects.
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
+  const [hosts, setHosts] = useState<HostView[]>([]);
+  const [engines, setEngines] = useState<EngineProfileDto[]>([]);
+
+  // Step 1: specification.
+  const [projectId, setProjectId] = useState(intent?.project_id ?? '');
+  const [specSource, setSpecSource] = useState('');
+
+  // Step 2: workflow and topology.
+  const [workflowId, setWorkflowId] = useState('');
+  const [detail, setDetail] = useState<WorkflowDetail | null>(null);
+  const [reviewMode, setReviewMode] = useState<ReviewMode>('single');
+  const [decomposition, setDecomposition] = useState<Decomposition>('us');
+
+  // Step 3: roles, host, tracker, writeback.
+  const [roles, setRoles] = useState<Record<string, string>>({});
+  const [hostId, setHostId] = useState('');
+  const [tracker, setTracker] = useState('');
+  const [writeback, setWriteback] = useState(false);
+
+  // Step 4: verdicts.
+  const [dryRun, setDryRun] = useState<PreflightView | null>(null);
+  const [outcome, setOutcome] = useState<LaunchOutcome | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    Promise.all([listFlowProjects(), listWorkflows(), listHosts(), listEngines(), getRoleAssignments()])
+      .then(([p, w, h, e, assigned]) => {
+        if (!live) {
+          return;
+        }
+        setProjects(p);
+        setWorkflows(w);
+        setHosts(h);
+        setEngines(e);
+        setRoles((current) => ({ ...assigned, ...current }));
+      })
+      .catch((reason) => {
+        if (live) {
+          setError(messageOf(reason, 'The launch catalogs could not be loaded.'));
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  // When a workflow is picked, load its detail to pin the revision and digest
+  // and to adopt its default topology.
+  useEffect(() => {
+    if (!workflowId) {
+      setDetail(null);
+      return;
+    }
+    let live = true;
+    getWorkflow(workflowId)
+      .then((d) => {
+        if (!live) {
+          return;
+        }
+        setDetail(d);
+        setReviewMode(d.review_mode === 'multi' ? 'multi' : 'single');
+        setDecomposition(d.decomposition === 'tickets' ? 'tickets' : 'us');
+      })
+      .catch((reason) => {
+        if (live) {
+          setError(messageOf(reason, 'The workflow could not be read.'));
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [workflowId]);
+
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === projectId) ?? null,
+    [projects, projectId],
+  );
+
+  const manifestSha = useMemo(() => {
+    if (!detail) {
+      return '';
+    }
+    return detail.versions.find((v) => v.revision === detail.revision)?.manifest_sha256 ?? '';
+  }, [detail]);
+
+  const requiredRoles = useMemo(() => effectiveRoles(reviewMode), [reviewMode]);
+
+  const buildRequest = useCallback((): FlowLaunchRequest => {
+    const picked: Record<string, string> = {};
+    for (const role of requiredRoles) {
+      if (roles[role]) {
+        picked[role] = roles[role];
+      }
+    }
+    return {
+      project_id: projectId,
+      spec_source: specSource,
+      review_mode: reviewMode,
+      decomposition,
+      host_id: hostId,
+      template_id: workflowId,
+      template_revision: detail?.revision ?? 0,
+      manifest_sha256: manifestSha,
+      roles: picked,
+      tracker: tracker.trim() === '' ? null : tracker.trim(),
+      writeback,
+    };
+  }, [
+    requiredRoles,
+    roles,
+    projectId,
+    specSource,
+    reviewMode,
+    decomposition,
+    hostId,
+    workflowId,
+    detail,
+    manifestSha,
+    tracker,
+    writeback,
+  ]);
+
+  const runDryRun = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    setOutcome(null);
+    try {
+      setDryRun(await flowDryRun(buildRequest()));
+    } catch (reason) {
+      setError(messageOf(reason, 'The dry run did not complete.'));
+    } finally {
+      setBusy(false);
+    }
+  }, [buildRequest]);
+
+  const start = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const session = await openFlowSession();
+      const result = await flowLaunch(session.session_id, buildRequest());
+      setOutcome(result);
+      if (result.launched) {
+        onLaunched?.();
+      }
+    } catch (reason) {
+      setError(messageOf(reason, 'The launch did not complete.'));
+    } finally {
+      setBusy(false);
+    }
+  }, [buildRequest, onLaunched]);
+
+  const canLeaveStep = (index: number): boolean => {
+    if (index === 0) {
+      return projectId !== '' && specSource.trim() !== '';
+    }
+    if (index === 1) {
+      return workflowId !== '' && manifestSha !== '';
+    }
+    if (index === 2) {
+      return hostId !== '' && requiredRoles.every((r) => Boolean(roles[r]));
+    }
+    return true;
+  };
+
+  const hint = (label: string, opts: Array<{ value: string; label: string }>) => [
+    { value: '', label },
+    ...opts,
+  ];
+  const projectOptions = hint(
+    'Select a project',
+    projects.map((p) => ({ value: p.id, label: p.name })),
+  );
+  const workflowOptions = hint(
+    'Select a workflow',
+    workflows.map((w) => ({ value: w.id, label: `${w.name} v${w.revision}` })),
+  );
+  const hostOptions = hint(
+    'Select a host',
+    hosts.map((h) => ({ value: h.id, label: h.name })),
+  );
+  const engineOptions = hint(
+    'Select an engine profile',
+    engines.map((e) => ({ value: e.id, label: `${e.name} (${e.engine})` })),
+  );
+  const verdict = outcome?.preflight ?? dryRun;
+
+  return (
+    <div className={styles.screen}>
+      <header className={styles.header}>
+        <h2 className={styles.heading}>New flow</h2>
+        <p className={styles.subheading}>Prepare a flow, dry run it, then launch.</p>
+      </header>
+
+      <ol className={styles.stepper} aria-label="Steps">
+        {STEPS.map((label, index) => (
+          <li
+            key={label}
+            className={index === step ? styles.stepCurrent : styles.step}
+            aria-current={index === step ? 'step' : undefined}
+          >
+            <span className={styles.stepIndex}>{index + 1}</span>
+            {label}
+          </li>
+        ))}
+      </ol>
+
+      {error && (
+        <p role="alert" className={styles.error}>
+          {error}
+        </p>
+      )}
+
+      <Card>
+        <section className={styles.panel} aria-label={STEPS[step]}>
+          {step === 0 && (
+            <div className={styles.form}>
+              <Select
+                label="Project"
+                options={projectOptions}
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+              />
+              {selectedProject && (
+                <dl className={styles.meta}>
+                  <dt>Repository</dt>
+                  <dd className={styles.mono}>{selectedProject.repository}</dd>
+                  <dt>Base branch</dt>
+                  <dd className={styles.mono}>{selectedProject.base_branch}</dd>
+                </dl>
+              )}
+              <Input
+                label="Specification source"
+                value={specSource}
+                onChange={(e) => setSpecSource(e.target.value)}
+                placeholder="Locator of the specification document"
+              />
+            </div>
+          )}
+
+          {step === 1 && (
+            <div className={styles.form}>
+              <Select
+                label="Workflow template"
+                options={workflowOptions}
+                value={workflowId}
+                onChange={(e) => setWorkflowId(e.target.value)}
+              />
+              {detail && (
+                <p className={styles.muted}>
+                  <Badge tone="neutral">v{detail.revision}</Badge> pinned
+                </p>
+              )}
+              <Select
+                label="Review mode"
+                options={[
+                  { value: 'single', label: 'Single reviewer' },
+                  { value: 'multi', label: 'Multiple reviewers' },
+                ]}
+                value={reviewMode}
+                onChange={(e) => setReviewMode(e.target.value as ReviewMode)}
+              />
+              <Select
+                label="Decomposition"
+                options={[
+                  { value: 'us', label: 'User story' },
+                  { value: 'tickets', label: 'Tickets' },
+                ]}
+                value={decomposition}
+                onChange={(e) => setDecomposition(e.target.value as Decomposition)}
+              />
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className={styles.form}>
+              <p className={styles.muted}>Assign an engine to each role of the chosen topology.</p>
+              {requiredRoles.map((role) => (
+                <Select
+                  key={role}
+                  label={role}
+                  options={engineOptions}
+                  value={roles[role] ?? ''}
+                  onChange={(e) => setRoles((current) => ({ ...current, [role]: e.target.value }))}
+                />
+              ))}
+              <Select
+                label="Host"
+                options={hostOptions}
+                value={hostId}
+                onChange={(e) => setHostId(e.target.value)}
+              />
+              <Input
+                label="Tracker (optional)"
+                value={tracker}
+                onChange={(e) => setTracker(e.target.value)}
+                placeholder="Ticket tracker reference"
+              />
+              <Select
+                label="Writeback"
+                options={[
+                  { value: 'no', label: 'Off' },
+                  { value: 'yes', label: 'On' },
+                ]}
+                value={writeback ? 'yes' : 'no'}
+                onChange={(e) => setWriteback(e.target.value === 'yes')}
+              />
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className={styles.form}>
+              <dl className={styles.meta}>
+                <dt>Project</dt>
+                <dd className={styles.mono}>{projectId}</dd>
+                <dt>Source</dt>
+                <dd className={styles.mono}>{specSource}</dd>
+                <dt>Workflow</dt>
+                <dd className={styles.mono}>
+                  {workflowId} v{detail?.revision ?? '-'}
+                </dd>
+                <dt>Topology</dt>
+                <dd>
+                  <Badge tone="accent">{reviewMode}</Badge> <Badge tone="neutral">{decomposition}</Badge>
+                </dd>
+                <dt>Host</dt>
+                <dd className={styles.mono}>{hostId}</dd>
+                <dt>Roles</dt>
+                <dd className={styles.mono}>
+                  {requiredRoles.map((r) => `${r}=${roles[r] ?? '-'}`).join(', ')}
+                </dd>
+                <dt>Writeback</dt>
+                <dd>{writeback ? 'on' : 'off'}</dd>
+              </dl>
+
+              <div className={styles.actions}>
+                <Button variant="default" onClick={() => void runDryRun()} loading={busy}>
+                  Dry run
+                </Button>
+                <Button variant="primary" onClick={() => void start()} loading={busy}>
+                  Start
+                </Button>
+              </div>
+
+              {verdict && (
+                <div className={styles.verdict} aria-label="Launch verdict">
+                  <StatusIndicator
+                    status={verdict.ok ? ('verified' as Status) : ('error' as Status)}
+                    label={verdict.ok ? 'Ready to launch' : 'Not ready'}
+                  />
+                  {verdict.failures.length > 0 && (
+                    <ul className={styles.failures}>
+                      {verdict.failures.map((f) => (
+                        <li key={f.code}>
+                          <span className={styles.failureCode}>{f.code}</span>: {f.message}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {outcome?.launched && outcome.run && (
+                <p className={styles.launched} role="status">
+                  Launched run <span className={styles.mono}>{outcome.run.run_id}</span> in state{' '}
+                  <Badge tone="green">{outcome.run.state}</Badge>.
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      </Card>
+
+      <div className={styles.nav}>
+        <Button variant="ghost" onClick={() => setStep((s) => Math.max(0, s - 1))} disabled={step === 0}>
+          Back
+        </Button>
+        {step < STEPS.length - 1 && (
+          <Button
+            variant="primary"
+            onClick={() => setStep((s) => Math.min(STEPS.length - 1, s + 1))}
+            disabled={!canLeaveStep(step)}
+          >
+            Next
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -27,14 +27,14 @@ use a2a_core::workflow::{CommandError, Event};
 
 use crate::agents_store::{ProfileInput, StoreError};
 use crate::dto::{
-    ApiError, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage,
+    ApiError, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage, FlowLaunchRequest,
     ImportWorkflowRequest, NewVersionRequest, ResolvedSpec, SkillDetail, SkillSummary,
     SpecResolveRequest, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail,
     WorkflowSummary, WorkflowVersionMeta, WorktreeRemoveRequest,
 };
 use crate::hosts_store::StoreError as HostStoreError;
 use crate::skills_store::{RolesInput, SkillInput, StoreError as SkillStoreError};
-use crate::state::{AppState, ExecError, SubmitError};
+use crate::state::{AppState, ExecError, FlowError, SubmitError};
 use crate::templates_store::StoreError as TemplateStoreError;
 use crate::tickets_store::{StoreError as TicketStoreError, TicketInput, TicketPatch};
 
@@ -113,6 +113,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sessions", get(get_sessions))
         .route("/api/v1/sessions/{id}", get(get_session))
         .route("/api/v1/sessions/{id}/logs", get(get_session_logs))
+        .route("/api/v1/flow/preflight", post(post_flow_preflight))
+        .route("/api/v1/flow/dry-run", post(post_flow_dry_run))
+        .route("/api/v1/flow/launch", post(post_flow_launch))
+        .route("/api/v1/flows", get(get_flows))
         .with_state(state)
 }
 
@@ -582,6 +586,76 @@ fn project_error(e: ProjectError) -> Response {
         ProjectError::Store(_) => (StatusCode::SERVICE_UNAVAILABLE, "persist_failed"),
     };
     error(status, code, &message)
+}
+
+async fn post_flow_preflight(
+    State(app): State<AppState>,
+    body: Result<Json<FlowLaunchRequest>, JsonRejection>,
+) -> Response {
+    let req = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.preflight_flow(req).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => flow_error(e),
+    }
+}
+
+async fn post_flow_dry_run(
+    State(app): State<AppState>,
+    body: Result<Json<FlowLaunchRequest>, JsonRejection>,
+) -> Response {
+    // A dry run is the preflight with no effect, so it runs exactly the same
+    // read-only evaluation.
+    let req = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.preflight_flow(req).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => flow_error(e),
+    }
+}
+
+async fn post_flow_launch(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<FlowLaunchRequest>, JsonRejection>,
+) -> Response {
+    if let Err(resp) = require_session(&headers, &app) {
+        return resp;
+    }
+    let req = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.launch_flow(req).await {
+        // A refused launch returns 200 with `launched: false` and its preflight,
+        // the same verdict shape the preflight endpoint returns, so the UI reads
+        // one contract. Only a persistence or engine fault is an error status.
+        Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
+        Err(e) => flow_error(e),
+    }
+}
+
+async fn get_flows(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.list_flows())).into_response()
+}
+
+fn flow_error(e: FlowError) -> Response {
+    match e {
+        FlowError::Persist(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
+        FlowError::Rejected(_) => error(
+            StatusCode::CONFLICT,
+            "invalid_transition",
+            "the flow cannot start in its current state",
+        ),
+    }
 }
 
 fn to_sse(event: &Event) -> SseEvent {

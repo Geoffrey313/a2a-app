@@ -23,9 +23,10 @@ use reqwest::Client;
 use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, AttachedSpec, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage,
-    HostView, ImportWorkflowRequest, NewVersionRequest, ResolvedSpec, SessionHandshake,
-    SessionLogView, SkillDetail, SkillSummary, SpecResolveRequest, StateView, TestProfileRequest,
-    ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome,
+    NewVersionRequest, PreflightView, ResolvedSpec, SessionHandshake, SessionLogView, SkillDetail,
+    SkillSummary, SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome,
+    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
     WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
@@ -666,6 +667,57 @@ pub async fn delete_ticket(client: &Client, base: &str, id: &str) -> Result<(), 
 /// List the execution hosts with their derived capacity.
 pub async fn list_hosts(client: &Client, base: &str) -> Result<Vec<HostView>, ClientError> {
     let resp = client.get(format!("{base}/api/v1/hosts")).send().await?;
+    decode_json(resp).await
+}
+
+/// Preflight a flow launch without any effect.
+pub async fn flow_preflight(
+    client: &Client,
+    base: &str,
+    request: &FlowLaunchRequest,
+) -> Result<PreflightView, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/flow/preflight"))
+        .json(request)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Dry run a flow launch: the preflight with no effect.
+pub async fn flow_dry_run(
+    client: &Client,
+    base: &str,
+    request: &FlowLaunchRequest,
+) -> Result<PreflightView, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/flow/dry-run"))
+        .json(request)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Launch a flow. The outcome carries the run when it launched, or the preflight
+/// that refused it.
+pub async fn flow_launch(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    request: &FlowLaunchRequest,
+) -> Result<LaunchOutcome, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/flow/launch"))
+        .header("x-a2a-session", session_id)
+        .json(request)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// List the launched flows for the Active Flows view.
+pub async fn list_flows(client: &Client, base: &str) -> Result<Vec<FlowRunView>, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/flows")).send().await?;
     decode_json(resp).await
 }
 
