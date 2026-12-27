@@ -280,8 +280,21 @@ pub fn redact_secrets(text: &str) -> String {
             .find(|c: char| !c.is_whitespace())
             .unwrap_or(rest.len());
         if ws_end > 0 {
-            if !matches!(carry, Carry::RedactUntilQuote(_)) {
-                out.push_str(&rest[..ws_end]);
+            let ws = &rest[..ws_end];
+            match carry {
+                // Inside a quoted secret: whitespace between tokens is part of the
+                // value and is dropped.
+                Carry::RedactUntilQuote(_) => {}
+                // Masking the rest of a line: same-line spaces are dropped, but the
+                // first newline ends the masked region and the rest of the log is
+                // emitted and stays selectable.
+                Carry::RedactUntilLineEnd => {
+                    if let Some(nl) = ws.find('\n') {
+                        out.push_str(&ws[nl..]);
+                        carry = Carry::None;
+                    }
+                }
+                _ => out.push_str(ws),
             }
             rest = &rest[ws_end..];
             if rest.is_empty() {
@@ -342,6 +355,10 @@ enum Carry {
     /// Inside a quoted value being redacted; consume tokens until the matching
     /// closing quote, which ends the value.
     RedactUntilQuote(char),
+    /// A credential fragment could not be delimited with confidence within its
+    /// token; suppress the rest of the current line, keeping the other lines of
+    /// the log intact and selectable.
+    RedactUntilLineEnd,
 }
 
 fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
@@ -383,6 +400,9 @@ fn process_token(token: &str, carry: Carry, out: &mut String) -> Carry {
                 _ => redact_token(token, out),
             }
         }
+        // A token on a line being masked is suppressed; the line ends at the next
+        // newline, handled in the whitespace scan.
+        Carry::RedactUntilLineEnd => Carry::RedactUntilLineEnd,
         Carry::None => redact_token(token, out),
     }
 }
@@ -443,9 +463,20 @@ fn redact_token(token: &str, out: &mut String) -> Carry {
     }
     // A credential-bearing URL scalar, recognized before the `:` of `://` could
     // be read as a separator.
-    if let Some((redacted, consumed)) = redact_url_prefix(token) {
-        out.push_str(&redacted);
-        return redact_tail(&token[consumed..], out);
+    match scan_url(token) {
+        UrlScan::Masked(redacted, consumed) => {
+            out.push_str(&redacted);
+            return redact_tail(&token[consumed..], out);
+        }
+        UrlScan::Fragment(consumed) => {
+            out.push_str(REDACTED);
+            return redact_tail(&token[consumed..], out);
+        }
+        UrlScan::LineUnsafe => {
+            out.push_str(REDACTED);
+            return Carry::RedactUntilLineEnd;
+        }
+        UrlScan::NotCredential => {}
     }
     // A whole opaque credential (a known prefix, or a long base64/hex run whose
     // only `=` is trailing padding).
@@ -564,9 +595,20 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
         out.push(c);
         return redact_tail(&value[c.len_utf8()..], out);
     }
-    if let Some((redacted, consumed)) = redact_url_prefix(value) {
-        out.push_str(&redacted);
-        return redact_tail(&value[consumed..], out);
+    match scan_url(value) {
+        UrlScan::Masked(redacted, consumed) => {
+            out.push_str(&redacted);
+            return redact_tail(&value[consumed..], out);
+        }
+        UrlScan::Fragment(consumed) => {
+            out.push_str(REDACTED);
+            return redact_tail(&value[consumed..], out);
+        }
+        UrlScan::LineUnsafe => {
+            out.push_str(REDACTED);
+            return Carry::RedactUntilLineEnd;
+        }
+        UrlScan::NotCredential => {}
     }
     let end = bare_value_end(value);
     let field = &value[..end];
@@ -583,13 +625,21 @@ fn redact_value_then_tail(value: &str, out: &mut String) -> Carry {
 /// path but loses its userinfo, an opaque credential is masked whole, and any
 /// other content is kept verbatim.
 fn emit_quoted_content(inner: &str, out: &mut String) {
-    if let Some((redacted, consumed)) = redact_url_prefix(inner) {
-        out.push_str(&redacted);
-        out.push_str(&inner[consumed..]);
-    } else if is_opaque_secret(inner) {
-        out.push_str(REDACTED);
-    } else {
-        out.push_str(inner);
+    match scan_url(inner) {
+        UrlScan::Masked(redacted, consumed) => {
+            out.push_str(&redacted);
+            out.push_str(&inner[consumed..]);
+        }
+        // Inside quotes the value is already one delimited field, so an ambiguous
+        // or undelimitable credential URL is masked whole rather than split.
+        UrlScan::Fragment(_) | UrlScan::LineUnsafe => out.push_str(REDACTED),
+        UrlScan::NotCredential => {
+            if is_opaque_secret(inner) {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(inner);
+            }
+        }
     }
 }
 
@@ -686,13 +736,39 @@ fn is_auth_scheme(token: &str) -> bool {
     AUTH_SCHEMES.contains(&token.as_str())
 }
 
-/// If `value` begins with a `scheme://user:pass@host/...` URL carrying userinfo,
-/// return the URL with its userinfo replaced by the marker (scheme, host and
-/// path kept), bounded to the next field delimiter, together with the number of
-/// bytes consumed so the remainder can be re-processed. Returns `None` when the
-/// value does not begin with such a URL.
-fn redact_url_prefix(value: &str) -> Option<(String, usize)> {
-    let scheme_end = value.find("://")?;
+/// How a value that begins with `scheme://` is treated by the free-text scanner.
+enum UrlScan {
+    /// Not a credential URL at this position: either no `scheme://`, or a plain
+    /// host URL with no userinfo and a clean field boundary. The caller handles
+    /// the value by its ordinary rules.
+    NotCredential,
+    /// A credential URL whose userinfo is masked and whose scheme, host and path
+    /// are kept: the rendered text and the number of input bytes it consumed.
+    Masked(String, usize),
+    /// The boundary between the URL and the following field is ambiguous (a field
+    /// delimiter may belong to the userinfo). The first `usize` bytes are the
+    /// ambiguous fragment and are replaced by the marker as a whole; the
+    /// remainder is a clean field and is re-processed.
+    Fragment(usize),
+    /// The ambiguous fragment reaches the end of its token with no field
+    /// delimiter to bound it, so it cannot be delimited with confidence. The
+    /// caller masks it and suppresses the rest of the current line.
+    LineUnsafe,
+}
+
+/// Classify a token that may begin with a credential-bearing URL.
+///
+/// A URL with a path, query, fragment or trailing whitespace has its authority
+/// bounded by a real URI terminator, so a sub-delim inside the userinfo is
+/// unambiguous and the host and path are kept. A path-less URL runs to the end of
+/// its token, so its userinfo is read only within its own field: when the field
+/// boundary is clear the fields are handled separately, when it is ambiguous the
+/// whole fragment is masked, and when the fragment cannot be bounded the line is
+/// masked. This keeps every part of a sensitive value out of the output.
+fn scan_url(value: &str) -> UrlScan {
+    let Some(scheme_end) = value.find("://") else {
+        return UrlScan::NotCredential;
+    };
     // The scheme must sit at the very start of the value; otherwise the `://`
     // belongs to something that is not a URL anchored here (such as `key=url`).
     if scheme_end == 0
@@ -700,36 +776,76 @@ fn redact_url_prefix(value: &str) -> Option<(String, usize)> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
-        return None;
+        return UrlScan::NotCredential;
     }
+    let scheme = &value[..scheme_end];
     let after_scheme = scheme_end + 3;
-    let rest_all = &value[after_scheme..];
-    // The authority (userinfo, host, port) runs to the first path, query or
-    // fragment delimiter, or to whitespace: only '/', '?', '#' and whitespace
-    // end it. A quote or an apostrophe does not, because the apostrophe is a
-    // legal userinfo sub-delim (RFC 3986 §2.2, §3.2.1); ending the authority on
-    // it would hide the '@' and leave the userinfo unmasked. The userinfo '@' is
-    // found inside the authority: userinfo may itself hold sub-delims such as
-    // ',', ';', ')' or '\'', so bounding the search at a field delimiter would
-    // truncate it before the '@'. An '@' only after the first path separator is
-    // excluded, since the authority ends there.
-    let authority_end = rest_all
+    let rest = &value[after_scheme..];
+    // The authority ends at the first path, query or fragment delimiter, or at
+    // whitespace. A quote or an apostrophe does not end it: the apostrophe is a
+    // legal userinfo sub-delim (RFC 3986 §2.2, §3.2.1).
+    let path_delim = rest
         .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
-        .unwrap_or(rest_all.len());
-    let at = rest_all[..authority_end].find('@')?;
-    // The host, port and path are bounded to the next field delimiter counted
-    // *from after the '@'*, so a packed field that follows the URL is not
-    // consumed even when the URL has no path (the authority then runs to the end
-    // of the token). Starting the scan after the '@' also stops a sub-delim in
-    // the userinfo from cutting it short; the caller re-processes the remainder.
-    let end = at + bare_value_end(&rest_all[at..]);
-    let redacted = format!(
-        "{}://{}{}",
-        &value[..scheme_end],
-        REDACTED,
-        &rest_all[at..end]
-    );
-    Some((redacted, after_scheme + end))
+        .unwrap_or(rest.len());
+
+    if path_delim < rest.len() {
+        // A real URI terminator bounds the authority, so a field delimiter within
+        // it belongs to the userinfo. The userinfo '@' is the first '@' before the
+        // terminator; the host and path are kept, bounded past the '@' by the next
+        // field delimiter so a following packed field is not consumed.
+        let Some(at) = rest[..path_delim].find('@') else {
+            return UrlScan::NotCredential;
+        };
+        let end = at + bare_value_end(&rest[at..]);
+        return UrlScan::Masked(
+            format!("{scheme}://{REDACTED}{}", &rest[at..end]),
+            after_scheme + end,
+        );
+    }
+
+    // Path-less: the authority runs to the end of the token, so it is read within
+    // its own field. The userinfo '@' is sought only before the first field
+    // delimiter; a '@' past that delimiter does not belong to this field.
+    let field_delim = bare_value_end(rest);
+    if let Some(at) = rest[..field_delim].find('@') {
+        return UrlScan::Masked(
+            format!("{scheme}://{REDACTED}{}", &rest[at..field_delim]),
+            after_scheme + field_delim,
+        );
+    }
+    // No userinfo in this field. With no '@' later either, it is a plain host URL
+    // with a clean boundary and carries nothing to mask here.
+    if !rest[field_delim..].contains('@') {
+        return UrlScan::NotCredential;
+    }
+    // An '@' lies past the field delimiter. When the next field is a clean
+    // `key<sep>` start, the boundary is unambiguous: this URL has no credentials
+    // and the following field is masked by its own key.
+    if is_clear_field_start(&rest[field_delim..]) {
+        return UrlScan::NotCredential;
+    }
+    // Ambiguous: the field delimiter may sit inside the userinfo. Mask the whole
+    // fragment through the field that holds the '@'; if that field has no
+    // delimiter to bound it, the fragment is undelimitable and the line is masked.
+    let at = rest.find('@').unwrap_or(rest.len());
+    match rest[at..].find([',', '}', ']', ')', ';']) {
+        Some(d) => UrlScan::Fragment(after_scheme + at + d),
+        None => UrlScan::LineUnsafe,
+    }
+}
+
+/// Whether `s`, which starts at a field delimiter, is followed by a clean
+/// `key<sep>` field start: an identifier, then a `:` or `=`. Such a boundary is
+/// unambiguous, so the fields on either side are handled separately.
+fn is_clear_field_start(s: &str) -> bool {
+    let s = s
+        .strip_prefix([',', ';', ')', ']', '}'])
+        .unwrap_or(s)
+        .trim_start();
+    let key_end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .unwrap_or(s.len());
+    key_end > 0 && matches!(s[key_end..].chars().next(), Some(':' | '='))
 }
 
 /// Whether `token` is a whole opaque credential whose only `=` characters are
@@ -1261,6 +1377,56 @@ mod tests {
         assert!(path_less.contains("token=«redacted»"));
         assert!(!path_less.contains("secret'pw"));
         assert!(!path_less.contains("def456"));
+    }
+
+    #[test]
+    fn url_redaction_separates_clear_fields_and_masks_ambiguous_ones() {
+        // Clear boundary: a path-less URL with no userinfo, followed by a
+        // sensitive field whose value itself contains an '@'. The URL keeps its
+        // host, the next field is masked by its own key, and no part of the value
+        // leaks (the case the i16 audit raised).
+        let clear = redact_secrets("url=https://host.example.com,token=user@secret.example");
+        assert!(clear.contains("url=https://host.example.com"));
+        assert!(clear.contains("token=«redacted»"));
+        assert!(!clear.contains("secret.example"));
+        assert!(!clear.contains("user@"));
+
+        // The same with the URL standing alone before the sensitive field.
+        let clear_alone = redact_secrets("https://host.example.com,password=p@ss.example");
+        assert!(clear_alone.contains("https://host.example.com"));
+        assert!(clear_alone.contains("password=«redacted»"));
+        assert!(!clear_alone.contains("p@ss.example"));
+
+        // Ambiguous boundary: a path-less URL whose userinfo itself holds a field
+        // delimiter, followed by another field. The whole ambiguous fragment is
+        // replaced by the marker; the trailing clean field is kept.
+        let ambiguous = redact_secrets("url=https://u:pa,ss@host.example.com,name=keep");
+        assert!(ambiguous.contains("url=«redacted»"));
+        assert!(ambiguous.contains("name=keep"));
+        assert!(!ambiguous.contains("pa,ss"));
+        assert!(!ambiguous.contains("host.example.com"));
+
+        // Undelimitable fragment: the ambiguous userinfo runs to the end of its
+        // token with no delimiter, so the rest of that line is masked while the
+        // other lines stay intact and selectable.
+        let undelimitable =
+            redact_secrets("before\nfoo https://u:pa,ss@host.example.com bar\nafter");
+        assert!(undelimitable.contains("before"));
+        assert!(undelimitable.contains("after"));
+        assert!(undelimitable.contains("foo «redacted»"));
+        assert!(!undelimitable.contains("pa,ss"));
+        assert!(!undelimitable.contains("bar"));
+        assert_eq!(undelimitable.lines().count(), 3);
+
+        // Allowed userinfo punctuation with a path stays masked, host and path
+        // kept.
+        let punct = redact_secrets("https://u:a,b;c')@host.example.com/p");
+        assert!(punct.contains("https://«redacted»@host.example.com/p"));
+        assert!(!punct.contains("a,b;c"));
+
+        // A plain URL with neither userinfo nor a trailing '@' field is untouched.
+        let plain = redact_secrets("open https://docs.example.com/guide now");
+        assert_eq!(plain, "open https://docs.example.com/guide now");
     }
 
     #[test]
