@@ -21,6 +21,7 @@ import type {
   PreflightView,
   ProfileInput,
   ProfileTestStatus,
+  ReviewCycleView,
   Role,
   RoleAssignments,
   SessionHandshake,
@@ -106,6 +107,11 @@ function freshFlowProjectFixtures(): Project[] {
 
 let fixtureFlowProjects: Project[] = freshFlowProjectFixtures();
 let fixtureFlows: FlowRunView[] = [];
+// Runs the preview has attached to a canonical review directory, so flow_cycle
+// reads them as attached after attach_flow_run.
+let attachedPreviewRuns: Set<string> = new Set();
+// The single authorized writeback target in the preview.
+const PREVIEW_WRITEBACK_TARGET = 'doc-preview';
 
 /** Reset the in-memory fixtures. Used by tests of the preview path. */
 export function resetDevFixtures(): void {
@@ -136,6 +142,64 @@ export function resetDevFixtures(): void {
   fixtureSessions = freshSessionFixtures();
   fixtureFlowProjects = freshFlowProjectFixtures();
   fixtureFlows = [];
+  attachedPreviewRuns = new Set();
+}
+
+// The derived single-review cycle a run reads as in the preview. Before an
+// attachment it is unattached but supported; once attached the five phases are
+// done, the conclusion guard is satisfied, and the writeback is still pending
+// because only the harness performs it.
+function previewReviewCycle(runId: string): ReviewCycleView {
+  const attached = attachedPreviewRuns.has(runId);
+  if (!attached) {
+    return {
+      app_run_id: runId,
+      flow_id: runId,
+      attached: false,
+      review_mode: 'single',
+      decomposition: 'us',
+      supported: true,
+      concluded: false,
+      conclusion_ready: false,
+      writeback: { enabled: true, outcome: 'unknown' },
+    };
+  }
+  const commit = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0';
+  return {
+    app_run_id: runId,
+    flow_id: runId,
+    attached: true,
+    run_directory: '/runs/preview/A2A-US-013',
+    review_mode: 'single',
+    decomposition: 'us',
+    supported: true,
+    concluded: false,
+    conclusion_ready: true,
+    phases: [
+      { phase: 'plan', status: 'done' },
+      { phase: 'review', status: 'done' },
+      { phase: 'implementation', status: 'done', evidence: [{ phase: 'implementation', kind: 'commit', commit, stale: false }] },
+      {
+        phase: 'audit',
+        status: 'done',
+        evidence: [
+          {
+            phase: 'audit',
+            kind: 'code_approved',
+            iteration: 1,
+            commit,
+            approved: true,
+            auditor: 'a2a-us-013-codex',
+            report_ref: 'audits/code-i1.md',
+            report_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+            stale: false,
+          },
+        ],
+      },
+      { phase: 'writeback', status: 'in_progress' },
+    ],
+    writeback: { enabled: true, authorized_target: PREVIEW_WRITEBACK_TARGET, outcome: 'pending' },
+  };
 }
 
 /** The roles a review topology needs, mirroring the daemon. */
@@ -1089,6 +1153,38 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     }
     case 'list_flows':
       return Promise.resolve(fixtureFlows.slice() as unknown as T);
+    case 'flow_cycle': {
+      const runId = args?.runId as string;
+      return Promise.resolve(previewReviewCycle(runId) as unknown as T);
+    }
+    case 'attach_flow_run': {
+      const runId = args?.runId as string;
+      const dir = (args?.runDirectory as string) ?? '';
+      if (dir.trim() === '') {
+        return Promise.reject({
+          code: 'path_not_allowed',
+          message: 'Choose the canonical run directory to attach.',
+        });
+      }
+      attachedPreviewRuns.add(runId);
+      return Promise.resolve(previewReviewCycle(runId) as unknown as T);
+    }
+    case 'conclude_flow': {
+      const runId = args?.runId as string;
+      const target = args?.target as string;
+      if (target !== PREVIEW_WRITEBACK_TARGET) {
+        return Promise.reject({
+          code: 'writeback_target_unauthorized',
+          message: 'The target is not the run’s authorized Outline document.',
+        });
+      }
+      // The harness has not published yet, so the cycle cannot conclude.
+      void runId;
+      return Promise.reject({
+        code: 'writeback_pending',
+        message: 'The writeback is required but the harness has not published it yet.',
+      });
+    }
     default:
       return Promise.reject(new Error(`no preview fixture for command ${cmd}`));
   }

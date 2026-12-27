@@ -316,3 +316,90 @@ pub struct LaunchOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PreflightView>,
 }
+
+/// Request to bind an application flow to a canonical harness run directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachRequest {
+    pub run_directory: String,
+}
+
+/// Request to conclude a run, naming the authorized writeback target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConcludeRequest {
+    pub target: String,
+}
+
+/// One piece of correlated phase evidence, read from the canonical run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceView {
+    pub phase: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auditor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_sha256: Option<String>,
+    pub stale: bool,
+}
+
+/// The status of one phase in the cycle timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewPhaseView {
+    pub phase: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidenceView>,
+}
+
+/// The writeback state derived from the canonical run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WritebackStateView {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorized_target: Option<String>,
+    /// verified | skipped | pending | failed | unknown
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_revision: Option<u32>,
+}
+
+/// The single review cycle of a run, derived read-only from its canonical
+/// harness artifacts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewCycleView {
+    pub app_run_id: String,
+    pub flow_id: String,
+    pub attached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_directory: Option<String>,
+    pub review_mode: ReviewMode,
+    pub decomposition: Decomposition,
+    pub supported: bool,
+    pub concluded: bool,
+    pub conclusion_ready: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<ReviewPhaseView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
+    pub writeback: WritebackStateView,
+}
+
+/// The outcome of a conclude attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConcludeOutcome {
+    pub concluded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_commit: Option<String>,
+    pub writeback: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}

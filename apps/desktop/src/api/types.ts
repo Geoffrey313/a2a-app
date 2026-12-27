@@ -454,3 +454,74 @@ export interface LaunchOutcome {
   run?: FlowRunView | null;
   preflight?: PreflightView | null;
 }
+
+// --- Single review cycle (derived read-only from canonical run artifacts) ---
+
+// The five phases of a single review, in order.
+export type ReviewPhase = 'plan' | 'review' | 'implementation' | 'audit' | 'writeback';
+
+export type PhaseStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'changes_requested'
+  | 'done'
+  | 'stale';
+
+// verified: the harness published and the revision is known; skipped: policy
+// off; pending: a required writeback has not happened yet; failed: it failed;
+// unknown: the policy and the recorded result disagree.
+export type WritebackOutcome = 'verified' | 'skipped' | 'pending' | 'failed' | 'unknown';
+
+// One piece of correlated phase evidence, read from the canonical run. It is
+// never entered in the app: the producer is a peer, the harness or the operator.
+export interface EvidenceView {
+  phase: ReviewPhase;
+  kind: string;
+  iteration?: number;
+  commit?: string;
+  approved?: boolean;
+  auditor?: string;
+  report_ref?: string;
+  report_sha256?: string;
+  stale: boolean;
+}
+
+export interface ReviewPhaseView {
+  phase: ReviewPhase;
+  status: PhaseStatus;
+  evidence?: EvidenceView[];
+}
+
+export interface WritebackStateView {
+  enabled: boolean;
+  authorized_target?: string;
+  outcome: WritebackOutcome;
+  outline_revision?: number;
+}
+
+// The single review cycle of a run. Derived from launcher.json, state.json,
+// events.jsonl and the immutable audit reports of the attached canonical run.
+export interface ReviewCycleView {
+  app_run_id: string;
+  flow_id: string;
+  attached: boolean;
+  run_directory?: string;
+  review_mode: ReviewMode;
+  decomposition: Decomposition;
+  supported: boolean;
+  concluded: boolean;
+  conclusion_ready: boolean;
+  phases?: ReviewPhaseView[];
+  blocks?: string[];
+  writeback: WritebackStateView;
+}
+
+// The outcome of a conclude attempt. refusal carries a non-blocking reason
+// (an unauthorized target, a pending or failed writeback).
+export interface ConcludeOutcome {
+  concluded: boolean;
+  approved_commit?: string;
+  writeback: WritebackOutcome;
+  blocks?: string[];
+  refusal?: string;
+}

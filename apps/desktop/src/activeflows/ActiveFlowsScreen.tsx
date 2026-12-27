@@ -31,7 +31,12 @@ function messageOf(reason: unknown, fallback: string): string {
   return fallback;
 }
 
-export function ActiveFlowsScreen() {
+export interface ActiveFlowsScreenProps {
+  // Open a run in Run details. When set, rows become keyboard-activable.
+  onOpenRun?: (runId: string) => void;
+}
+
+export function ActiveFlowsScreen({ onOpenRun }: ActiveFlowsScreenProps = {}) {
   const [flows, setFlows] = useState<FlowRunView[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -110,6 +115,7 @@ export function ActiveFlowsScreen() {
         getRowId={(f) => f.run_id}
         loading={busy && flows.length === 0}
         emptyText="No active flows yet. Launch one from New flow."
+        onRowActivate={onOpenRun ? (f) => onOpenRun(f.run_id) : undefined}
       />
     </div>
   );

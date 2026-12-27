@@ -5,6 +5,7 @@ import {
   Cpu,
   FileText,
   FolderGit2,
+  GitPullRequestArrow,
   PlusCircle,
   Radio,
   Rocket,
@@ -26,6 +27,7 @@ import { ProjectsView } from './projects/ProjectsView';
 import { NewFlowEntry } from './projects/NewFlowEntry';
 import { NewFlowScreen } from './newflow/NewFlowScreen';
 import { ActiveFlowsScreen } from './activeflows/ActiveFlowsScreen';
+import { SingleReviewScreen } from './singlereview/SingleReviewScreen';
 import { useProjects } from './projects/useProjects';
 import { ipcGateway } from './projects/gateway';
 import type { LaunchIntent } from './projects/types';
@@ -39,6 +41,7 @@ type View =
   | 'flow'
   | 'newflow'
   | 'activeflows'
+  | 'single-review'
   | 'agents'
   | 'skills'
   | 'projects'
@@ -55,6 +58,7 @@ const NAV: SidebarGroup[] = [
       { id: 'flow', label: 'Flow', icon: <Activity size={15} /> },
       { id: 'newflow', label: 'New flow', icon: <PlusCircle size={15} /> },
       { id: 'activeflows', label: 'Active flows', icon: <Radio size={15} /> },
+      { id: 'single-review', label: 'Single review', icon: <GitPullRequestArrow size={15} /> },
       { id: 'agents', label: 'Agents', icon: <Cpu size={15} /> },
       { id: 'skills', label: 'Skills', icon: <BookOpen size={15} /> },
       { id: 'workflows', label: 'Workflows', icon: <Workflow size={15} /> },
@@ -69,6 +73,8 @@ const NAV: SidebarGroup[] = [
 
 export default function App() {
   const [view, setView] = useState<View>('flow');
+  // The run opened in Run details, selected from Active Flows.
+  const [selectedRun, setSelectedRun] = useState<string | null>(null);
 
   // The Projects screen, wired to the daemon through the Tauri IPC gateway.
   // "Validate and launch" relays a prepared New Flow entry, shown beside the
@@ -144,7 +150,28 @@ export default function App() {
         {view === 'newflow' && (
           <NewFlowScreen intent={shownIntent} onLaunched={() => setView('activeflows')} />
         )}
-        {view === 'activeflows' && <ActiveFlowsScreen />}
+        {view === 'activeflows' && (
+          <ActiveFlowsScreen
+            onOpenRun={(runId) => {
+              setSelectedRun(runId);
+              setView('single-review');
+            }}
+          />
+        )}
+        {view === 'single-review' &&
+          (selectedRun ? (
+            <SingleReviewScreen
+              runId={selectedRun}
+              onClose={() => setView('activeflows')}
+            />
+          ) : (
+            <ActiveFlowsScreen
+              onOpenRun={(runId) => {
+                setSelectedRun(runId);
+                setView('single-review');
+              }}
+            />
+          ))}
         {view === 'agents' && <AgentsScreen />}
         {view === 'skills' && <SkillsScreen />}
         {view === 'workflows' && <WorkflowsScreen />}
