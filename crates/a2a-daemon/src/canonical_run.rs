@@ -140,6 +140,28 @@ struct StateWriteback {
     requirements_revision: Option<u32>,
 }
 
+/// The receipt the harness writes for a published managed document
+/// (`outline-progress.json`). It ties the published document to the pinned
+/// parent, this run and this user story, so the reader can establish that a
+/// managed child is an authorized child of the run's source rather than an id
+/// merely cited. `revision` is the published document's own revision, which the
+/// harness may leave unrecorded (null).
+#[derive(Debug, Clone, Deserialize)]
+struct ProgressReceipt {
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    user_story: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    document_id: Option<String>,
+    #[serde(default)]
+    revision: Option<u32>,
+}
+
 /// The subset of `state.json` the reader needs.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunState {
@@ -778,11 +800,13 @@ impl CanonicalRun {
             }
         }
 
+        let target = target.to_string();
         let Some(wb) = self.state.outline_writeback.as_ref() else {
             // The event is present but the harness has not recorded the
             // structured result yet: the update is not verifiable.
             return WritebackResult::Updated {
-                target: target.to_string(),
+                target,
+                published_document: None,
                 revision: None,
                 verified: false,
             };
@@ -792,21 +816,83 @@ impl CanonicalRun {
             (Some(recorded), Some(approved)) => recorded == approved,
             _ => false,
         };
-        let source_published = wb.requirements_action.as_deref() == Some("UPDATED");
-        let child_published = wb
+        let base =
+            wb.action.as_deref() == Some("UPDATED") && wb.verified == Some(true) && commit_tied;
+
+        // Qualify the document actually published. The pinned source is published
+        // in place (requirements_action == UPDATED), or a managed child is, which
+        // must be established as an authorized child of the pinned source by its
+        // receipt. A child cited without a concordant receipt is not published.
+        if wb.requirements_action.as_deref() == Some("UPDATED") {
+            return WritebackResult::Updated {
+                target: target.clone(),
+                published_document: Some(target),
+                revision: wb.requirements_revision,
+                verified: base,
+            };
+        }
+
+        let Some(child) = wb
             .progress_document_id
             .as_deref()
-            .is_some_and(|d| !d.trim().is_empty());
-        let verified = wb.action.as_deref() == Some("UPDATED")
-            && wb.verified == Some(true)
-            && commit_tied
-            && (source_published || child_published);
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        else {
+            // SOURCE_UNCHANGED with no published document: nothing was published,
+            // so the update is not verifiable.
+            return WritebackResult::Updated {
+                target,
+                published_document: None,
+                revision: None,
+                verified: false,
+            };
+        };
 
-        WritebackResult::Updated {
-            target: target.to_string(),
-            revision: wb.requirements_revision,
-            verified,
+        match self.progress_receipt() {
+            // The receipt establishes the child against the pinned parent, this
+            // run and this user story, and confirms it was published.
+            Some(r)
+                if r.status.as_deref() == Some("PUBLISHED")
+                    && r.document_id.as_deref() == Some(child)
+                    && r.parent_id.as_deref() == Some(target.as_str())
+                    && xcheck(
+                        r.run_id.as_deref(),
+                        self.launcher.run_id.as_deref().unwrap_or(""),
+                    )
+                    && xcheck(r.user_story.as_deref(), &self.launcher.user_story) =>
+            {
+                WritebackResult::Updated {
+                    target,
+                    published_document: Some(child.to_string()),
+                    revision: r.revision,
+                    verified: base,
+                }
+            }
+            // A receipt that names a different parent is a publication to another
+            // document's tree, not an authorized child of this source (D2).
+            Some(r) if r.parent_id.as_deref().is_some_and(|p| p != target.as_str()) => {
+                WritebackResult::WrongTarget {
+                    target: r.document_id.unwrap_or_else(|| child.to_string()),
+                }
+            }
+            // A missing or inconsistent receipt leaves the child unestablished:
+            // the update is pending, not verified.
+            _ => WritebackResult::Updated {
+                target,
+                published_document: Some(child.to_string()),
+                revision: None,
+                verified: false,
+            },
         }
+    }
+
+    /// Read and parse the published-document receipt (`outline-progress.json`),
+    /// confined to the run directory. A missing or malformed receipt is `None`.
+    fn progress_receipt(&self) -> Option<ProgressReceipt> {
+        let text = self
+            .confined_read_opt(Path::new("outline-progress.json"), None)
+            .ok()??;
+        serde_json::from_str(&text).ok()
     }
 
     /// The last writeback event (`OUTLINE_UPDATED` or `OUTLINE_WRITEBACK_SKIPPED`)
@@ -832,12 +918,15 @@ impl CanonicalRun {
             .and_then(|e| e.event_id.clone())
     }
 
-    /// The current approved code verdict's event id and commit, for correlating
-    /// the writeback. None when there is no current approval.
+    /// The current approved code verdict's event id, commit and the request it
+    /// replied to, for correlating the writeback. The request id lets the daemon
+    /// confirm this approval is the one the projection concludes on, so a
+    /// displayed writeback never binds to a different request. None when there is
+    /// no current approval.
     pub fn approved_audit(
         &self,
         repository: &Path,
-    ) -> Result<Option<(String, String)>, CanonicalError> {
+    ) -> Result<Option<ApprovedAudit>, CanonicalError> {
         let Some(current) = self.current_commit(repository)? else {
             return Ok(None);
         };
@@ -847,7 +936,11 @@ impl CanonicalRun {
             "CODE_REVIEW_REQUEST",
             Some(&current),
         )? {
-            Some(c) => Ok(Some((c.verdict_event_id, current))),
+            Some(c) => Ok(Some(ApprovedAudit {
+                verdict_event_id: c.verdict_event_id,
+                commit: current,
+                request_event_id: c.request_event_id,
+            })),
             None => Ok(None),
         }
     }
@@ -879,6 +972,14 @@ impl CanonicalRun {
     ) -> Result<Option<String>, CanonicalError> {
         read_confined(&self.root, rel, require_prefix)
     }
+}
+
+/// The current approved code verdict: its event id, the commit it approved and
+/// the code-review request it replied to.
+pub struct ApprovedAudit {
+    pub verdict_event_id: String,
+    pub commit: String,
+    pub request_event_id: String,
 }
 
 /// A fully correlated verdict: the verdict's event id and author, and the

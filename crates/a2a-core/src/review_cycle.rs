@@ -187,11 +187,15 @@ pub enum WritebackPolicy {
 pub enum WritebackResult {
     /// No writeback result recorded yet.
     None,
-    /// The run reports the target was updated. `verified` is false when the
-    /// proof is incomplete (for example a missing revision), which must not be
-    /// treated as confirmed.
+    /// The run reports a publication. `target` is the pinned authorized document;
+    /// `published_document` is the document actually written (the pinned source
+    /// itself, or a managed child established against the source by its receipt);
+    /// `revision` is that published document's own revision, if the receipt
+    /// records one. `verified` is false when the proof is incomplete (no
+    /// established published document), which must not be treated as confirmed.
     Updated {
         target: String,
+        published_document: Option<String>,
         revision: Option<u32>,
         verified: bool,
     },
@@ -212,8 +216,13 @@ pub enum WritebackResult {
 pub enum WritebackOutcome {
     /// A required writeback has not produced a verified result yet.
     Pending,
-    /// The writeback was applied to the target and verified.
-    Verified { revision: Option<u32> },
+    /// The writeback was applied and verified. `document` is the document
+    /// actually published (the pinned source or an established managed child);
+    /// `revision` is that document's own revision, if recorded.
+    Verified {
+        revision: Option<u32>,
+        document: Option<String>,
+    },
     /// The policy disabled writeback and the run recorded the skip.
     Skipped,
     /// The writeback failed, or the harness blocked on it.
@@ -255,11 +264,13 @@ pub fn classify_writeback(policy: WritebackPolicy, result: &WritebackResult) -> 
             WritebackPolicy::Enabled,
             WritebackResult::Updated {
                 revision,
+                published_document,
                 verified: true,
                 ..
             },
         ) => WritebackOutcome::Verified {
             revision: *revision,
+            document: published_document.clone(),
         },
         (
             WritebackPolicy::Enabled,
@@ -311,23 +322,36 @@ impl ReviewCycle {
             .filter(|i| &i.chain == chain && i.submission_verified)
     }
 
-    /// The audit when it approves the current implementation on the current
-    /// chain.
-    fn current_approval(&self) -> Option<&AuditFacts> {
+    /// The audit when it binds to the current implementation on the current
+    /// chain: same commit, same iteration, and replying to the exact request
+    /// that carries the shown submission proof. This one correlation is shared
+    /// by the Audit-phase projection and the conclusion guard, so an audit of a
+    /// different request can never show as the current audit in the timeline
+    /// while the guard refuses it. Approval is not required: a correlated
+    /// changes-request is the current audit too.
+    fn current_audit(&self) -> Option<&AuditFacts> {
         let chain = self.current_chain()?;
         let implementation = self.current_implementation()?;
         self.inputs.audit.as_ref().filter(|a| {
-            a.approved
-                && &a.chain == chain
+            &a.chain == chain
                 && a.commit == implementation.commit
                 && a.iteration == implementation.iteration
-                // The approval must reply to the exact request that carries the
-                // shown submission proof, so the report displayed in the
-                // Implementation phase is the one the auditor approved.
                 && !a.request_event_id.trim().is_empty()
                 && a.request_event_id == implementation.request_event_id
-                && !a.auditor.trim().is_empty()
         })
+    }
+
+    /// The current audit when it is an independent approval.
+    fn current_approval(&self) -> Option<&AuditFacts> {
+        self.current_audit()
+            .filter(|a| a.approved && !a.auditor.trim().is_empty())
+    }
+
+    /// The request id the current approval replied to, if any. The daemon uses
+    /// it to tie the displayed writeback to the same chain decision the guard
+    /// applies, so a writeback is never shown verified for another request.
+    pub fn current_approval_request(&self) -> Option<&str> {
+        self.current_approval().map(|a| a.request_event_id.as_str())
     }
 
     /// The status of `phase`, excluding the writeback phase, whose outcome the
@@ -366,20 +390,16 @@ impl ReviewCycle {
                 }
                 (Some(_), _) => PhaseStatus::Stale,
             },
-            Phase::Audit => match (&self.inputs.audit, self.current_implementation(), chain) {
-                (None, _, _) => PhaseStatus::Pending,
-                (Some(a), Some(i), Some(c))
-                    if &a.chain == c && a.commit == i.commit && a.iteration == i.iteration =>
-                {
-                    if a.approved {
-                        PhaseStatus::Done
-                    } else {
-                        PhaseStatus::ChangesRequested
-                    }
-                }
-                // An audit that binds to a superseded plan or a stale commit is
-                // retained in history but excluded from the current decision.
-                (Some(_), _, _) => PhaseStatus::Stale,
+            Phase::Audit => match (self.current_audit(), &self.inputs.audit) {
+                // The current audit uses the same correlation as the conclusion
+                // guard: a verdict on the shown submission's exact request.
+                (Some(a), _) if a.approved => PhaseStatus::Done,
+                (Some(_), _) => PhaseStatus::ChangesRequested,
+                (None, None) => PhaseStatus::Pending,
+                // An audit recorded but not for the current submission and
+                // request (a superseded plan, a stale commit, or a verdict on a
+                // different request) is retained but excluded from the decision.
+                (None, Some(_)) => PhaseStatus::Stale,
             },
             Phase::Writeback => PhaseStatus::Pending,
         }
@@ -626,10 +646,13 @@ mod tests {
     fn an_approval_of_a_different_request_does_not_conclude() {
         // The approval replies to a request other than the one carrying the shown
         // submission proof. Even on the same chain, commit and iteration, it does
-        // not approve this submission.
+        // not approve this submission, and the timeline must not show it as the
+        // current audit: the projection and the guard apply the same correlation.
         let mut inputs = ready_inputs();
         inputs.audit.as_mut().unwrap().request_event_id = "evt-other-request".into();
-        let err = ReviewCycle::from_inputs(inputs).conclusion().unwrap_err();
+        let cycle = ReviewCycle::from_inputs(inputs);
+        assert_eq!(cycle.phase_status(Phase::Audit), PhaseStatus::Stale);
+        let err = cycle.conclusion().unwrap_err();
         assert!(err.contains(&ConclusionBlock::NoIndependentApproval));
     }
 
@@ -648,11 +671,41 @@ mod tests {
             WritebackPolicy::Enabled,
             &WritebackResult::Updated {
                 target: "doc".into(),
+                published_document: Some("doc".into()),
                 revision: Some(8),
                 verified: true,
             },
         );
-        assert_eq!(out, WritebackOutcome::Verified { revision: Some(8) });
+        assert_eq!(
+            out,
+            WritebackOutcome::Verified {
+                revision: Some(8),
+                document: Some("doc".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_verified_child_publication_carries_the_child_document_and_its_revision() {
+        // The pinned source is preserved; a managed child is the published
+        // document. The outcome carries the child, not the source, and stays
+        // verified even when the child's own revision is not recorded.
+        let out = classify_writeback(
+            WritebackPolicy::Enabled,
+            &WritebackResult::Updated {
+                target: "parent-doc".into(),
+                published_document: Some("child-doc".into()),
+                revision: None,
+                verified: true,
+            },
+        );
+        assert_eq!(
+            out,
+            WritebackOutcome::Verified {
+                revision: None,
+                document: Some("child-doc".into()),
+            }
+        );
     }
 
     #[test]
@@ -667,6 +720,7 @@ mod tests {
             WritebackPolicy::Enabled,
             &WritebackResult::Updated {
                 target: "doc".into(),
+                published_document: None,
                 revision: None,
                 verified: false,
             },

@@ -33,8 +33,15 @@ pub struct Attachment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum TraceOutcome {
-    /// The harness verified the writeback to the authorized target.
-    Verified { outline_revision: Option<u32> },
+    /// The harness verified the writeback. `outline_revision` and
+    /// `published_document` are the published document's own revision and
+    /// identity, so a trace stops matching if the published document or its
+    /// revision later changes.
+    Verified {
+        outline_revision: Option<u32>,
+        #[serde(default)]
+        published_document: Option<String>,
+    },
     /// The pinned policy disabled writeback and the run recorded the skip.
     Skipped,
 }
@@ -271,6 +278,7 @@ mod tests {
             writeback_event_id: Some("evt-wb".to_string()),
             outcome: TraceOutcome::Verified {
                 outline_revision: Some(8),
+                published_document: Some("doc-1".to_string()),
             },
             concluded_at_ms: 2,
         }
@@ -323,7 +331,8 @@ mod tests {
         assert_eq!(
             got.outcome,
             TraceOutcome::Verified {
-                outline_revision: Some(8)
+                outline_revision: Some(8),
+                published_document: Some("doc-1".to_string()),
             }
         );
         std::fs::remove_dir_all(&dir).ok();

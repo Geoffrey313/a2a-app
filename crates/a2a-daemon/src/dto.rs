@@ -372,6 +372,11 @@ pub struct WritebackStateView {
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline_revision: Option<u32>,
+    /// The document actually published: the pinned source, or a managed child
+    /// established as an authorized child of the source. Distinct from
+    /// `authorized_target` when the harness published a child of the pinned doc.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_document: Option<String>,
 }
 
 /// The single review cycle of a run, derived read-only from its canonical

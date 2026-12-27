@@ -507,6 +507,10 @@ export interface WritebackStateView {
   authorized_target?: string;
   outcome: WritebackOutcome;
   outline_revision?: number;
+  // The document actually published: the pinned source, or a managed child
+  // established as an authorized child of it. Distinct from authorized_target
+  // when the harness published a child of the pinned document.
+  published_document?: string;
 }
 
 // The single review cycle of a run. Derived from launcher.json, state.json,

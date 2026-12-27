@@ -1117,6 +1117,7 @@ impl AppState {
                 authorized_target: None,
                 outcome: "unknown".to_string(),
                 outline_revision: None,
+                published_document: None,
             },
         };
 
@@ -1134,19 +1135,21 @@ impl AppState {
             Err(b) => (false, b.iter().map(|x| x.code().to_string()).collect()),
         };
 
-        // The writeback result is correlated to the current approved audit, so a
-        // historical or unrelated event can never read as this run's writeback.
-        let approved = run.approved_audit(repo)?;
+        // The writeback result is correlated to the current approved audit, and
+        // that audit must be the exact approval the projection concludes on (same
+        // request), so a historical, unrelated, or different-request event can
+        // never read as this run's writeback.
+        let approved = current_approval(&run, repo, &cycle)?;
         let (approved_commit, audit_event_id) = match &approved {
-            Some((event_id, commit)) => (Some(commit.as_str()), Some(event_id.as_str())),
+            Some(a) => (Some(a.commit.as_str()), Some(a.verdict_event_id.as_str())),
             None => (None, None),
         };
         let wb_result = run.writeback_result(approved_commit, audit_event_id)?;
         let wb_outcome = classify_writeback(run.writeback_policy(), &wb_result);
         let wb_event = run.correlated_writeback_event(audit_event_id);
-        let outline_revision = match &wb_outcome {
-            WritebackOutcome::Verified { revision } => *revision,
-            _ => None,
+        let (outline_revision, published_document) = match &wb_outcome {
+            WritebackOutcome::Verified { revision, document } => (*revision, document.clone()),
+            _ => (None, None),
         };
 
         // Concluded only when a stored trace matches this run's identity, current
@@ -1170,6 +1173,7 @@ impl AppState {
             authorized_target: Some(run.authorized_target().to_string()),
             outcome: wb_outcome.code().to_string(),
             outline_revision,
+            published_document,
         };
         Ok(cycle_view)
     }
@@ -1205,19 +1209,21 @@ impl AppState {
             return Err(ReviewError::WritebackUnauthorized);
         }
         let policy = run.writeback_policy();
-        // Correlate the writeback result to the exact approved audit and commit;
-        // an absent or historical event never confirms a conclusion.
-        let approved = run.approved_audit(repo)?;
+        // Correlate the writeback result to the exact approved audit and commit,
+        // and only to the approval the projection concludes on (same request); an
+        // absent, historical, or different-request event never confirms.
+        let approved = current_approval(&run, repo, &cycle)?;
         let (approved_commit, audit_event_id) = match &approved {
-            Some((event_id, commit)) => (Some(commit.as_str()), Some(event_id.as_str())),
+            Some(a) => (Some(a.commit.as_str()), Some(a.verdict_event_id.as_str())),
             None => (None, None),
         };
         let wb_result = run.writeback_result(approved_commit, audit_event_id)?;
         let wb_event = run.correlated_writeback_event(audit_event_id);
         let (outcome, writeback_str) = match classify_writeback(policy, &wb_result) {
-            WritebackOutcome::Verified { revision } => (
+            WritebackOutcome::Verified { revision, document } => (
                 TraceOutcome::Verified {
                     outline_revision: revision,
+                    published_document: document,
                 },
                 "verified",
             ),
@@ -2043,12 +2049,30 @@ fn trace_matches(
 /// result becomes pending again), the recorded conclusion no longer holds.
 fn outcome_matches(trace: &TraceOutcome, wb: &WritebackOutcome) -> bool {
     match (trace, wb) {
-        (TraceOutcome::Verified { outline_revision }, WritebackOutcome::Verified { revision }) => {
-            outline_revision == revision
-        }
+        (
+            TraceOutcome::Verified {
+                outline_revision,
+                published_document,
+            },
+            WritebackOutcome::Verified { revision, document },
+        ) => outline_revision == revision && published_document == document,
         (TraceOutcome::Skipped, WritebackOutcome::Skipped) => true,
         _ => false,
     }
+}
+
+/// The current approved audit, but only when it is the exact approval the
+/// projection concludes on: its request is the one carrying the shown
+/// submission. Sharing this one decision between the displayed writeback and the
+/// conclusion keeps a timeline or writeback from attesting an approval the guard
+/// does not rattach to the current implementation (C013-05).
+fn current_approval(
+    run: &CanonicalRun,
+    repo: &Path,
+    cycle: &ReviewCycle,
+) -> Result<Option<crate::canonical_run::ApprovedAudit>, ReviewError> {
+    let approved = run.approved_audit(repo)?;
+    Ok(approved.filter(|a| cycle.current_approval_request() == Some(a.request_event_id.as_str())))
 }
 
 /// Whether two repository paths denote the same location, resolving symlinks
@@ -2562,6 +2586,16 @@ mod review_tests {
         /// Whether the structured `outline_writeback` result is present at all (an
         /// update event without it is an incomplete, pending proof).
         include_writeback_struct: bool,
+        /// How the structured result handled the pinned source: "UPDATED" (the
+        /// source itself is the published document) or "SOURCE_UNCHANGED" (a
+        /// managed child is published instead).
+        source_action: String,
+        /// The managed child document the harness published, when the source is
+        /// preserved. The fixture writes a matching `outline-progress.json`.
+        progress_doc: Option<String>,
+        /// The parent the child's receipt names. Defaults to the pinned source; a
+        /// different value models a child published under another document's tree.
+        receipt_parent: String,
     }
 
     impl Fixture {
@@ -2584,6 +2618,9 @@ mod review_tests {
                 requirements_doc: DOC.into(),
                 writeback_verified: true,
                 include_writeback_struct: true,
+                source_action: "UPDATED".into(),
+                progress_doc: None,
+                receipt_parent: DOC.into(),
             }
         }
 
@@ -2631,12 +2668,30 @@ mod review_tests {
                     serde_json::json!({
                         "action": "UPDATED",
                         "verified": self.writeback_verified,
-                        "requirements_action": "UPDATED",
+                        "requirements_action": self.source_action,
                         "requirements_revision": 8,
+                        "progress_document_id": self.progress_doc,
                     })
                 } else {
                     serde_json::Value::Null
                 };
+            // The receipt for a published managed child (outline-progress.json).
+            if let Some(child) = &self.progress_doc {
+                let receipt = serde_json::json!({
+                    "schema_version": 1,
+                    "parent_id": self.receipt_parent,
+                    "user_story": "A2A-US-013",
+                    "run_id": self.run_id,
+                    "status": "PUBLISHED",
+                    "document_id": child,
+                    "revision": serde_json::Value::Null,
+                });
+                std::fs::write(
+                    dir.join("outline-progress.json"),
+                    serde_json::to_vec_pretty(&receipt).unwrap(),
+                )
+                .unwrap();
+            }
             let state = serde_json::json!({
                 "status": self.status,
                 "requirements": {
@@ -3090,6 +3145,74 @@ mod review_tests {
         );
         let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
         assert!(matches!(err, ReviewError::WritebackUnauthorized), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_preserved_source_with_a_published_child_concludes_on_the_child() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The real US-012 shape: the pinned source is preserved (SOURCE_UNCHANGED)
+        // and a managed child is published, its receipt tying it to the pinned
+        // parent, this run and this user story. The outcome carries the child.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("22222222-2222-2222-2222-222222222222".into());
+        fx.receipt_parent = DOC.into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let view = app.flow_cycle(&run_id).unwrap();
+        assert_eq!(view.writeback.outcome, "verified");
+        assert_eq!(
+            view.writeback.published_document.as_deref(),
+            Some("22222222-2222-2222-2222-222222222222"),
+        );
+        assert_eq!(view.writeback.authorized_target.as_deref(), Some(DOC));
+        let outcome = app.conclude_flow(&run_id, "doc-013").expect("concluded");
+        assert_eq!(outcome.writeback, "verified");
+        assert!(app.flow_cycle(&run_id).unwrap().concluded);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_child_published_under_another_parent_is_refused() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The source is the authorized one, but the published child's receipt names
+        // a different parent: the publication landed in another document's tree, a
+        // target violation refused at conclusion (D2), not a pending result.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("33333333-3333-3333-3333-333333333333".into());
+        fx.receipt_parent = "99999999-9999-9999-9999-999999999999".into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "wrong_target"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackUnauthorized), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_preserved_source_without_a_child_stays_pending() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The source is preserved and no managed child was published: nothing was
+        // written, so the required writeback is pending, not verified.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = None;
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
         std::fs::remove_dir_all(&base).ok();
     }
 

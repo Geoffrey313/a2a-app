@@ -118,6 +118,13 @@ export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
           <dd className={styles.mono}>{cycle.writeback.authorized_target}</dd>
         </>
       )}
+      {cycle.writeback.published_document &&
+        cycle.writeback.published_document !== cycle.writeback.authorized_target && (
+          <>
+            <dt>Published document</dt>
+            <dd className={styles.mono}>{cycle.writeback.published_document}</dd>
+          </>
+        )}
       <dt>Writeback</dt>
       <dd>
         <StatusIndicator status={w.status} label={w.label} />
