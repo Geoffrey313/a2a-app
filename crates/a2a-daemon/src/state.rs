@@ -2596,6 +2596,14 @@ mod review_tests {
         /// The parent the child's receipt names. Defaults to the pinned source; a
         /// different value models a child published under another document's tree.
         receipt_parent: String,
+        /// Whether the receipt carries its run id and user story. When false, the
+        /// receipt cannot prove it belongs to this run and US (an incomplete
+        /// proof), which must stay pending.
+        receipt_identity: bool,
+        /// The document id the receipt names. Defaults to the published child; a
+        /// different value models a receipt relative to another document, which
+        /// does not describe this publication.
+        receipt_document: Option<String>,
     }
 
     impl Fixture {
@@ -2621,6 +2629,8 @@ mod review_tests {
                 source_action: "UPDATED".into(),
                 progress_doc: None,
                 receipt_parent: DOC.into(),
+                receipt_identity: true,
+                receipt_document: None,
             }
         }
 
@@ -2677,15 +2687,17 @@ mod review_tests {
                 };
             // The receipt for a published managed child (outline-progress.json).
             if let Some(child) = &self.progress_doc {
-                let receipt = serde_json::json!({
+                let mut receipt = serde_json::json!({
                     "schema_version": 1,
                     "parent_id": self.receipt_parent,
-                    "user_story": "A2A-US-013",
-                    "run_id": self.run_id,
                     "status": "PUBLISHED",
-                    "document_id": child,
+                    "document_id": self.receipt_document.as_deref().unwrap_or(child),
                     "revision": serde_json::Value::Null,
                 });
+                if self.receipt_identity {
+                    receipt["user_story"] = serde_json::json!("A2A-US-013");
+                    receipt["run_id"] = serde_json::json!(self.run_id);
+                }
                 std::fs::write(
                     dir.join("outline-progress.json"),
                     serde_json::to_vec_pretty(&receipt).unwrap(),
@@ -3193,6 +3205,52 @@ mod review_tests {
         );
         let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
         assert!(matches!(err, ReviewError::WritebackUnauthorized), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_published_child_receipt_without_run_and_us_stays_pending() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The receipt names the child and the pinned parent and is PUBLISHED, but
+        // omits its run id and user story: it cannot prove it belongs to this run
+        // and US, so the publication stays pending, not verified.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("44444444-4444-4444-4444-444444444444".into());
+        fx.receipt_parent = DOC.into();
+        fx.receipt_identity = false;
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_for_another_document_does_not_trigger_a_target_violation() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // A receipt exists but describes a different document under a different
+        // parent: it says nothing about this publication's destination, so the
+        // child stays pending rather than falsely producing a target violation.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("55555555-5555-5555-5555-555555555555".into());
+        fx.receipt_document = Some("66666666-6666-6666-6666-666666666666".into());
+        fx.receipt_parent = "99999999-9999-9999-9999-999999999999".into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
         std::fs::remove_dir_all(&base).ok();
     }
 

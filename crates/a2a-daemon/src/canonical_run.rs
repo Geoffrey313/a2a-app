@@ -848,19 +848,25 @@ impl CanonicalRun {
             };
         };
 
-        match self.progress_receipt() {
-            // The receipt establishes the child against the pinned parent, this
-            // run and this user story, and confirms it was published.
-            Some(r)
-                if r.status.as_deref() == Some("PUBLISHED")
-                    && r.document_id.as_deref() == Some(child)
-                    && r.parent_id.as_deref() == Some(target.as_str())
-                    && xcheck(
-                        r.run_id.as_deref(),
-                        self.launcher.run_id.as_deref().unwrap_or(""),
-                    )
-                    && xcheck(r.user_story.as_deref(), &self.launcher.user_story) =>
-            {
+        // Establish first that the receipt describes THIS publication: it was
+        // published, and it carries the declared child document, this exact run
+        // and this user story. Only such a correlated receipt can rule on the
+        // parent. run_id and user_story are required here (not merely
+        // non-contradictory): a receipt that cannot prove it belongs to this run
+        // and US proves nothing about this publication's destination.
+        let correlated = self.progress_receipt().filter(|r| {
+            r.status.as_deref() == Some("PUBLISHED")
+                && r.document_id.as_deref() == Some(child)
+                && r.run_id.as_deref().is_some()
+                && r.run_id.as_deref() == self.launcher.run_id.as_deref()
+                && r.user_story.as_deref() == Some(self.launcher.user_story.as_str())
+        });
+
+        match correlated {
+            // Correlated to this publication: the parent decides. The pinned
+            // parent is the authorized child; any other parent is a publication
+            // into another document's tree (D2).
+            Some(r) if r.parent_id.as_deref() == Some(target.as_str()) => {
                 WritebackResult::Updated {
                     target,
                     published_document: Some(child.to_string()),
@@ -868,16 +874,13 @@ impl CanonicalRun {
                     verified: base,
                 }
             }
-            // A receipt that names a different parent is a publication to another
-            // document's tree, not an authorized child of this source (D2).
-            Some(r) if r.parent_id.as_deref().is_some_and(|p| p != target.as_str()) => {
-                WritebackResult::WrongTarget {
-                    target: r.document_id.unwrap_or_else(|| child.to_string()),
-                }
-            }
-            // A missing or inconsistent receipt leaves the child unestablished:
-            // the update is pending, not verified.
-            _ => WritebackResult::Updated {
+            Some(r) => WritebackResult::WrongTarget {
+                target: r.parent_id.unwrap_or_else(|| child.to_string()),
+            },
+            // Absent, incomplete, or relative to another run or document: the
+            // child is unestablished, so the update is pending, never a target
+            // violation (an uncorrelated receipt proves nothing about it).
+            None => WritebackResult::Updated {
                 target,
                 published_document: Some(child.to_string()),
                 revision: None,
