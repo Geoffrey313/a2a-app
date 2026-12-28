@@ -4120,71 +4120,81 @@ mod review_tests {
 
     #[tokio::test]
     async fn projections_publish_only_qualified_artifact_references() {
-        // Only a fixed known file or a run-cited audit report may be published
-        // as a reference. A free-text name, and a canonical-shaped audit name
-        // whose request id the journal does not carry, must both be omitted from
-        // the Events projection and the index, while the nominal audit report
-        // stays. A protocol lifecycle type stays recognized.
+        // An audit reference is published only when it correlates to a review
+        // request of this run: the verdict's family, that request's revision or
+        // iteration, and the request event id. A free-text name, a canonical name
+        // whose request id is present but is the wrong request kind, and a
+        // canonical name with the wrong iteration must all be omitted from the
+        // Events projection and the index, while the nominal report stays.
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);
         Fixture::complete(&repo, &body).write(&dir, &repo);
 
-        // A free-text name under audits/ (fails the canonical shape) and a
-        // canonical-shaped name whose request id is not in the journal (fails
-        // provenance), each carried by an event that bears this run's id.
+        // 1. A free-text name under audits/ on a lifecycle event.
         let freetext = serde_json::json!({
             "event_id": "evt-free", "type": "ENVIRONMENT_READY", "run_id": RUN_ID,
             "from": "impl", "to": "auditor", "timestamp": "2026-12-28T00:00:00Z",
             "artifact": "audits/leak-SYNTH-NAME-LEAK.md",
         });
-        let unprovenanced = serde_json::json!({
-            "event_id": "evt-prov", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
-            "from": "auditor", "to": "impl", "timestamp": "2026-12-28T00:00:01Z",
-            "artifact": "audits/code-i9-evt-SYNTH-PROV-LEAK.md",
+        // 2. A code verdict whose in_reply_to is a real event of the run, but a
+        // PLAN request rather than a code review request: the id is present yet
+        // does not correlate to the cited report.
+        let wrong_kind = serde_json::json!({
+            "event_id": "evt-wrongkind", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
+            "from": "auditor", "to": "impl", "in_reply_to": "evt-plan-req",
+            "timestamp": "2026-12-28T00:00:01Z", "artifact": "audits/code-i1-evt-plan-req.md",
+        });
+        // 3. A code verdict correlated to the real code request but citing the
+        // wrong iteration in the name.
+        let wrong_iter = serde_json::json!({
+            "event_id": "evt-wrongiter", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
+            "from": "auditor", "to": "impl", "in_reply_to": "evt-code-req",
+            "iteration": 7, "timestamp": "2026-12-28T00:00:02Z",
+            "artifact": "audits/code-i7-evt-code-req.md",
         });
         let mut journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        for e in [&freetext, &unprovenanced] {
+        for e in [&freetext, &wrong_kind, &wrong_iter] {
             journal.push_str(&serde_json::to_string(e).unwrap());
             journal.push('\n');
         }
         std::fs::write(dir.join("events.jsonl"), journal).unwrap();
         app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
 
-        // Events: both unqualified references are dropped, the type is recognized.
         let events = app.flow_events(&run_id).unwrap();
         let events_json = serde_json::to_string(&events).unwrap();
-        for leak in ["SYNTH-NAME-LEAK", "SYNTH-PROV-LEAK"] {
-            assert!(
-                !events_json.contains(leak),
-                "{leak}: an unqualified reference must not be projected"
-            );
-        }
-        let env = events
-            .events
-            .iter()
-            .find(|e| e.event_id.as_deref() == Some("evt-free"))
-            .expect("the lifecycle event is projected");
-        assert_eq!(env.event_type, "ENVIRONMENT_READY");
-        assert!(env.artifact.is_none(), "a free-text reference is omitted");
-        let prov = events
-            .events
-            .iter()
-            .find(|e| e.event_id.as_deref() == Some("evt-prov"))
-            .expect("the crafted verdict is projected");
-        assert!(
-            prov.artifact.is_none(),
-            "a canonical name with no journal request is omitted"
-        );
-
-        // Index: neither unqualified reference appears; the cited audit does.
         let artifacts = app.flow_artifacts(&run_id).unwrap();
         let artifacts_json = serde_json::to_string(&artifacts).unwrap();
-        for leak in ["SYNTH-NAME-LEAK", "SYNTH-PROV-LEAK"] {
+        // None of the three uncorrelated references reaches either response.
+        for bad in [
+            "SYNTH-NAME-LEAK",
+            "audits/code-i1-evt-plan-req.md",
+            "audits/code-i7-evt-code-req.md",
+        ] {
+            assert!(!events_json.contains(bad), "{bad} must not be projected");
+            assert!(!artifacts_json.contains(bad), "{bad} must not be indexed");
+        }
+        // Each uncorrelated verdict is still projected, but with no reference.
+        for id in ["evt-free", "evt-wrongkind", "evt-wrongiter"] {
+            let e = events
+                .events
+                .iter()
+                .find(|e| e.event_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("{id} is projected"));
             assert!(
-                !artifacts_json.contains(leak),
-                "{leak}: an unqualified reference must not be indexed"
+                e.artifact.is_none(),
+                "{id}: an uncorrelated reference is omitted"
             );
         }
+        // The lifecycle type stays recognized.
+        assert_eq!(
+            events
+                .events
+                .iter()
+                .find(|e| e.event_id.as_deref() == Some("evt-free"))
+                .map(|e| e.event_type.as_str()),
+            Some("ENVIRONMENT_READY")
+        );
+        // Nominal: the real verdict keeps its correlated audit reference, indexed.
         assert!(
             artifacts
                 .items
@@ -4192,7 +4202,6 @@ mod review_tests {
                 .any(|i| i.artifact_ref == "audits/code-i1-evt-code-req.md"),
             "the run-cited audit report stays indexed"
         );
-        // Nominal: the real verdict keeps its audit reference.
         assert_eq!(
             events
                 .events
