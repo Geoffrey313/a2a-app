@@ -400,6 +400,85 @@ pub struct ReviewCycleView {
     pub writeback: WritebackStateView,
 }
 
+/// One independent leaf auditor's report in a multi-audit round. `body` is the
+/// full report text within the reader's bound, `available` is false when the
+/// report exceeds that bound and only its reference can be shown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeafReportView {
+    pub role: String,
+    pub auditor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    /// approved | changes_requested | blocked
+    pub verdict: String,
+    pub report_ref: String,
+    pub report_sha256: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// The arbiter's decision for a round: the outer verdict, the full arbitration
+/// report (which carries the finding-level divergence trace), whether the
+/// implementer has processed the outer verdict, and the roles it covers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArbitrationReportView {
+    pub arbitrator: String,
+    /// approved | changes_requested | blocked
+    pub verdict: String,
+    pub report_ref: String,
+    pub report_sha256: String,
+    pub processed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covered_roles: Vec<String>,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// One multi-audit review round (a plan revision or a code iteration).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditRoundView {
+    /// plan | code
+    pub kind: String,
+    pub index: u32,
+    pub outer_request_id: String,
+    /// collecting | decided_local | processed | blocked
+    pub status: String,
+    /// converged | diverged | incomplete
+    pub comparison: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaves: Vec<LeafReportView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arbitration: Option<ArbitrationReportView>,
+    /// Consolidation blocks for this round, empty when it is a confirmed decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
+}
+
+/// The multi-audit projection of a run, derived read-only from its canonical
+/// harness artifacts. `supported` is true only for a multi/us run; `attached`
+/// gates the Reviews section's own attach affordance for an unattached flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiAuditView {
+    pub app_run_id: String,
+    pub flow_id: String,
+    pub attached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_directory: Option<String>,
+    pub review_mode: ReviewMode,
+    pub decomposition: Decomposition,
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds: Vec<AuditRoundView>,
+}
+
 /// The outcome of a conclude attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConcludeOutcome {

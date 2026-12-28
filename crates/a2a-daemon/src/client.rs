@@ -24,8 +24,8 @@ use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest, ConcludeOutcome,
     ConcludeRequest, EngineProfileDto, EventsPage, FlowLaunchRequest, FlowRunView, HostView,
-    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
-    ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
+    ImportWorkflowRequest, LaunchOutcome, MultiAuditView, NewVersionRequest, PreflightView,
+    ResolvedSpec, ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
     SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest,
     WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorktreeRemoveRequest,
 };
@@ -759,6 +759,19 @@ pub async fn flow_cycle(
 ) -> Result<ReviewCycleView, ClientError> {
     let resp = client
         .get(format!("{base}/api/v1/flows/{run_id}/cycle"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// The multi-audit projection of a run.
+pub async fn flow_audits(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<MultiAuditView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/audits"))
         .send()
         .await?;
     decode_json(resp).await

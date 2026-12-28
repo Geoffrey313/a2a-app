@@ -1,0 +1,485 @@
+//! Pure projection of a multi-auditor review round and its arbitration.
+//!
+//! In a multi-audit topology (protocol section 10) one review is carried out by
+//! several independent leaf auditors and consolidated by a single arbiter. The
+//! arbiter keeps a review-local journal (`review.json`) recording the outer
+//! request, each leaf's child request and response and the digest of each
+//! immutable leaf report, and writes `arbitration.md` with the outer verdict.
+//!
+//! This module performs no IO. It consumes facts the reader has already
+//! validated against those artifacts (identities, correlation, re-hashed
+//! reports, embedded envelopes) and projects, for one round: how the leaf
+//! verdicts compare, whether the round has been consolidated, and whether the
+//! arbiter's outer verdict has been processed by the implementer. Divergence is
+//! not reduced to a verdict-type comparison: the leaf reports and the arbitral
+//! report carry the finding-level trace, which the reader surfaces as full
+//! bodies; the comparison here is only a coarse summary beside that trace.
+
+use serde::{Deserialize, Serialize};
+
+use crate::review_cycle::ChainKey;
+
+/// A verdict kind shared by leaf auditors and the arbiter, independent of the
+/// plan or code phase it was rendered in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeafVerdict {
+    Approved,
+    ChangesRequested,
+    Blocked,
+}
+
+impl LeafVerdict {
+    /// A stable snake_case code for transport and tests.
+    pub fn code(self) -> &'static str {
+        match self {
+            LeafVerdict::Approved => "approved",
+            LeafVerdict::ChangesRequested => "changes_requested",
+            LeafVerdict::Blocked => "blocked",
+        }
+    }
+}
+
+/// Which review phase a round belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundKind {
+    Plan,
+    Code,
+}
+
+impl RoundKind {
+    /// A stable snake_case code for transport and tests.
+    pub fn code(self) -> &'static str {
+        match self {
+            RoundKind::Plan => "plan",
+            RoundKind::Code => "code",
+        }
+    }
+}
+
+/// One independent leaf auditor's report, as validated by the reader. `body` is
+/// the full report text within the reader's size bound, or `None` when the
+/// report exceeds it and cannot be shown (the reference still lets the reader
+/// point at the canonical file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeafAuditReport {
+    pub role: String,
+    pub auditor: String,
+    pub engine: Option<String>,
+    pub focus: Option<String>,
+    pub verdict: LeafVerdict,
+    pub report_ref: String,
+    pub report_sha256: String,
+    pub body: Option<String>,
+}
+
+/// The arbiter's decision for a round, as validated by the reader. `verdict` is
+/// the outer verdict type; `covered_roles` are the roles the review journal
+/// recorded a reconciled child response for; `processed` is true only when the
+/// outer verdict event has been processed by the implementer (it is recorded in
+/// the run's processed events), distinguishing a locally decided round from a
+/// globally received one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArbitrationFacts {
+    pub arbitrator: String,
+    pub verdict: LeafVerdict,
+    pub report_ref: String,
+    pub report_sha256: String,
+    pub covered_roles: Vec<String>,
+    pub processed: bool,
+    pub body: Option<String>,
+}
+
+/// One multi-audit review round (a plan revision or a code iteration).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiAuditRound {
+    pub kind: RoundKind,
+    pub index: u32,
+    pub outer_request_id: String,
+    pub chain: ChainKey,
+    pub commit: Option<String>,
+    /// The leaf roles the launcher pinned for this review.
+    pub expected_roles: Vec<String>,
+    /// The review journal status recorded by the arbiter (COLLECTING, DECIDED or
+    /// BLOCKED). Carried verbatim so an unexpected value is never read as decided.
+    pub journal_status: String,
+    pub leaves: Vec<LeafAuditReport>,
+    pub arbitration: Option<ArbitrationFacts>,
+}
+
+/// How the leaf verdicts compare. Divergence of verdict type is a summary beside
+/// the finding-level trace the reports carry, never a replacement for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    /// Every expected leaf is present and all leaf verdicts are equal.
+    Converged,
+    /// Every expected leaf is present but the leaf verdicts differ.
+    Diverged,
+    /// At least one expected leaf is not yet present.
+    Incomplete,
+}
+
+impl Comparison {
+    /// A stable snake_case code for transport and tests.
+    pub fn code(self) -> &'static str {
+        match self {
+            Comparison::Converged => "converged",
+            Comparison::Diverged => "diverged",
+            Comparison::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// The processing state of a round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundStatus {
+    /// Not every expected leaf has arrived, or no arbitration is recorded yet.
+    Collecting,
+    /// The arbiter recorded a decision, but the implementer has not processed the
+    /// outer verdict yet: a locally decided round, not a confirmed one.
+    DecidedLocal,
+    /// The arbiter decided and the implementer processed the outer verdict.
+    Processed,
+    /// The review journal recorded a blocked status.
+    Blocked,
+}
+
+impl RoundStatus {
+    /// A stable snake_case code for transport and tests.
+    pub fn code(self) -> &'static str {
+        match self {
+            RoundStatus::Collecting => "collecting",
+            RoundStatus::DecidedLocal => "decided_local",
+            RoundStatus::Processed => "processed",
+            RoundStatus::Blocked => "blocked",
+        }
+    }
+}
+
+/// Why a round is not a confirmed, consolidated decision. Each block is
+/// independent so a caller can report every unmet precondition at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiAuditBlock {
+    /// Fewer than two distinct independent leaf reports are present.
+    InsufficientIndependentAuditors,
+    /// An expected leaf role has no reconciled report.
+    MissingLeafReport,
+    /// No arbitral decision is recorded.
+    ArbitrationMissing,
+    /// The arbitration does not cover every expected leaf role.
+    ArbitrationNotCoveringAllLeaves,
+    /// The outer verdict has not been processed by the implementer.
+    ArbitrationNotProcessed,
+}
+
+impl MultiAuditBlock {
+    /// A stable snake_case code for transport and tests.
+    pub fn code(self) -> &'static str {
+        match self {
+            MultiAuditBlock::InsufficientIndependentAuditors => "insufficient_independent_auditors",
+            MultiAuditBlock::MissingLeafReport => "missing_leaf_report",
+            MultiAuditBlock::ArbitrationMissing => "arbitration_missing",
+            MultiAuditBlock::ArbitrationNotCoveringAllLeaves => {
+                "arbitration_not_covering_all_leaves"
+            }
+            MultiAuditBlock::ArbitrationNotProcessed => "arbitration_not_processed",
+        }
+    }
+}
+
+/// A satisfied consolidation guard: the arbiter's verdict for the round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Consolidated {
+    pub verdict: LeafVerdict,
+}
+
+impl MultiAuditRound {
+    /// The leaf report for `role`, if present.
+    fn leaf(&self, role: &str) -> Option<&LeafAuditReport> {
+        self.leaves.iter().find(|l| l.role == role)
+    }
+
+    /// Whether every expected role has a reconciled leaf report (a non-empty
+    /// digest proves the reader matched real report bytes).
+    fn all_leaves_present(&self) -> bool {
+        !self.expected_roles.is_empty()
+            && self.expected_roles.iter().all(|role| {
+                self.leaf(role)
+                    .is_some_and(|l| !l.report_sha256.trim().is_empty())
+            })
+    }
+
+    /// How the present leaf verdicts compare.
+    pub fn comparison(&self) -> Comparison {
+        if !self.all_leaves_present() {
+            return Comparison::Incomplete;
+        }
+        let mut verdicts = self.expected_roles.iter().filter_map(|r| self.leaf(r));
+        let Some(first) = verdicts.next() else {
+            return Comparison::Incomplete;
+        };
+        if verdicts.all(|l| l.verdict == first.verdict) {
+            Comparison::Converged
+        } else {
+            Comparison::Diverged
+        }
+    }
+
+    /// The processing state of the round.
+    pub fn status(&self) -> RoundStatus {
+        if self.journal_status.eq_ignore_ascii_case("blocked") {
+            return RoundStatus::Blocked;
+        }
+        let Some(arbitration) = self.arbitration.as_ref() else {
+            return RoundStatus::Collecting;
+        };
+        if !self.all_leaves_present() || !self.arbitration_covers_expected(arbitration) {
+            return RoundStatus::Collecting;
+        }
+        if arbitration.processed && self.journal_status.eq_ignore_ascii_case("decided") {
+            RoundStatus::Processed
+        } else {
+            RoundStatus::DecidedLocal
+        }
+    }
+
+    /// Whether the arbitration's covered roles include every expected role.
+    fn arbitration_covers_expected(&self, arbitration: &ArbitrationFacts) -> bool {
+        self.expected_roles
+            .iter()
+            .all(|role| arbitration.covered_roles.iter().any(|c| c == role))
+    }
+
+    /// The consolidation guard: a round is a confirmed decision only with two or
+    /// more distinct independent leaf reports, every expected leaf reconciled, an
+    /// arbitration covering them, and an outer verdict processed by the
+    /// implementer. Returns every unmet precondition when it cannot.
+    pub fn consolidation(&self) -> Result<Consolidated, Vec<MultiAuditBlock>> {
+        let mut blocks = Vec::new();
+
+        let distinct: std::collections::BTreeSet<&str> = self
+            .leaves
+            .iter()
+            .filter(|l| !l.report_sha256.trim().is_empty())
+            .map(|l| l.role.as_str())
+            .collect();
+        if distinct.len() < 2 {
+            blocks.push(MultiAuditBlock::InsufficientIndependentAuditors);
+        }
+        if !self.all_leaves_present() {
+            blocks.push(MultiAuditBlock::MissingLeafReport);
+        }
+        match self.arbitration.as_ref() {
+            None => blocks.push(MultiAuditBlock::ArbitrationMissing),
+            Some(arbitration) => {
+                if !self.arbitration_covers_expected(arbitration) {
+                    blocks.push(MultiAuditBlock::ArbitrationNotCoveringAllLeaves);
+                }
+                if !arbitration.processed {
+                    blocks.push(MultiAuditBlock::ArbitrationNotProcessed);
+                }
+            }
+        }
+
+        if !blocks.is_empty() {
+            return Err(blocks);
+        }
+        let arbitration = self
+            .arbitration
+            .as_ref()
+            .expect("no blocks implies an arbitration");
+        Ok(Consolidated {
+            verdict: arbitration.verdict,
+        })
+    }
+}
+
+/// A projected multi-audit review: its rounds, most recent last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiAudit {
+    rounds: Vec<MultiAuditRound>,
+}
+
+impl MultiAudit {
+    /// Build a projection from validated round facts.
+    pub fn from_rounds(rounds: Vec<MultiAuditRound>) -> Self {
+        Self { rounds }
+    }
+
+    /// The projected rounds.
+    pub fn rounds(&self) -> &[MultiAuditRound] {
+        &self.rounds
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain() -> ChainKey {
+        ChainKey {
+            requirements_sha256: "req".into(),
+            plan_revision: 1,
+            plan_sha256: "plan-1".into(),
+        }
+    }
+
+    fn leaf(role: &str, verdict: LeafVerdict) -> LeafAuditReport {
+        LeafAuditReport {
+            role: role.into(),
+            auditor: format!("agent-{role}"),
+            engine: Some("claude".into()),
+            focus: Some("functional".into()),
+            verdict,
+            report_ref: format!("audits/code/iteration-01/outer/auditor-{role}-claude.md"),
+            report_sha256: format!("sha-{role}"),
+            body: Some("report body".into()),
+        }
+    }
+
+    fn arbitration(verdict: LeafVerdict, processed: bool, roles: &[&str]) -> ArbitrationFacts {
+        ArbitrationFacts {
+            arbitrator: "arb".into(),
+            verdict,
+            report_ref: "audits/code/iteration-01/outer/arbitration.md".into(),
+            report_sha256: "arb-sha".into(),
+            covered_roles: roles.iter().map(|r| r.to_string()).collect(),
+            processed,
+            body: Some("arbitration body".into()),
+        }
+    }
+
+    fn round(
+        leaves: Vec<LeafAuditReport>,
+        arbitration: Option<ArbitrationFacts>,
+        journal_status: &str,
+    ) -> MultiAuditRound {
+        MultiAuditRound {
+            kind: RoundKind::Code,
+            index: 1,
+            outer_request_id: "outer".into(),
+            chain: chain(),
+            commit: Some("c0ffee".into()),
+            expected_roles: vec!["a1".into(), "a2".into()],
+            journal_status: journal_status.into(),
+            leaves,
+            arbitration,
+        }
+    }
+
+    #[test]
+    fn two_independent_leaves_with_a_processed_arbitration_is_consolidated() {
+        let r = round(
+            vec![
+                leaf("a1", LeafVerdict::Approved),
+                leaf("a2", LeafVerdict::Approved),
+            ],
+            Some(arbitration(LeafVerdict::Approved, true, &["a1", "a2"])),
+            "DECIDED",
+        );
+        assert_eq!(r.comparison(), Comparison::Converged);
+        assert_eq!(r.status(), RoundStatus::Processed);
+        assert_eq!(
+            r.consolidation().expect("consolidated").verdict,
+            LeafVerdict::Approved
+        );
+    }
+
+    #[test]
+    fn same_verdict_type_with_different_findings_still_converges_by_type_but_keeps_both_reports() {
+        // Verdict-type comparison is a coarse summary: two change requests
+        // converge on type, yet both leaf reports stay present so the reader can
+        // surface their differing findings and the arbiter's resolution.
+        let r = round(
+            vec![
+                leaf("a1", LeafVerdict::ChangesRequested),
+                leaf("a2", LeafVerdict::ChangesRequested),
+            ],
+            Some(arbitration(
+                LeafVerdict::ChangesRequested,
+                true,
+                &["a1", "a2"],
+            )),
+            "DECIDED",
+        );
+        assert_eq!(r.comparison(), Comparison::Converged);
+        assert_eq!(r.leaves.len(), 2);
+        assert_eq!(r.status(), RoundStatus::Processed);
+    }
+
+    #[test]
+    fn divergent_leaf_verdicts_are_reported_as_diverged() {
+        let r = round(
+            vec![
+                leaf("a1", LeafVerdict::Approved),
+                leaf("a2", LeafVerdict::ChangesRequested),
+            ],
+            Some(arbitration(
+                LeafVerdict::ChangesRequested,
+                true,
+                &["a1", "a2"],
+            )),
+            "DECIDED",
+        );
+        assert_eq!(r.comparison(), Comparison::Diverged);
+        assert_eq!(r.status(), RoundStatus::Processed);
+    }
+
+    #[test]
+    fn a_decided_but_unprocessed_round_is_decided_local_not_confirmed() {
+        let r = round(
+            vec![
+                leaf("a1", LeafVerdict::Approved),
+                leaf("a2", LeafVerdict::Approved),
+            ],
+            Some(arbitration(LeafVerdict::Approved, false, &["a1", "a2"])),
+            "DECIDED",
+        );
+        assert_eq!(r.status(), RoundStatus::DecidedLocal);
+        let err = r.consolidation().unwrap_err();
+        assert!(err.contains(&MultiAuditBlock::ArbitrationNotProcessed));
+    }
+
+    #[test]
+    fn a_missing_leaf_is_incomplete_and_collecting() {
+        let r = round(vec![leaf("a1", LeafVerdict::Approved)], None, "COLLECTING");
+        assert_eq!(r.comparison(), Comparison::Incomplete);
+        assert_eq!(r.status(), RoundStatus::Collecting);
+        let err = r.consolidation().unwrap_err();
+        assert!(err.contains(&MultiAuditBlock::MissingLeafReport));
+        assert!(err.contains(&MultiAuditBlock::InsufficientIndependentAuditors));
+        assert!(err.contains(&MultiAuditBlock::ArbitrationMissing));
+    }
+
+    #[test]
+    fn a_blocked_journal_status_is_blocked() {
+        let r = round(
+            vec![
+                leaf("a1", LeafVerdict::Approved),
+                leaf("a2", LeafVerdict::Blocked),
+            ],
+            Some(arbitration(LeafVerdict::Blocked, false, &["a1", "a2"])),
+            "BLOCKED",
+        );
+        assert_eq!(r.status(), RoundStatus::Blocked);
+    }
+
+    #[test]
+    fn an_arbitration_not_covering_all_leaves_does_not_consolidate() {
+        let r = round(
+            vec![
+                leaf("a1", LeafVerdict::Approved),
+                leaf("a2", LeafVerdict::Approved),
+            ],
+            Some(arbitration(LeafVerdict::Approved, true, &["a1"])),
+            "DECIDED",
+        );
+        assert_eq!(r.status(), RoundStatus::Collecting);
+        let err = r.consolidation().unwrap_err();
+        assert!(err.contains(&MultiAuditBlock::ArbitrationNotCoveringAllLeaves));
+    }
+}

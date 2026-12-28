@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { Badge, Button, Card, Input, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
 import type { SingleReview } from './useSingleReview';
+import { MultiAuditReviews } from '../reviews/MultiAuditReviews';
+import type { FlowReviews } from '../reviews/useFlowReviews';
 import type {
   PhaseStatus,
   ReviewCycleView,
@@ -136,12 +138,17 @@ export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
 export interface SingleReviewScreenProps {
   runId: string;
   review: SingleReview;
+  // The multi-audit projection for the same run. Rendered in place of the
+  // single cycle when the run is a multi review; carries its own attach
+  // affordance, so multi attachment is reachable from Run details.
+  reviews?: FlowReviews;
   onClose?: () => void;
 }
 
-export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScreenProps) {
+export function SingleReviewScreen({ runId, review, reviews, onClose }: SingleReviewScreenProps) {
   const { cycle, loadError, actionError, busy, reload, attach, conclude } = review;
   const [directory, setDirectory] = useState('');
+  const isMulti = cycle?.review_mode === 'multi';
 
   return (
     <div className={styles.screen}>
@@ -169,7 +176,9 @@ export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScree
         </p>
       )}
 
-      {cycle && !cycle.supported && (
+      {cycle && isMulti && reviews && <MultiAuditReviews reviews={reviews} />}
+
+      {cycle && !cycle.supported && !isMulti && (
         <Card>
           <p role="alert" className={styles.error}>
             The single-review cycle is unavailable for this topology.

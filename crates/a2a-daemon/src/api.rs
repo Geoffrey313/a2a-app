@@ -120,6 +120,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/flows", get(get_flows))
         .route("/api/v1/flows/{run_id}/attach", post(post_flow_attach))
         .route("/api/v1/flows/{run_id}/cycle", get(get_flow_cycle))
+        .route("/api/v1/flows/{run_id}/audits", get(get_flow_audits))
         .route("/api/v1/flows/{run_id}/conclude", post(post_flow_conclude))
         .with_state(state)
 }
@@ -667,6 +668,14 @@ async fn post_flow_attach(
 
 async fn get_flow_cycle(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
     match blocking(move || app.flow_cycle(&run_id)).await {
+        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(Err(e)) => review_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_flow_audits(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
+    match blocking(move || app.flow_audits(&run_id)).await {
         Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
         Ok(Err(e)) => review_error(e),
         Err(resp) => resp,

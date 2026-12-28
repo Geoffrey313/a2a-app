@@ -136,9 +136,11 @@ it('surfaces a writeback refusal from conclude as an alert', async () => {
 });
 
 it('reports an unsupported topology', async () => {
+  // A tickets-decomposed flow is neither single nor multi review: the single
+  // cycle is unavailable and the multi Reviews section does not take over.
   h.invoke.mockResolvedValueOnce({
     ...unattached(),
-    review_mode: 'multi',
+    decomposition: 'tickets',
     supported: false,
   });
   renderScreen();

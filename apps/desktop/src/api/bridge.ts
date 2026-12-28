@@ -16,6 +16,7 @@ import type {
   HostView,
   ImportWorkflowRequest,
   LaunchOutcome,
+  MultiAuditView,
   NewVersionRequest,
   PipelineStage,
   PreflightView,
@@ -149,8 +150,29 @@ export function resetDevFixtures(): void {
 // attachment it is unattached but supported; once attached the five phases are
 // done, the conclusion guard is satisfied, and the writeback is still pending
 // because only the harness performs it.
+function previewFlowMode(runId: string): 'single' | 'multi' {
+  return fixtureFlows.find((f) => f.run_id === runId)?.review_mode === 'multi'
+    ? 'multi'
+    : 'single';
+}
+
 function previewReviewCycle(runId: string): ReviewCycleView {
   const attached = attachedPreviewRuns.has(runId);
+  // A multi/us run surfaces through flow_audits; its single cycle reads
+  // supported:false so Run details switches to the Reviews section.
+  if (previewFlowMode(runId) === 'multi') {
+    return {
+      app_run_id: runId,
+      flow_id: runId,
+      attached,
+      review_mode: 'multi',
+      decomposition: 'us',
+      supported: false,
+      concluded: false,
+      conclusion_ready: false,
+      writeback: { enabled: false, outcome: 'unknown' },
+    };
+  }
   if (!attached) {
     return {
       app_run_id: runId,
@@ -199,6 +221,72 @@ function previewReviewCycle(runId: string): ReviewCycleView {
       { phase: 'writeback', status: 'in_progress' },
     ],
     writeback: { enabled: true, authorized_target: PREVIEW_WRITEBACK_TARGET, outcome: 'pending' },
+  };
+}
+
+// The multi-audit projection a multi/us run reads as in the preview. Before an
+// attachment it is unattached but supported; once attached it carries a diverged
+// plan round (a1 approves, a2 requests changes) that the arbiter resolves.
+function previewMultiAudit(runId: string): MultiAuditView {
+  const supported = previewFlowMode(runId) === 'multi';
+  const base = {
+    app_run_id: runId,
+    flow_id: runId,
+    review_mode: 'multi' as const,
+    decomposition: 'us' as const,
+    supported,
+  };
+  if (!supported || !attachedPreviewRuns.has(runId)) {
+    return { ...base, attached: false, rounds: [] };
+  }
+  return {
+    ...base,
+    attached: true,
+    run_directory: '/runs/preview/A2A-US-019',
+    rounds: [
+      {
+        kind: 'plan',
+        index: 1,
+        outer_request_id: 'evt-outer-plan',
+        status: 'processed',
+        comparison: 'diverged',
+        expected_roles: ['a1', 'a2'],
+        leaves: [
+          {
+            role: 'a1',
+            auditor: 'preview-a1-claude',
+            engine: 'claude',
+            focus: 'functional_correctness_and_testing',
+            verdict: 'approved',
+            report_ref: 'audits/plan/revision-01/evt-outer-plan/auditor-a1-claude.md',
+            report_sha256: 'a'.repeat(64),
+            available: true,
+            body: '# Functional review\n\nThe behaviour and tests check out. Approved.\n',
+          },
+          {
+            role: 'a2',
+            auditor: 'preview-a2-codex',
+            engine: 'codex',
+            focus: 'architecture_robustness_and_simplicity',
+            verdict: 'changes_requested',
+            report_ref: 'audits/plan/revision-01/evt-outer-plan/auditor-a2-codex.md',
+            report_sha256: 'b'.repeat(64),
+            available: true,
+            body: '# Architecture review\n\nThe attach guard must assert topology equality. Changes requested.\n',
+          },
+        ],
+        arbitration: {
+          arbitrator: 'preview-arb-codex',
+          verdict: 'changes_requested',
+          report_ref: 'audits/plan/revision-01/evt-outer-plan/arbitration.md',
+          report_sha256: 'c'.repeat(64),
+          processed: true,
+          covered_roles: ['a1', 'a2'],
+          available: true,
+          body: '# Arbitration\n\nThe auditors diverge; a2 is right. Changes requested.\n',
+        },
+      },
+    ],
   };
 }
 
@@ -1156,6 +1244,10 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     case 'flow_cycle': {
       const runId = args?.runId as string;
       return Promise.resolve(previewReviewCycle(runId) as unknown as T);
+    }
+    case 'flow_audits': {
+      const runId = args?.runId as string;
+      return Promise.resolve(previewMultiAudit(runId) as unknown as T);
     }
     case 'attach_flow_run': {
       const runId = args?.runId as string;

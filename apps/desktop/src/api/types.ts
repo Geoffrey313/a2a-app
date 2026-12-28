@@ -539,3 +539,75 @@ export interface ConcludeOutcome {
   blocks?: string[];
   refusal?: string;
 }
+
+// A leaf auditor's verdict within a multi-audit round, as the arbiter's
+// topology assigned it. approved | changes_requested | blocked.
+export type LeafVerdict = 'approved' | 'changes_requested' | 'blocked';
+
+// collecting: the round is still gathering leaves; decided_local: the arbiter
+// decided but the implementer has not processed the verdict yet; processed:
+// the decision is confirmed received; blocked: the arbiter blocked the round.
+export type RoundStatus = 'collecting' | 'decided_local' | 'processed' | 'blocked';
+
+// converged: the leaves agree; diverged: they disagree (the arbiter resolves);
+// incomplete: not every expected leaf is present yet.
+export type Comparison = 'converged' | 'diverged' | 'incomplete';
+
+// One independent auditor's report in a multi-audit round. available is false
+// when the report exists but is too large to inline; body carries the full
+// text otherwise (no preview truncation). Identity and focus come from the
+// run's pinned topology, not from the report prose.
+export interface LeafReportView {
+  role: string;
+  auditor: string;
+  engine?: string;
+  focus?: string;
+  verdict: LeafVerdict;
+  report_ref: string;
+  report_sha256: string;
+  available: boolean;
+  body?: string;
+}
+
+// The arbiter's decision for a round: the outer verdict, the full arbitration
+// report carrying the finding-level divergence trace, whether the implementer
+// processed the outer verdict, and the roles the decision covers.
+export interface ArbitrationReportView {
+  arbitrator: string;
+  verdict: LeafVerdict;
+  report_ref: string;
+  report_sha256: string;
+  processed: boolean;
+  covered_roles?: string[];
+  available: boolean;
+  body?: string;
+}
+
+// One multi-audit round: a plan revision or a code iteration.
+export interface AuditRoundView {
+  kind: 'plan' | 'code';
+  index: number;
+  outer_request_id: string;
+  status: RoundStatus;
+  comparison: Comparison;
+  commit?: string;
+  expected_roles?: string[];
+  leaves?: LeafReportView[];
+  arbitration?: ArbitrationReportView;
+  // Consolidation blocks for this round, empty when it is a confirmed decision.
+  blocks?: string[];
+}
+
+// The multi-audit projection of a run, derived read-only from its canonical
+// harness artifacts (protocol section 10). supported is true only for a
+// multi/us run; attached gates the Reviews section's own attach affordance.
+export interface MultiAuditView {
+  app_run_id: string;
+  flow_id: string;
+  attached: boolean;
+  run_directory?: string;
+  review_mode: ReviewMode;
+  decomposition: Decomposition;
+  supported: boolean;
+  rounds?: AuditRoundView[];
+}

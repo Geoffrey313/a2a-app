@@ -6,6 +6,7 @@ pub mod config;
 pub mod event_log;
 pub mod flow_launch;
 pub mod hosts;
+pub mod multi_audit;
 pub mod onboarding;
 pub mod projects;
 pub mod review_cycle;
