@@ -149,3 +149,61 @@ it('surfaces a typed refusal (stale version) as a described action error', async
   await userEvent.click(pause);
   expect(await screen.findByText(/stale:/)).toBeInTheDocument();
 });
+
+it('renews the daemon session after a restart before the next action, without replaying', async () => {
+  let opened = 0;
+  const sessionsUsed: string[] = [];
+  const lifecycleCalls: string[] = [];
+  h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+    switch (cmd) {
+      case 'flow_cycle':
+        return Promise.resolve(unattachedCycle());
+      case 'open_session': {
+        opened += 1;
+        const id = opened === 1 ? 'before-restart' : 'after-restart';
+        return Promise.resolve({ session_id: id, protocol_version: 1, state: 'running', cursor: 1 });
+      }
+      case 'flow_recovery':
+        return Promise.resolve(recovery('running', 1));
+      case 'flow_control':
+        return Promise.resolve({ run_id: RUN, no_applicable_action: true });
+      case 'flow_lifecycle': {
+        const sessionId = args?.sessionId as string;
+        sessionsUsed.push(sessionId);
+        lifecycleCalls.push(args?.command as string);
+        // A restart invalidated the first session: the daemon rejects it. The
+        // hook must open a fresh one for the next operator action.
+        if (sessionId === 'before-restart') {
+          return Promise.reject({
+            kind: 'api',
+            code: 'unknown_session',
+            message: 'the session is not open',
+          });
+        }
+        return Promise.resolve({
+          action_id: 'a2',
+          status: 'accepted',
+          applicable_at_cursor: 2,
+          state: 'paused',
+          cursor: 2,
+        });
+      }
+      default:
+        return Promise.reject(new Error(`unexpected ${cmd}`));
+    }
+  });
+
+  renderScreen();
+  const pause = await screen.findByRole('button', { name: 'Pause' });
+  await waitFor(() => expect(pause).toBeEnabled());
+
+  // First command fails on the stale session; it is not auto-replayed.
+  await userEvent.click(pause);
+  expect(await screen.findByText(/unknown_session/)).toBeInTheDocument();
+  expect(lifecycleCalls).toEqual(['pause']);
+
+  // The operator triggers the command again: it now uses a freshly opened
+  // session, not the rejected one.
+  await userEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+  await waitFor(() => expect(sessionsUsed).toEqual(['before-restart', 'after-restart']));
+});

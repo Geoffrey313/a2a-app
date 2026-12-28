@@ -215,10 +215,13 @@ impl ControlStore {
         Ok(())
     }
 
-    /// Mark a record committed at the given sequence, superseding every earlier
-    /// applicable action of the same run (a later committed action makes the
-    /// earlier ones unconfirmable). Done under one lock so the supersede and the
-    /// transition cannot be split.
+    /// Mark a record committed at the given sequence, then recompute which of the
+    /// run's actions is current by committed-cursor order: the applicable action
+    /// with the highest `applicable_at_cursor` stays live and every other
+    /// applicable action of the run drops to `Superseded`. Ordering by cursor,
+    /// not by update arrival, is what keeps an out-of-order or replayed commit
+    /// from resurrecting an older action. Done under one lock so the commit and
+    /// the supersede cannot be split.
     pub fn set_committed(
         &self,
         action_id: &str,
@@ -226,41 +229,76 @@ impl ControlStore {
     ) -> Result<(), StoreError> {
         let mut data = self.lock();
         let mut candidate = data.clone();
-        let run_id = candidate
-            .actions
-            .iter()
-            .find(|a| a.action_id == action_id)
-            .ok_or(StoreError::UnknownAction)?
-            .run_id
-            .clone();
-        for a in candidate.actions.iter_mut() {
-            if a.run_id == run_id && a.action_id != action_id && a.status.is_applicable() {
-                a.status = ControlStatus::Superseded;
-            }
-        }
         let record = candidate
             .actions
             .iter_mut()
             .find(|a| a.action_id == action_id)
             .ok_or(StoreError::UnknownAction)?;
+        let run_id = record.run_id.clone();
         record.applicable_at_cursor = Some(applicable_at_cursor);
         if record.status == ControlStatus::Pending {
             record.status = ControlStatus::Accepted;
         }
+        Self::resupersede_run(&mut candidate, &run_id);
         self.persist(&candidate).map_err(StoreError::Io)?;
         *data = candidate;
         Ok(())
     }
 
-    /// Record an observed receipt decision and the resulting status.
+    /// Recompute supersession for a run by committed-cursor order: the applicable
+    /// action with the highest `applicable_at_cursor` is current; every other
+    /// applicable action of the run becomes `Superseded`. A `Succeeded` action
+    /// that a later action replaces is history, so it is superseded too.
+    fn resupersede_run(data: &mut ControlData, run_id: &str) {
+        let top = data
+            .actions
+            .iter()
+            .filter(|a| a.run_id == run_id && a.status.is_applicable())
+            .filter_map(|a| a.applicable_at_cursor)
+            .max();
+        let Some(top) = top else { return };
+        for a in data.actions.iter_mut() {
+            if a.run_id == run_id
+                && a.status.is_applicable()
+                && a.applicable_at_cursor.unwrap_or(0) < top
+            {
+                a.status = ControlStatus::Superseded;
+            }
+        }
+    }
+
+    /// Record an observed receipt decision and the resulting status, but only
+    /// when the action is still the run's current applicable action. A receipt
+    /// prepared against an action that a later control action has since replaced
+    /// confirms nothing: applicability is re-evaluated here, at confirm time.
+    /// Returns whether the record was updated.
     pub fn set_ack(
         &self,
         action_id: &str,
         ack: AckDecision,
         status: ControlStatus,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut data = self.lock();
         let mut candidate = data.clone();
+        let current = candidate
+            .actions
+            .iter()
+            .filter(|a| a.status.is_applicable())
+            .filter(|a| {
+                candidate
+                    .actions
+                    .iter()
+                    .find(|r| r.action_id == action_id)
+                    .map(|r| r.run_id == a.run_id)
+                    .unwrap_or(false)
+            })
+            .max_by_key(|a| a.applicable_at_cursor.unwrap_or(0))
+            .map(|a| a.action_id.clone());
+        if current.as_deref() != Some(action_id) {
+            // The action is no longer the current applicable one (superseded,
+            // aborted, or never committed): a late receipt does not confirm it.
+            return Ok(false);
+        }
         let record = candidate
             .actions
             .iter_mut()
@@ -270,7 +308,7 @@ impl ControlStore {
         record.status = status;
         self.persist(&candidate).map_err(StoreError::Io)?;
         *data = candidate;
-        Ok(())
+        Ok(true)
     }
 
     /// Set a record's status (used by reconciliation, e.g. mark `Aborted`).
@@ -384,12 +422,50 @@ mod tests {
             .put_pending(action("a1", "r1", ControlCommand::Pause, 1))
             .unwrap();
         store.set_committed("a1", 2).unwrap();
-        store
+        assert!(store
             .set_ack("a1", AckDecision::Held, ControlStatus::Succeeded)
-            .unwrap();
+            .unwrap());
         let got = store.get("a1").unwrap();
         assert_eq!(got.receiver_ack, Some(AckDecision::Held));
         assert_eq!(got.status, ControlStatus::Succeeded);
+    }
+
+    #[test]
+    fn an_out_of_order_commit_does_not_resurrect_an_older_action() {
+        let store = ControlStore::in_memory();
+        store
+            .put_pending(action("a1", "r1", ControlCommand::Pause, 1))
+            .unwrap();
+        store
+            .put_pending(action("a2", "r1", ControlCommand::Resume, 2))
+            .unwrap();
+        // The later action commits first (higher cursor), then the earlier one
+        // commits out of order. Cursor order, not arrival, decides the current.
+        store.set_committed("a2", 3).unwrap();
+        store.set_committed("a1", 2).unwrap();
+        let current = store.current_for_run("r1").unwrap();
+        assert_eq!(current.action_id, "a2");
+        assert_eq!(store.get("a1").unwrap().status, ControlStatus::Superseded);
+    }
+
+    #[test]
+    fn a_receipt_for_a_replaced_action_confirms_nothing() {
+        let store = ControlStore::in_memory();
+        store
+            .put_pending(action("a1", "r1", ControlCommand::Pause, 1))
+            .unwrap();
+        store.set_committed("a1", 2).unwrap();
+        // A later action replaces a1 before a1's receipt is reconciled.
+        store
+            .put_pending(action("a2", "r1", ControlCommand::Resume, 2))
+            .unwrap();
+        store.set_committed("a2", 3).unwrap();
+        // A late held-receipt aimed at the now-superseded pause must not confirm.
+        assert!(!store
+            .set_ack("a1", AckDecision::Held, ControlStatus::Succeeded)
+            .unwrap());
+        assert_eq!(store.get("a1").unwrap().status, ControlStatus::Superseded);
+        assert_eq!(store.get("a1").unwrap().receiver_ack, None);
     }
 
     #[test]

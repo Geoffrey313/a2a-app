@@ -43,11 +43,13 @@ pub enum EventKind {
 
 /// An ordered, durable record of one accepted transition.
 ///
-/// `launch_id` tags the `Started` event of a flow launch with that launch's
-/// run identifier, so a persisted launch can be matched to the exact event
-/// that committed it rather than to a sequence a failed append may leave
-/// reusable. It is absent on every other transition and on events written
-/// before this field existed; such a line still deserializes and replays.
+/// `launch_id` names the run a transition pertains to. On a `Started` event it
+/// is that launch's run identifier, so a persisted launch can be matched to the
+/// exact event that committed it rather than to a sequence a failed append may
+/// leave reusable. On a lifecycle control transition (pause/resume/stop) it is
+/// the run the control action targets, so the committed event alone lets a side
+/// projection be rebuilt and rebound to its run from the journal. It is absent
+/// on events written before this field existed; such a line still replays.
 ///
 /// `action_id` tags a lifecycle transition (pause/resume/stop) with the
 /// control action that caused it, following the same discipline as
@@ -195,6 +197,7 @@ impl Engine {
         &self,
         command: Command,
         at_ms: u64,
+        run_id: Option<String>,
         action_id: Option<String>,
         reason: Option<String>,
     ) -> Result<Event, CommandError> {
@@ -205,7 +208,7 @@ impl Engine {
             kind,
             state,
             at_ms,
-            launch_id: None,
+            launch_id: run_id,
             action_id,
             reason,
         })
@@ -390,11 +393,19 @@ mod tests {
             .commit(&engine.prepare(Command::Start, 0).unwrap())
             .unwrap();
         let paused = engine
-            .prepare_control(Command::Pause, 5, Some("act-1".into()), None)
+            .prepare_control(
+                Command::Pause,
+                5,
+                Some("run-1".into()),
+                Some("act-1".into()),
+                None,
+            )
             .unwrap();
         assert_eq!(paused.action_id.as_deref(), Some("act-1"));
         assert_eq!(paused.reason, None);
-        assert_eq!(paused.launch_id, None);
+        // A control event carries the run it targets in launch_id, so a
+        // committed event alone rebinds a rebuilt projection to its run.
+        assert_eq!(paused.launch_id.as_deref(), Some("run-1"));
         engine.commit(&paused).unwrap();
         engine
             .commit(&engine.prepare(Command::Resume, 6).unwrap())
@@ -403,6 +414,7 @@ mod tests {
             .prepare_control(
                 Command::Stop,
                 7,
+                Some("run-1".into()),
                 Some("act-2".into()),
                 Some("operator cancel".into()),
             )
@@ -433,7 +445,13 @@ mod tests {
             .commit(&engine.prepare(Command::Start, 0).unwrap())
             .unwrap();
         let stopped = engine
-            .prepare_control(Command::Stop, 9, Some("act-9".into()), Some("done".into()))
+            .prepare_control(
+                Command::Stop,
+                9,
+                None,
+                Some("act-9".into()),
+                Some("done".into()),
+            )
             .unwrap();
         let text = serde_json::to_string(&stopped).unwrap();
         // launch_id is absent, so it is omitted; action_id and reason are present.

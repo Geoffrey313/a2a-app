@@ -124,12 +124,18 @@ const PREVIEW_CANONICAL_RUN = 'canon-preview';
 // Per-run lifecycle state for the preview, so pause/resume/cancel and the
 // recovery read reflect the commands a review drives, with an optimistic
 // version the next command must match.
-let previewLifecycle: Map<string, { state: FlowState; cursor: number; action?: ControlActionView }> =
-  new Map();
+interface PreviewLifecycle {
+  state: FlowState;
+  cursor: number;
+  action?: ControlActionView;
+  cancelledFrom?: FlowState;
+  cancelReason?: string | null;
+}
+let previewLifecycle: Map<string, PreviewLifecycle> = new Map();
 
 // The preview lifecycle state for a run, defaulting to a freshly launched run
 // (running at version 1), matching a launch's single committed Started.
-function previewRunLifecycle(runId: string): { state: FlowState; cursor: number; action?: ControlActionView } {
+function previewRunLifecycle(runId: string): PreviewLifecycle {
   return previewLifecycle.get(runId) ?? { state: 'running', cursor: 1 };
 }
 
@@ -1225,7 +1231,14 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         applicable_at_cursor: cursor,
         status: 'accepted',
       };
-      previewLifecycle.set(runId, { state: next, cursor, action });
+      previewLifecycle.set(runId, {
+        state: next,
+        cursor,
+        action,
+        cancelledFrom: command === 'cancel' ? current.state : current.cancelledFrom,
+        cancelReason:
+          command === 'cancel' ? ((args?.reason as string | null) ?? null) : current.cancelReason,
+      });
       const view: LifecycleActionView = {
         action_id: action.action_id,
         status: 'accepted',
@@ -1261,6 +1274,13 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         attached,
         canonical_run_id: attached ? PREVIEW_CANONICAL_RUN : undefined,
         pending_action: current.action,
+        cancellation:
+          current.state === 'stopped'
+            ? {
+                reason: current.cancelReason ?? null,
+                previous_state: current.cancelledFrom ?? 'running',
+              }
+            : undefined,
         inventory: 'observed',
         sessions: [],
         result: 'complete',

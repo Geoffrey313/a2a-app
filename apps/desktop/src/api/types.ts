@@ -588,14 +588,26 @@ export type InventoryOutcome = 'observed' | 'served_from_cache' | 'no_transport'
 // Whether a run's recovery is settled enough to resume.
 export type RecoveryResult = 'complete' | 'incomplete' | 'unverifiable';
 
-// A read-only recovery view of a run.
+// The cancellation history restored from the journal: the operator's motive
+// and the phase the run held just before it stopped.
+export interface CancellationView {
+  reason?: string | null;
+  previous_state: FlowState;
+}
+
+// A read-only recovery view of a run. `state` and `pending_action` are the
+// daemon's own committed intent; `pending_action.status === 'succeeded'` is the
+// coordinator's observed acknowledgment. The UI must keep the two apart and not
+// read `state` alone as proof the coordinator honored a command.
 export interface RecoveryView {
   run_id: string;
   state: FlowState;
   cursor: number;
   attached: boolean;
   canonical_run_id?: string;
+  pending_event_id?: string;
   pending_action?: ControlActionView;
+  cancellation?: CancellationView;
   inventory: InventoryOutcome;
   sessions: ExecSession[];
   result: RecoveryResult;

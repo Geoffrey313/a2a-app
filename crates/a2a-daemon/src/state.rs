@@ -43,10 +43,10 @@ use crate::control_store::{
     AckDecision, ControlAction, ControlCommand, ControlStatus, ControlStore,
 };
 use crate::dto::{
-    AttachedSpec, ConcludeOutcome, ControlActionView, ControlView, EvidenceView, FlowLaunchRequest,
-    FlowRunView, HostView, InventoryOutcome, LaunchOutcome, LifecycleActionView, PreflightView,
-    RecoveryResult, RecoveryView, ReviewCycleView, ReviewPhaseView, SessionHandshake,
-    SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
+    AttachedSpec, CancellationView, ConcludeOutcome, ControlActionView, ControlView, EvidenceView,
+    FlowLaunchRequest, FlowRunView, HostView, InventoryOutcome, LaunchOutcome, LifecycleActionView,
+    PreflightView, RecoveryResult, RecoveryView, ReviewCycleView, ReviewPhaseView,
+    SessionHandshake, SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
 use crate::herdr::{
@@ -1373,6 +1373,55 @@ impl AppState {
                 ControlStatus::Succeeded | ControlStatus::Superseded | ControlStatus::Aborted => {}
             }
         }
+        // The journal is the authority: a committed lifecycle event whose
+        // projection row is missing (an append that outlived its side write)
+        // must still restore the action and its run binding (D1). The event
+        // carries both the action id and, in launch_id, the run it targets, so
+        // the row is rebuilt and re-reconciled from the commit alone.
+        self.rebuild_control_actions_from_journal();
+    }
+
+    /// Rebuild any committed control action the projection is missing, reading
+    /// the run binding and command from the journal. Idempotent: an action
+    /// already projected is left untouched, so this never double-applies.
+    fn rebuild_control_actions_from_journal(&self) {
+        let mut cursor = 0u64;
+        loop {
+            let events = match self.events_since(cursor, 256) {
+                Ok(events) if !events.is_empty() => events,
+                _ => return,
+            };
+            for event in &events {
+                let (Some(action_id), Some(run_id)) =
+                    (event.action_id.as_deref(), event.launch_id.as_deref())
+                else {
+                    continue;
+                };
+                let Some(command) = control_command_of(event.kind) else {
+                    continue;
+                };
+                if self.inner.control.get(action_id).is_some() {
+                    continue;
+                }
+                let rebuilt = ControlAction {
+                    action_id: action_id.to_string(),
+                    run_id: run_id.to_string(),
+                    command,
+                    requested_cursor: event.seq.saturating_sub(1),
+                    applicable_at_cursor: None,
+                    status: ControlStatus::Pending,
+                    receiver_ack: None,
+                    created_at_ms: event.at_ms,
+                };
+                if self.inner.control.put_pending(rebuilt).is_ok() {
+                    let _ = self.inner.control.set_committed(action_id, event.seq);
+                }
+            }
+            cursor = match events.last() {
+                Some(last) => last.seq,
+                None => return,
+            };
+        }
     }
 
     /// The sequence of the committed lifecycle event carrying `action_id`, or
@@ -1403,7 +1452,7 @@ impl AppState {
     /// the intent; the real holding of an attached run's next unit is the
     /// coordinator's job (integration), not performed here. `launch_flow` is
     /// unchanged: no admission precontrol is added to it.
-    pub fn apply_lifecycle(
+    pub async fn apply_lifecycle(
         &self,
         session_id: Uuid,
         run_id: &str,
@@ -1417,10 +1466,20 @@ impl AppState {
         if self.committed_flow(run_id).is_none() {
             return Err(LifecycleError::UnknownRun);
         }
-        // Resume is opposable to a fresh reconciliation: refuse unless recovery
-        // is complete for this run (D3).
-        if command == ControlCommand::Resume && !self.recovery_complete(run_id) {
-            return Err(LifecycleError::ReconciliationIncomplete);
+        // Resume is opposable to the same recovery verdict the view reports
+        // (D3), not a weaker predicate: for a run attached to a coordinator,
+        // refuse unless recovery is Complete for this run. A locally-driven
+        // (unattached) run has no coordinator to reconcile with, so the local
+        // engine transition alone governs it. The verdict is evaluated before
+        // the engine lock is taken, since it reads the inventory asynchronously.
+        if command == ControlCommand::Resume && self.inner.reviews.attachment(run_id).is_some() {
+            let recovery = self
+                .recovery_view(run_id)
+                .await
+                .map_err(|_| LifecycleError::ReconciliationIncomplete)?;
+            if recovery.result != RecoveryResult::Complete {
+                return Err(LifecycleError::ReconciliationIncomplete);
+            }
         }
         let core_command = match command {
             ControlCommand::Pause => Command::Pause,
@@ -1437,7 +1496,13 @@ impl AppState {
         // command never leaves an orphan pending record.
         let action_id = Uuid::new_v4().to_string();
         let event = engine
-            .prepare_control(core_command, now_ms(), Some(action_id.clone()), reason)
+            .prepare_control(
+                core_command,
+                now_ms(),
+                Some(run_id.to_string()),
+                Some(action_id.clone()),
+                reason,
+            )
             .map_err(LifecycleError::Rejected)?;
         let seq = event.seq;
         // Pending projection is written before the append, like a launch
@@ -1464,12 +1529,14 @@ impl AppState {
             .expect("a prepared event always follows the cursor");
         let state = engine.state();
         let cursor = engine.cursor();
-        drop(engine);
-        // The journal committed the action; mark the projection committed at
-        // the event's sequence. A failure here is reconciled from the journal
-        // at startup, so it does not lose the action.
+        // Publish the committed action while the engine lock is still held, so
+        // two concurrent commands cannot interleave their commit and their
+        // projection update out of order. A set_committed failure here is
+        // harmless: the journal already committed the action and startup
+        // reconciliation rebuilds the projection from it.
         let _ = self.inner.control.set_committed(&action_id, seq);
         let _ = self.inner.events_tx.send(event);
+        drop(engine);
         Ok(LifecycleActionView {
             action_id,
             status: ControlStatus::Accepted,
@@ -1529,45 +1596,53 @@ impl AppState {
             return;
         };
         let acks = run.control_acks();
+        // The author a receipt must carry is the coordinator pinned from the
+        // canonical reopen. When the launcher names no coordinator, no author
+        // can be verified and no receipt confirms.
+        let coordinator = run.coordinator().map(str::to_string);
         for action in self.inner.control.actions_for_run(app_run_id) {
-            if !action.status.is_applicable() {
+            if action.status == ControlStatus::Succeeded || !action.status.is_applicable() {
                 continue;
             }
             let Some(applicable_at) = action.applicable_at_cursor else {
                 continue;
             };
             // An acknowledgment confirms the action only when it matches the
-            // verified identity, cites the exact applicable version and carries
-            // a decision compatible with the command. Matching on compatibility
-            // here means a stray incompatible receipt never shadows a correct
-            // one for the same action.
+            // verified run identity, is authored by the pinned coordinator,
+            // cites the exact applicable version and carries a decision
+            // compatible with the command. Matching on all of these means a
+            // receipt with no author, a different author, a stale version or an
+            // incompatible decision never confirms the action.
             let confirmed = acks.iter().find_map(|a| {
                 let decision = AckDecision::from_wire(&a.decision)?;
+                let author_ok = coordinator.is_some() && a.from == coordinator;
                 let matches = a.action_id == action.action_id
                     && a.applicable_at_cursor == Some(applicable_at)
                     && a.run_id.as_deref() == Some(attachment.canonical_run_id.as_str())
+                    && author_ok
                     && decision.is_compatible_with(action.command);
                 matches.then_some(decision)
             });
-            if let Some(decision) = confirmed {
-                let _ = self.inner.control.set_ack(
-                    &action.action_id,
-                    decision,
-                    ControlStatus::Succeeded,
-                );
+            match confirmed {
+                Some(decision) => {
+                    let _ = self.inner.control.set_ack(
+                        &action.action_id,
+                        decision,
+                        ControlStatus::Succeeded,
+                    );
+                }
+                None => {
+                    // An applicable action observed without a confirming receipt
+                    // is left pending reconciliation (§3bis), so recovery does
+                    // not read it as honored.
+                    if action.status == ControlStatus::Accepted {
+                        let _ = self
+                            .inner
+                            .control
+                            .set_status(&action.action_id, ControlStatus::NeedsReconciliation);
+                    }
+                }
             }
-        }
-    }
-
-    /// Whether a run's reconciliation is complete, so a Resume may proceed. A
-    /// locally-driven run that is not attached to a coordinator has nothing
-    /// external to reconcile. An attached run is complete only when its
-    /// canonical identity still revalidates. T3 enriches this with the full
-    /// recovery view; the Resume gate uses the same predicate.
-    fn recovery_complete(&self, app_run_id: &str) -> bool {
-        match self.inner.reviews.attachment(app_run_id) {
-            None => true,
-            Some(attachment) => self.reopen_attached(&attachment).is_ok(),
         }
     }
 
@@ -1586,24 +1661,31 @@ impl AppState {
             (engine.state(), engine.cursor())
         };
         let attachment = self.inner.reviews.attachment(app_run_id);
-        // Revalidate the attached identity without a live call; a mismatch makes
-        // recovery unverifiable rather than silently reporting another run.
-        let attached = attachment
+        // Reopen the canonical run once: a successful reopen revalidates the
+        // UUID-to-canonical identity without a live call and gives the pending
+        // demand and the git context the recovery verdict integrates. A
+        // mismatch leaves `run` None, so recovery is unverifiable rather than
+        // silently reporting another run.
+        let run = attachment
             .as_ref()
-            .map(|a| self.reopen_attached(a).is_ok())
-            .unwrap_or(false);
+            .and_then(|a| self.reopen_attached(a).ok());
+        let attached = attachment.is_some() && run.is_some();
         let canonical = attachment.as_ref().map(|a| a.canonical_run_id.clone());
+        let pending_event_id = run
+            .as_ref()
+            .and_then(|r| r.state().pending_event_id().map(str::to_string));
+        let git_present = run
+            .as_ref()
+            .map(|r| r.state().git_base_sha().is_some())
+            .unwrap_or(false);
 
-        let pending_action =
-            self.inner
-                .control
-                .current_for_run(app_run_id)
-                .map(|a| ControlActionView {
-                    action_id: a.action_id,
-                    command: a.command,
-                    applicable_at_cursor: a.applicable_at_cursor.unwrap_or(0),
-                    status: a.status,
-                });
+        let current = self.inner.control.current_for_run(app_run_id);
+        let pending_action = current.as_ref().map(|a| ControlActionView {
+            action_id: a.action_id.clone(),
+            command: a.command,
+            applicable_at_cursor: a.applicable_at_cursor.unwrap_or(0),
+            status: a.status,
+        });
 
         let (sessions, inventory) = self
             .refresh_host_inventory(&record.manifest.host_id)
@@ -1619,28 +1701,69 @@ impl AppState {
             None => sessions,
         };
 
-        let (result, resume_condition) = if attachment.is_some() && !attached {
+        // The cancellation history is restored from the journal: the motive and
+        // the phase the run held just before it stopped, so the card can show
+        // them after a restart.
+        let cancellation = if state == FlowState::Stopped {
+            self.cancellation_from_journal()
+        } else {
+            None
+        };
+
+        // The recovery verdict is the single result the Resume gate consumes.
+        // For an attached run it is Complete only when the identity revalidates,
+        // the live inventory of this call is not stale, the control action the
+        // run published has been honored by the coordinator (or there is
+        // legitimately none), and the recorded git context is present. A
+        // locally-driven run has no coordinator to reconcile with, so its
+        // lifecycle is governed by the local engine, not this verdict.
+        let (result, resume_condition) = if attachment.is_none() {
+            (
+                RecoveryResult::Unverifiable,
+                Some(
+                    "the run is not attached to a coordinator; only local lifecycle applies".into(),
+                ),
+            )
+        } else if !attached {
             (
                 RecoveryResult::Unverifiable,
                 Some(
                     "the attached run identity no longer matches; re-attach before resuming".into(),
                 ),
             )
+        } else if inventory == InventoryOutcome::ServedFromCache && !sessions.is_empty() {
+            // A stale inventory blocks resume only when the run has sessions to
+            // verify: the last observation of those sessions is cached, not
+            // live. A run with no sessions on an unreachable host has nothing to
+            // reconcile against, so staleness is not a blocker.
+            (
+                RecoveryResult::Incomplete,
+                Some(
+                    "the host is unreachable; the session inventory is stale, retry when it reconnects"
+                        .into(),
+                ),
+            )
+        } else if current
+            .as_ref()
+            .is_some_and(|a| a.status != ControlStatus::Succeeded)
+        {
+            (
+                RecoveryResult::Incomplete,
+                Some(
+                    "a published control action awaits the coordinator's acknowledgment; resume once it is honored"
+                        .into(),
+                ),
+            )
+        } else if !git_present {
+            (
+                RecoveryResult::Incomplete,
+                Some(
+                    "the run's recorded base commit is unavailable; verify the worktree before resuming"
+                        .into(),
+                ),
+            )
         } else {
-            match inventory {
-                InventoryOutcome::Observed => (RecoveryResult::Complete, None),
-                InventoryOutcome::ServedFromCache => (
-                    RecoveryResult::Incomplete,
-                    Some(
-                        "the host is unreachable; the session inventory is stale, retry when it reconnects"
-                            .into(),
-                    ),
-                ),
-                InventoryOutcome::NoTransport => (
-                    RecoveryResult::Unverifiable,
-                    Some("the host has no inventory transport to verify sessions".into()),
-                ),
-            }
+            (RecoveryResult::Complete, None)
         };
 
         Ok(RecoveryView {
@@ -1649,11 +1772,39 @@ impl AppState {
             cursor,
             attached,
             canonical_run_id: canonical,
+            pending_event_id,
             pending_action,
+            cancellation,
             inventory,
             sessions,
             result,
             resume_condition,
+        })
+    }
+
+    /// The cancellation motive and the phase just before the stop, read from the
+    /// journal in bounded pages. The last `Stopped` event decides, so a replayed
+    /// journal restores the same history after a restart.
+    fn cancellation_from_journal(&self) -> Option<CancellationView> {
+        let mut cursor = 0u64;
+        let mut prev_state = FlowState::Idle;
+        let mut found: Option<(Option<String>, FlowState)> = None;
+        loop {
+            let events = self.events_since(cursor, 256).ok()?;
+            if events.is_empty() {
+                break;
+            }
+            for event in &events {
+                if event.kind == EventKind::Stopped {
+                    found = Some((event.reason.clone(), prev_state));
+                }
+                prev_state = event.state;
+            }
+            cursor = events.last().map(|e| e.seq)?;
+        }
+        found.map(|(reason, previous_state)| CancellationView {
+            reason,
+            previous_state,
         })
     }
 
@@ -2292,6 +2443,18 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The control command a lifecycle event kind corresponds to, for rebuilding a
+/// control action from the journal. `Started` is a launch, not a control
+/// command, so it maps to `None`.
+fn control_command_of(kind: EventKind) -> Option<ControlCommand> {
+    match kind {
+        EventKind::Paused => Some(ControlCommand::Pause),
+        EventKind::Resumed => Some(ControlCommand::Resume),
+        EventKind::Stopped => Some(ControlCommand::Cancel),
+        EventKind::Started => None,
+    }
 }
 
 /// Open the journal under the configured data directory, replay it and build
@@ -3927,6 +4090,7 @@ mod review_tests {
         // Pause commits one event carrying the action id at cursor N+1.
         let paused = app
             .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
             .expect("pause accepted");
         assert_eq!(paused.state, FlowState::Paused);
         assert_eq!(paused.status, ControlStatus::Accepted);
@@ -3939,17 +4103,22 @@ mod review_tests {
         );
 
         // A stale optimistic version is refused.
-        match app.apply_lifecycle(session, &run_id, ControlCommand::Resume, v1, None) {
+        match app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, v1, None)
+            .await
+        {
             Err(LifecycleError::Stale { expected }) => assert_eq!(expected, v1 + 1),
             other => panic!("expected stale, got {other:?}"),
         }
         // An unknown run and an unknown session are refused before any commit.
         assert!(matches!(
-            app.apply_lifecycle(session, "no-such-run", ControlCommand::Pause, v1 + 1, None),
+            app.apply_lifecycle(session, "no-such-run", ControlCommand::Pause, v1 + 1, None)
+                .await,
             Err(LifecycleError::UnknownRun)
         ));
         assert!(matches!(
-            app.apply_lifecycle(Uuid::new_v4(), &run_id, ControlCommand::Pause, v1 + 1, None),
+            app.apply_lifecycle(Uuid::new_v4(), &run_id, ControlCommand::Pause, v1 + 1, None)
+                .await,
             Err(LifecycleError::UnknownSession)
         ));
 
@@ -3957,6 +4126,7 @@ mod review_tests {
         // nothing external to reconcile; it returns to Running.
         let resumed = app
             .apply_lifecycle(session, &run_id, ControlCommand::Resume, v1 + 1, None)
+            .await
             .expect("resume accepted");
         assert_eq!(resumed.state, FlowState::Running);
 
@@ -3969,6 +4139,7 @@ mod review_tests {
                 resumed.cursor,
                 Some("operator stopped".into()),
             )
+            .await
             .expect("cancel accepted");
         assert_eq!(cancelled.state, FlowState::Stopped);
         let stop_event = app
@@ -3985,7 +4156,8 @@ mod review_tests {
                 ControlCommand::Pause,
                 cancelled.cursor,
                 None
-            ),
+            )
+            .await,
             Err(LifecycleError::Rejected(CommandError::Terminal))
         ));
         std::fs::remove_dir_all(&base).ok();
@@ -4015,6 +4187,7 @@ mod review_tests {
         let paused = s
             .app
             .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
             .expect("pause accepted");
         // Simulate a crash after writing the projection pending but before the
         // append: a prepared record with no committing event.
@@ -4051,6 +4224,143 @@ mod review_tests {
         std::fs::remove_dir_all(dir.parent().unwrap()).ok();
     }
 
+    // The journal is the authority even when the side projection is lost: a
+    // committed control action whose control.json row is missing at startup is
+    // rebuilt from the journal commit (its action id and target run), restored
+    // Accepted at the committed cursor, and never double-applied (C015-03, D1).
+    #[tokio::test]
+    async fn a_committed_action_with_no_projection_is_rebuilt_from_the_journal() {
+        let s = seeded();
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let session = session_of(&s.app);
+        let cursor = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        let dir = s.dir.clone();
+        let repo = s.repo.clone();
+        drop(s);
+
+        // Drop the projection entirely, keeping the durable journal, to model an
+        // append that outlived its side write.
+        std::fs::remove_file(dir.join("control.json")).unwrap();
+
+        let s2 = super::test_support::build_over(&dir, &repo);
+        s2.app.reconcile_control_actions();
+        assert_eq!(s2.app.state_view().state, FlowState::Paused);
+        let rebuilt = s2
+            .app
+            .inner
+            .control
+            .get(&paused.action_id)
+            .expect("the committed action is rebuilt from the journal");
+        assert_eq!(rebuilt.status, ControlStatus::Accepted);
+        assert_eq!(rebuilt.command, ControlCommand::Pause);
+        assert_eq!(rebuilt.run_id, run_id);
+        assert_eq!(
+            rebuilt.applicable_at_cursor,
+            Some(paused.applicable_at_cursor)
+        );
+        // A second reconcile makes no further change: rebuild is idempotent.
+        s2.app.reconcile_control_actions();
+        assert_eq!(
+            s2.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Accepted
+        );
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
+    // Resume on an attached run consumes the same recovery verdict the view
+    // reports (C015-01, D3): it is refused while the published pause still
+    // awaits the coordinator's acknowledgment, and allowed once the coordinator
+    // has honored it under the verified identity.
+    #[tokio::test]
+    async fn resume_on_an_attached_run_consumes_the_recovery_verdict() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+
+        // The pause is published but not yet acknowledged: recovery is Incomplete
+        // and Resume is refused.
+        assert_eq!(
+            app.recovery_view(&run_id).await.unwrap().result,
+            RecoveryResult::Incomplete
+        );
+        assert!(matches!(
+            app.apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Resume,
+                paused.applicable_at_cursor,
+                None
+            )
+            .await,
+            Err(LifecycleError::ReconciliationIncomplete)
+        ));
+
+        // The coordinator honors the pause under its pinned identity.
+        use std::io::Write;
+        let line = serde_json::json!({
+            "type": "control_ack",
+            "run_id": canonical,
+            "action_id": paused.action_id,
+            "applicable_at_cursor": paused.applicable_at_cursor,
+            "decision": "held",
+            "from": IMPL,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+        app.reconcile_control_receipts(&run_id);
+        assert_eq!(
+            app.recovery_view(&run_id).await.unwrap().result,
+            RecoveryResult::Complete
+        );
+
+        // Now Resume is accepted and the run returns to Running.
+        let resumed = app
+            .apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Resume,
+                paused.applicable_at_cursor,
+                None,
+            )
+            .await
+            .expect("resume accepted after reconciliation");
+        assert_eq!(resumed.state, FlowState::Running);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     // A coordinator's acknowledgment confirms the action only under the
     // verified run identity, the exact applicable version and a compatible
     // decision; an incompatible decision confirms nothing.
@@ -4070,9 +4380,10 @@ mod review_tests {
         let cursor = app.state_view().cursor;
         let paused = app
             .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
             .expect("pause accepted");
 
-        let append_ack = |run: &str, action: &str, at: u64, decision: &str| {
+        let append_ack = |run: &str, action: &str, at: u64, decision: &str, from: &str| {
             use std::io::Write;
             let line = serde_json::json!({
                 "type": "control_ack",
@@ -4080,7 +4391,7 @@ mod review_tests {
                 "action_id": action,
                 "applicable_at_cursor": at,
                 "decision": decision,
-                "from": "coordinator",
+                "from": from,
             });
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -4089,25 +4400,43 @@ mod review_tests {
             writeln!(f, "{line}").unwrap();
         };
 
-        // An incompatible decision (resumed, for a pause) confirms nothing.
+        // An incompatible decision (resumed, for a pause) confirms nothing, and
+        // an applicable action observed without a confirming receipt is left
+        // NeedsReconciliation (§3bis), not read as honored.
         append_ack(
             &canonical,
             &paused.action_id,
             paused.applicable_at_cursor,
             "resumed",
+            IMPL,
         );
         app.reconcile_control_receipts(&run_id);
         assert_eq!(
             app.inner.control.get(&paused.action_id).unwrap().status,
-            ControlStatus::Accepted
+            ControlStatus::NeedsReconciliation
         );
 
-        // The compatible decision under the verified identity confirms it.
+        // A compatible decision from the wrong author confirms nothing either.
         append_ack(
             &canonical,
             &paused.action_id,
             paused.applicable_at_cursor,
             "held",
+            "someone-else",
+        );
+        app.reconcile_control_receipts(&run_id);
+        assert_eq!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::NeedsReconciliation
+        );
+
+        // The compatible decision from the pinned coordinator confirms it.
+        append_ack(
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+            "held",
+            IMPL,
         );
         app.reconcile_control_receipts(&run_id);
         let confirmed = app.inner.control.get(&paused.action_id).unwrap();
@@ -4129,6 +4458,7 @@ mod review_tests {
         let cursor = app.state_view().cursor;
         let paused = app
             .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
             .expect("pause accepted");
 
         let view = app.recovery_view(&run_id).await.expect("recovery view");

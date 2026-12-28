@@ -110,9 +110,25 @@ pub enum RecoveryResult {
     Unverifiable,
 }
 
+/// The cancellation history restored from the journal: the motive the operator
+/// gave and the phase the run was in just before it stopped. Lets the card show
+/// why a run was cancelled and what state it left, after a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancellationView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub previous_state: FlowState,
+}
+
 /// A read-only recovery view of a run: the restored business state, the current
 /// control action if any, the run-scoped session inventory with its freshness,
 /// and the settled verdict with the condition a resume awaits.
+///
+/// The view keeps the daemon's own intent separate from the coordinator's
+/// confirmation: `state` and `pending_action` are what the daemon committed and
+/// published, while `pending_action.status` moving to `succeeded` is the
+/// coordinator's observed acknowledgment. The UI must not read `state` alone as
+/// proof the coordinator honored the command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryView {
     pub run_id: String,
@@ -121,8 +137,15 @@ pub struct RecoveryView {
     pub attached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_run_id: Option<String>,
+    /// The event id of the request the canonical run is waiting on, when it is
+    /// waiting on one; absent is a legitimate "nothing pending" signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_action: Option<ControlActionView>,
+    /// Present once the run is cancelled: the motive and the prior phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation: Option<CancellationView>,
     pub inventory: InventoryOutcome,
     pub sessions: Vec<SessionView>,
     pub result: RecoveryResult,

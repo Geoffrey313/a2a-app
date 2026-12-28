@@ -495,7 +495,13 @@ function tauriStub(fixture) {
             applicable_at_cursor: cursor,
             status: 'accepted',
           };
-          lifecycleState.set(args.runId, { state: next, cursor, action });
+          lifecycleState.set(args.runId, {
+            state: next,
+            cursor,
+            action,
+            cancelledFrom: args.command === 'cancel' ? cur.state : cur.cancelledFrom,
+            cancelReason: args.command === 'cancel' ? (args.reason ?? null) : cur.cancelReason,
+          });
           return { action_id: action.action_id, status: 'accepted', applicable_at_cursor: cursor, state: next, cursor };
         }
         case 'flow_control': {
@@ -515,6 +521,10 @@ function tauriStub(fixture) {
             attached,
             canonical_run_id: attached ? 'canon-preview' : undefined,
             pending_action: cur.action,
+            cancellation:
+              cur.state === 'stopped'
+                ? { reason: cur.cancelReason ?? null, previous_state: cur.cancelledFrom ?? 'running' }
+                : undefined,
             inventory: 'observed',
             sessions: [],
             result: 'complete',

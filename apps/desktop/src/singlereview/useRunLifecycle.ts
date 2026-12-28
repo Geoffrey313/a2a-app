@@ -10,8 +10,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openSession } from '../api/ipc';
 import { flowControl, flowLifecycle, flowRecovery } from '../api/review';
-import { describeError } from '../api/errors';
+import { describeError, errorCode } from '../api/errors';
 import type { ControlCommand, ControlView, RecoveryView } from '../api/types';
+
+// Refusals that mean the command's context went stale under the open card: the
+// daemon session was dropped (a restart) or the optimistic version moved. D4
+// handling renews the context and reloads the version before the next action,
+// and never replays the mutation on its own.
+const SESSION_STALE_CODES = new Set(['unknown_session', 'missing_session']);
+const VERSION_STALE_CODES = new Set(['stale']);
 
 export interface RunLifecycle {
   recovery: RecoveryView | null;
@@ -99,6 +106,23 @@ export function useRunLifecycle(runId: string): RunLifecycle {
       } catch (reason) {
         if (ticket !== token.current) return;
         setActionError(describeError(reason));
+        // D4: after a restart (the daemon rejects the open session) or a version
+        // that moved under the card, renew the context and reload the recovery
+        // view so the next operator action uses a fresh session and version. The
+        // mutation itself is never replayed automatically.
+        const code = errorCode(reason);
+        if (code && SESSION_STALE_CODES.has(code)) {
+          session.current = null;
+        }
+        if (code && (SESSION_STALE_CODES.has(code) || VERSION_STALE_CODES.has(code))) {
+          const [nextRecovery, nextControl] = await Promise.all([
+            flowRecovery(runId),
+            flowControl(runId),
+          ]).catch(() => [null, null] as const);
+          if (ticket !== token.current) return;
+          if (nextRecovery) setRecovery(nextRecovery);
+          if (nextControl) setControl(nextControl);
+        }
       } finally {
         if (ticket === token.current) setBusy(false);
       }

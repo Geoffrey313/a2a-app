@@ -4,6 +4,7 @@ import type { Status } from '../primitives';
 import type { SingleReview } from './useSingleReview';
 import type { RunLifecycle } from './useRunLifecycle';
 import type {
+  ControlStatus,
   FlowState,
   InventoryOutcome,
   PhaseStatus,
@@ -167,10 +168,29 @@ const INVENTORY_LABEL: Record<InventoryOutcome, string> = {
   no_transport: 'no inventory transport',
 };
 
-// The lifecycle and recovery card. Pause, Resume and Cancel are published as
-// durable, versioned intents and reconciled; the card reports the observed
-// state and never claims it stopped the run's coordinator. Cancel asks for an
-// inline confirmation because it is terminal.
+// How the coordinator's confirmation of a published action reads, kept distinct
+// from the daemon's own committed state: an accepted action is published but
+// not yet honored, a succeeded one has been acknowledged by the coordinator.
+function confirmationLabel(status: ControlStatus): string {
+  switch (status) {
+    case 'succeeded':
+      return 'honored by the coordinator';
+    case 'accepted':
+    case 'needs_reconciliation':
+      return 'published · awaiting the coordinator’s acknowledgment';
+    case 'superseded':
+      return 'superseded by a later action';
+    case 'aborted':
+      return 'aborted';
+    default:
+      return 'preparing';
+  }
+}
+
+// The lifecycle and recovery card. Pause, Resume and Cancel are the daemon's own
+// committed, versioned intents; the card keeps the daemon's state separate from
+// the coordinator's acknowledgment and never reads one as the other. Cancel asks
+// for an inline confirmation because it is terminal.
 function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLifecycle }) {
   const { recovery, control, loadError, actionError, busy, reload, pause, resume, cancel } =
     lifecycle;
@@ -184,12 +204,13 @@ function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLife
     <Card>
       <div className={styles.phaseHead}>
         <h3 className={styles.subheading}>Lifecycle &amp; recovery</h3>
-        <StatusIndicator status={sp.status} label={sp.label} />
+        <StatusIndicator status={sp.status} label={`daemon · ${sp.label}`} />
       </div>
       <p className={styles.help}>
-        Pause, Resume and Cancel are published as durable, versioned intents and
-        reconciled. The run’s coordinator honors them on its next unit; this view
-        reports the observed state, it does not stop the coordinator itself.
+        Pause, Resume and Cancel are the daemon’s own committed, versioned
+        intents. The badge above is the daemon’s state, not proof the
+        coordinator acted: an attached run’s coordinator honors the intent on its
+        next unit, and that acknowledgment is shown separately below.
       </p>
 
       {loadError && (
@@ -211,8 +232,18 @@ function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLife
           </p>
           {control && !control.no_applicable_action && control.action && (
             <p className={styles.help}>
-              Published action: <span className={styles.mono}>{control.action.command}</span> ·{' '}
-              {control.action.status} · applicable at version {control.action.applicable_at_cursor}.
+              Daemon intent: <span className={styles.mono}>{control.action.command}</span> ·
+              applicable at version {control.action.applicable_at_cursor}. Coordinator
+              confirmation: {confirmationLabel(control.action.status)}.
+            </p>
+          )}
+          {recovery.cancellation && (
+            <p className={styles.help}>
+              Cancelled from <span className={styles.mono}>{recovery.cancellation.previous_state}</span>
+              {recovery.cancellation.reason
+                ? `; reason: ${recovery.cancellation.reason}`
+                : '; no reason recorded'}
+              . Evidence, worktree and sessions are kept.
             </p>
           )}
 

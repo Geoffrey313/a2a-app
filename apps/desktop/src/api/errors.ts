@@ -10,6 +10,19 @@ export interface CommandError {
   message?: string;
 }
 
+// The daemon error code of a rejection, when it carries one. Lets a caller act
+// on a specific refusal (for example renewing a stale session) without parsing
+// the rendered message.
+export function errorCode(reason: unknown): string | null {
+  if (reason && typeof reason === 'object') {
+    const e = reason as CommandError;
+    if (typeof e.code === 'string' && e.code.length > 0) {
+      return e.code;
+    }
+  }
+  return null;
+}
+
 // Render a rejection as a readable one-line message, keeping the daemon's error
 // code when present so a server refusal (for example an invalid transition or
 // an out-of-scope binding) stays legible.

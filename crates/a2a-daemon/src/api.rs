@@ -746,20 +746,18 @@ async fn lifecycle_command(
             )
         }
     };
-    match blocking(move || {
-        app.apply_lifecycle(
+    match app
+        .apply_lifecycle(
             session_id,
             &run_id,
             command,
             req.expected_version,
             req.reason,
         )
-    })
-    .await
+        .await
     {
-        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
-        Ok(Err(e)) => lifecycle_error(e),
-        Err(resp) => resp,
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => lifecycle_error(e),
     }
 }
 

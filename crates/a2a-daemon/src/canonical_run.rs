@@ -174,6 +174,12 @@ pub struct RunState {
     code: StateCode,
     #[serde(default)]
     processed_event_ids: Vec<String>,
+    /// The event id of the request the run is currently waiting on, when it is
+    /// waiting on one. Additive (A2A-US-015): recovery correlates the pending
+    /// demand to its event; its absence is a legitimate "nothing pending"
+    /// signal. This does not alter the US-013 verdict projection.
+    #[serde(default)]
+    pending_event_id: Option<String>,
     /// The structured writeback result, present once the harness has written it.
     #[serde(default)]
     outline_writeback: Option<StateWriteback>,
@@ -183,6 +189,11 @@ impl RunState {
     /// The base commit the run recorded, for the attach identifier check.
     pub fn git_base_sha(&self) -> Option<&str> {
         self.git.base_sha.as_deref()
+    }
+
+    /// The event id of the request the run is currently waiting on, if any.
+    pub fn pending_event_id(&self) -> Option<&str> {
+        self.pending_event_id.as_deref()
     }
 }
 
@@ -297,6 +308,15 @@ impl CanonicalRun {
     /// The run's own canonical id, for the attachment identity check.
     pub fn run_id(&self) -> Option<&str> {
         self.launcher.run_id.as_deref()
+    }
+
+    /// The agent that drives this run, pinned from the launcher. A lifecycle
+    /// acknowledgment is honored only when its author is this coordinator, so a
+    /// receipt with no author or a different author never confirms an action
+    /// (A2A-US-015, §3bis). When the launcher names no driver, no author can be
+    /// verified and no receipt confirms.
+    pub fn coordinator(&self) -> Option<&str> {
+        self.launcher.agents.implementer.as_deref()
     }
 
     /// Every lifecycle-control acknowledgment in the journal, read-only and
