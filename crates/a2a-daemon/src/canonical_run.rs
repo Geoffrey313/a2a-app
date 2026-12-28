@@ -16,6 +16,7 @@
 //! a regular file and bounded in size, so a crafted journal cannot make the
 //! daemon read outside the run or block on a non-regular file.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -291,11 +292,12 @@ impl CanonicalRun {
     /// list keeps journal order (oldest first) and is bounded to the newest
     /// `MAX_RUN_EVENTS`.
     pub fn run_events(&self, app_run_id: &str) -> RunEventsView {
+        let request_ids = journal_event_ids(&self.events);
         let mut events: Vec<RunEventView> = self
             .events
             .iter()
             .filter(|e| self.belongs(e))
-            .map(project_event)
+            .map(|e| project_event(e, &request_ids))
             .collect();
         let truncated = events.len() > MAX_RUN_EVENTS;
         if truncated {
@@ -354,12 +356,14 @@ impl CanonicalRun {
             .collect();
 
         // The audit reports this run cites in its own journal. Collected from
-        // events, confined to audits/, deduplicated, kept in first-seen order.
+        // events, kept only when the reference is a canonical audit name whose
+        // request id the journal carries, deduplicated, in first-seen order.
+        let request_ids = journal_event_ids(&self.events);
         for e in self.events.iter().filter(|e| self.belongs(e)) {
             let Some(reference) = e.artifact.as_deref() else {
                 continue;
             };
-            if !is_audit_ref(reference) {
+            if !is_provenanced_audit_ref(reference, &request_ids) {
                 continue;
             }
             if items.iter().any(|i| i.artifact_ref == reference) {
@@ -1298,7 +1302,7 @@ fn safe_identifier_value(s: &str) -> String {
 /// the commit against the Git-object shape, the artifact against path
 /// confinement. A value that fails its rule is dropped or shown as a placeholder,
 /// never passed through, so a field cannot carry free text to the display.
-fn project_event(e: &Envelope) -> RunEventView {
+fn project_event(e: &Envelope, request_ids: &HashSet<&str>) -> RunEventView {
     RunEventView {
         event_type: closed_set(&e.kind, KNOWN_EVENT_TYPES),
         event_id: e
@@ -1336,7 +1340,7 @@ fn project_event(e: &Envelope) -> RunEventView {
         artifact: e
             .artifact
             .as_deref()
-            .filter(|a| publishable_artifact_ref(a))
+            .filter(|a| publishable_artifact_ref(a, request_ids))
             .map(str::to_string),
     }
 }
@@ -1345,22 +1349,6 @@ fn project_event(e: &Envelope) -> RunEventView {
 /// A value that is not is omitted rather than shown as a commit.
 fn looks_like_commit(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Whether a reference is a run-relative path that cannot climb out of the run
-/// directory: not empty, not absolute, with no parent/root/prefix component.
-fn is_safe_relative(reference: &str) -> bool {
-    if reference.is_empty() {
-        return false;
-    }
-    let rel = Path::new(reference);
-    !rel.is_absolute()
-        && !rel.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
 }
 
 /// The fixed run-relative references the artifact index always lists. A
@@ -1377,20 +1365,52 @@ const FIXED_ARTIFACT_REFS: [&str; 7] = [
     "completion.md",
 ];
 
-/// Whether a reference names a run-cited audit report under the workflow's
-/// audit-naming contract: `audits/<file>.md`, safe and single-level.
-fn is_audit_ref(reference: &str) -> bool {
-    is_safe_relative(reference)
-        && reference.starts_with("audits/")
-        && reference.ends_with(".md")
-        && reference.matches('/').count() == 1
+/// The request event id embedded in a canonical single/us audit report name, if
+/// the reference matches the workflow's audit-naming contract (auditor.md):
+/// `audits/plan-r<revision>-<request_event_id>.md` or
+/// `audits/code-i<iteration>-<request_event_id>.md`, safe and single-level. The
+/// name alone is validated here; provenance is confirmed by the caller.
+fn audit_report_request(reference: &str) -> Option<&str> {
+    let name = reference.strip_prefix("audits/")?;
+    if name.contains('/') {
+        return None;
+    }
+    let stem = name.strip_suffix(".md")?;
+    let rest = stem
+        .strip_prefix("plan-r")
+        .or_else(|| stem.strip_prefix("code-i"))?;
+    let (num, request) = rest.split_once('-')?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !safe_identifier(request) {
+        return None;
+    }
+    Some(request)
+}
+
+/// Whether a reference names a canonical audit report whose request id is an
+/// event this run's own journal carries, so both its name and its provenance
+/// are confirmed. A free-text name under `audits/`, or a canonical-shaped name
+/// citing a request the journal does not contain, is not published.
+fn is_provenanced_audit_ref(reference: &str, request_ids: &HashSet<&str>) -> bool {
+    audit_report_request(reference).is_some_and(|req| request_ids.contains(req))
 }
 
 /// Whether a projection may publish a reference: a fixed known file or a
-/// run-cited audit report. Any other value, including a safe-relative but
+/// provenanced audit report. Any other value, including a safe-relative but
 /// unqualified journal path, is omitted rather than shown.
-fn publishable_artifact_ref(reference: &str) -> bool {
-    FIXED_ARTIFACT_REFS.contains(&reference) || is_audit_ref(reference)
+fn publishable_artifact_ref(reference: &str, request_ids: &HashSet<&str>) -> bool {
+    FIXED_ARTIFACT_REFS.contains(&reference) || is_provenanced_audit_ref(reference, request_ids)
+}
+
+/// The set of event ids this run's journal carries, used to confirm that a
+/// published audit reference names a request the run actually made.
+fn journal_event_ids(events: &[Envelope]) -> HashSet<&str> {
+    events
+        .iter()
+        .filter_map(|e| e.event_id.as_deref())
+        .collect()
 }
 
 fn field(label: &str, value: &str) -> ArtifactField {

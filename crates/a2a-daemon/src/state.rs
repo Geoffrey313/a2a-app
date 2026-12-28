@@ -2988,11 +2988,11 @@ mod review_tests {
                     "run_id": self.run_id.as_str(), "from": self.auditor, "to": IMPL,
                     "in_reply_to": "evt-plan-req",
                     "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
-                    "artifact": "audits/plan-r5.md",
+                    "artifact": "audits/plan-r5-evt-plan-req.md",
                 }),
             ];
             self.write_report(ReportSpec {
-                rel: "audits/plan-r5.md",
+                rel: "audits/plan-r5-evt-plan-req.md",
                 event_id: "evt-plan",
                 kind: "PLAN_APPROVED",
                 reply: "evt-plan-req",
@@ -3018,10 +3018,10 @@ mod review_tests {
                     "run_id": self.run_id.as_str(), "from": self.code_approver, "to": IMPL,
                     "in_reply_to": "evt-code-req",
                     "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
-                    "iteration": 1, "commit_sha": self.commit_rev, "artifact": "audits/code-i1.md",
+                    "iteration": 1, "commit_sha": self.commit_rev, "artifact": "audits/code-i1-evt-code-req.md",
                 }));
                 self.write_report(ReportSpec {
-                    rel: "audits/code-i1.md",
+                    rel: "audits/code-i1-evt-code-req.md",
                     event_id: "evt-code",
                     kind: "CODE_APPROVED",
                     reply: "evt-code-req",
@@ -3173,7 +3173,7 @@ mod review_tests {
         assert_eq!(review.evidence[0].auditor.as_deref(), Some("aud-agent"));
         assert_eq!(
             review.evidence[0].report_ref.as_deref(),
-            Some("audits/plan-r5.md")
+            Some("audits/plan-r5-evt-plan-req.md")
         );
         let implementation = phase("implementation");
         assert_eq!(implementation.status, "done");
@@ -3183,7 +3183,7 @@ mod review_tests {
         assert_eq!(audit.evidence[0].approved, Some(true));
         assert_eq!(
             audit.evidence[0].report_ref.as_deref(),
-            Some("audits/code-i1.md")
+            Some("audits/code-i1-evt-code-req.md")
         );
         assert!(!audit.evidence[0]
             .report_sha256
@@ -3340,7 +3340,7 @@ mod review_tests {
         let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
         std::fs::write(
             dir.join("events.jsonl"),
-            journal.replace("audits/code-i1.md", "../secret.md"),
+            journal.replace("audits/code-i1-evt-code-req.md", "../secret.md"),
         )
         .unwrap();
         let err = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap_err();
@@ -4011,7 +4011,10 @@ mod review_tests {
             .iter()
             .find(|e| e.event_type == "CODE_APPROVED")
             .expect("the code verdict is projected");
-        assert_eq!(code.artifact.as_deref(), Some("audits/code-i1.md"));
+        assert_eq!(
+            code.artifact.as_deref(),
+            Some("audits/code-i1-evt-code-req.md")
+        );
         assert!(code.commit.is_some());
         std::fs::remove_dir_all(&base).ok();
     }
@@ -4106,66 +4109,87 @@ mod review_tests {
             .unwrap();
         assert_eq!(prose.kind, "unavailable");
         // An audit report the journal cites is indexed as a kept reference.
-        assert!(view
-            .items
-            .iter()
-            .any(|i| i.artifact_ref == "audits/code-i1.md" && i.kind == "unavailable"));
+        assert!(
+            view.items
+                .iter()
+                .any(|i| i.artifact_ref == "audits/code-i1-evt-code-req.md"
+                    && i.kind == "unavailable")
+        );
         std::fs::remove_dir_all(&base).ok();
     }
 
     #[tokio::test]
     async fn projections_publish_only_qualified_artifact_references() {
         // Only a fixed known file or a run-cited audit report may be published
-        // as a reference. A safe-relative but unqualified journal path must not
-        // reach the Events projection or the index, while the nominal audit
-        // report stays. A protocol lifecycle type stays recognized.
+        // as a reference. A free-text name, and a canonical-shaped audit name
+        // whose request id the journal does not carry, must both be omitted from
+        // the Events projection and the index, while the nominal audit report
+        // stays. A protocol lifecycle type stays recognized.
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);
         Fixture::complete(&repo, &body).write(&dir, &repo);
 
-        // A journal event citing a reference that is lexically relative but is
-        // neither a known file nor an audits/<file>.md report.
-        let crafted = serde_json::json!({
-            "event_id": "evt-ref", "type": "ENVIRONMENT_READY", "run_id": RUN_ID,
+        // A free-text name under audits/ (fails the canonical shape) and a
+        // canonical-shaped name whose request id is not in the journal (fails
+        // provenance), each carried by an event that bears this run's id.
+        let freetext = serde_json::json!({
+            "event_id": "evt-free", "type": "ENVIRONMENT_READY", "run_id": RUN_ID,
             "from": "impl", "to": "auditor", "timestamp": "2026-12-28T00:00:00Z",
-            "artifact": "notes/secret-SYNTH-REF-LEAK.txt",
+            "artifact": "audits/leak-SYNTH-NAME-LEAK.md",
+        });
+        let unprovenanced = serde_json::json!({
+            "event_id": "evt-prov", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
+            "from": "auditor", "to": "impl", "timestamp": "2026-12-28T00:00:01Z",
+            "artifact": "audits/code-i9-evt-SYNTH-PROV-LEAK.md",
         });
         let mut journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        journal.push_str(&serde_json::to_string(&crafted).unwrap());
-        journal.push('\n');
+        for e in [&freetext, &unprovenanced] {
+            journal.push_str(&serde_json::to_string(e).unwrap());
+            journal.push('\n');
+        }
         std::fs::write(dir.join("events.jsonl"), journal).unwrap();
         app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
 
-        // Events: the unqualified reference is dropped, the type is recognized.
+        // Events: both unqualified references are dropped, the type is recognized.
         let events = app.flow_events(&run_id).unwrap();
         let events_json = serde_json::to_string(&events).unwrap();
-        assert!(
-            !events_json.contains("SYNTH-REF-LEAK"),
-            "an unqualified reference must not be projected"
-        );
+        for leak in ["SYNTH-NAME-LEAK", "SYNTH-PROV-LEAK"] {
+            assert!(
+                !events_json.contains(leak),
+                "{leak}: an unqualified reference must not be projected"
+            );
+        }
         let env = events
             .events
             .iter()
-            .find(|e| e.event_id.as_deref() == Some("evt-ref"))
+            .find(|e| e.event_id.as_deref() == Some("evt-free"))
             .expect("the lifecycle event is projected");
         assert_eq!(env.event_type, "ENVIRONMENT_READY");
+        assert!(env.artifact.is_none(), "a free-text reference is omitted");
+        let prov = events
+            .events
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some("evt-prov"))
+            .expect("the crafted verdict is projected");
         assert!(
-            env.artifact.is_none(),
-            "an unqualified reference is omitted"
+            prov.artifact.is_none(),
+            "a canonical name with no journal request is omitted"
         );
 
-        // Index: the unqualified reference never appears; the cited audit does.
+        // Index: neither unqualified reference appears; the cited audit does.
         let artifacts = app.flow_artifacts(&run_id).unwrap();
         let artifacts_json = serde_json::to_string(&artifacts).unwrap();
-        assert!(
-            !artifacts_json.contains("SYNTH-REF-LEAK"),
-            "an unqualified reference must not be indexed"
-        );
+        for leak in ["SYNTH-NAME-LEAK", "SYNTH-PROV-LEAK"] {
+            assert!(
+                !artifacts_json.contains(leak),
+                "{leak}: an unqualified reference must not be indexed"
+            );
+        }
         assert!(
             artifacts
                 .items
                 .iter()
-                .any(|i| i.artifact_ref == "audits/code-i1.md"),
+                .any(|i| i.artifact_ref == "audits/code-i1-evt-code-req.md"),
             "the run-cited audit report stays indexed"
         );
         // Nominal: the real verdict keeps its audit reference.
@@ -4175,7 +4199,7 @@ mod review_tests {
                 .iter()
                 .find(|e| e.event_type == "CODE_APPROVED")
                 .and_then(|e| e.artifact.as_deref()),
-            Some("audits/code-i1.md")
+            Some("audits/code-i1-evt-code-req.md")
         );
         std::fs::remove_dir_all(&base).ok();
     }
