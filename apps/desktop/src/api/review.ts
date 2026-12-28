@@ -3,7 +3,14 @@
 // so the browser preview and tests work without a daemon. The cycle is read
 // only: no endpoint accepts a verdict, so the UI cannot approve its own run.
 import { invoke } from './bridge';
-import type { ConcludeOutcome, ReviewCycleView } from './types';
+import type {
+  ConcludeOutcome,
+  ControlCommand,
+  ControlView,
+  LifecycleActionView,
+  RecoveryView,
+  ReviewCycleView,
+} from './types';
 
 // Bind a launched flow to the canonical run directory that carries its review
 // evidence. The binding is verified by the daemon (content, repository, base,
@@ -27,4 +34,37 @@ export function flowCycle(runId: string): Promise<ReviewCycleView> {
 // surfaces as a typed command error.
 export function concludeFlow(runId: string, target: string): Promise<ConcludeOutcome> {
   return invoke<ConcludeOutcome>('conclude_flow', { runId, target });
+}
+
+// Apply a lifecycle control command to a run as a durable, versioned intent.
+// `expectedVersion` is the run's current cursor the UI last read; a stale value,
+// a refused transition or a resume before reconciliation surfaces as a typed
+// command error. The daemon records and publishes the intent; honoring it on an
+// attached run's next unit is the coordinator's job.
+export function flowLifecycle(
+  sessionId: string,
+  runId: string,
+  command: ControlCommand,
+  expectedVersion: number,
+  reason?: string | null,
+): Promise<LifecycleActionView> {
+  return invoke<LifecycleActionView>('flow_lifecycle', {
+    sessionId,
+    runId,
+    command,
+    expectedVersion,
+    reason: reason ?? null,
+  });
+}
+
+// Read the control contract for a run: the applicable action a coordinator must
+// honor, or no_applicable_action.
+export function flowControl(runId: string): Promise<ControlView> {
+  return invoke<ControlView>('flow_control', { runId });
+}
+
+// Read the recovery view for a run: restored state, current action, run-scoped
+// sessions with inventory freshness and the settled verdict.
+export function flowRecovery(runId: string): Promise<RecoveryView> {
+  return invoke<RecoveryView>('flow_recovery', { runId });
 }

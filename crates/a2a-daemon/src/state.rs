@@ -39,9 +39,13 @@ use uuid::Uuid;
 use crate::agents_store::AgentsStore;
 use crate::canonical_run::{CanonicalError, CanonicalRun};
 use crate::config::DaemonConfig;
+use crate::control_store::{
+    AckDecision, ControlAction, ControlCommand, ControlStatus, ControlStore,
+};
 use crate::dto::{
-    AttachedSpec, ConcludeOutcome, EvidenceView, FlowLaunchRequest, FlowRunView, HostView,
-    LaunchOutcome, PreflightView, ReviewCycleView, ReviewPhaseView, SessionHandshake,
+    AttachedSpec, ConcludeOutcome, ControlActionView, ControlView, EvidenceView, FlowLaunchRequest,
+    FlowRunView, HostView, InventoryOutcome, LaunchOutcome, LifecycleActionView, PreflightView,
+    RecoveryResult, RecoveryView, ReviewCycleView, ReviewPhaseView, SessionHandshake,
     SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
@@ -88,6 +92,26 @@ pub enum SubmitError {
     Persist(io::Error),
 }
 
+/// Why a run-scoped lifecycle control action (pause/resume/cancel) was refused.
+/// The API layer maps each to a status.
+#[derive(Debug)]
+pub enum LifecycleError {
+    /// The caller's session is not open.
+    UnknownSession,
+    /// No committed launched run has the requested id.
+    UnknownRun,
+    /// The submitted optimistic-lock version is not the run's current cursor.
+    Stale { expected: u64 },
+    /// Resume was refused because reconciliation is not complete for this run.
+    ReconciliationIncomplete,
+    /// The command is not allowed in the current state (or the flow is stopped).
+    Rejected(CommandError),
+    /// The control projection could not be persisted; the action did not commit.
+    Persist,
+    /// The journal append failed; the action did not commit.
+    PersistIo(io::Error),
+}
+
 /// Why an execution host or session operation did not complete.
 #[derive(Debug)]
 pub enum ExecError {
@@ -132,6 +156,7 @@ struct Inner {
     herdr: Arc<dyn HerdrControl>,
     flows: FlowStore,
     reviews: ReviewStore,
+    control: ControlStore,
 }
 
 impl AppState {
@@ -217,6 +242,7 @@ impl AppState {
             Arc::new(OfflineHerdr),
             FlowStore::in_memory(),
             ReviewStore::in_memory(),
+            ControlStore::in_memory(),
         )
     }
 
@@ -236,6 +262,7 @@ impl AppState {
         herdr: Arc<dyn HerdrControl>,
         flows: FlowStore,
         reviews: ReviewStore,
+        control: ControlStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -256,6 +283,7 @@ impl AppState {
                 herdr,
                 flows,
                 reviews,
+                control,
             }),
         }
     }
@@ -285,6 +313,7 @@ impl AppState {
             herdr,
             FlowStore::in_memory(),
             ReviewStore::in_memory(),
+            ControlStore::in_memory(),
         )
     }
 
@@ -699,10 +728,21 @@ impl AppState {
     /// it as unreachable and keeps the last known sessions, their last-seen times
     /// frozen, so the refresh reflects the loss without inventing fresh detail.
     pub async fn host_sessions(&self, id: &str) -> Result<Vec<ExecSession>, ExecError> {
+        self.refresh_host_inventory(id).await.map(|(s, _)| s)
+    }
+
+    /// The host's sessions together with the outcome of this call's own
+    /// inventory, so a caller that needs the freshness (a recovery read) learns
+    /// it from the same call rather than from re-reading shared host health a
+    /// concurrent inventory may have advanced.
+    async fn refresh_host_inventory(
+        &self,
+        id: &str,
+    ) -> Result<(Vec<ExecSession>, InventoryOutcome), ExecError> {
         let host = self.inner.hosts.get(id).ok_or(ExecError::UnknownHost)?;
         // Only a local Herdr host has a session inventory transport here.
         if !(host.kind == HostKind::Local && host.executor == Executor::Herdr) {
-            return Ok(self.in_scope_sessions(&host));
+            return Ok((self.in_scope_sessions(&host), InventoryOutcome::NoTransport));
         }
         let herdr = self.inner.herdr.clone();
         let listed = tokio::task::spawn_blocking(move || herdr.list())
@@ -719,7 +759,10 @@ impl AppState {
                 // its last successful observation time, so retained sessions and
                 // capacity read as last known rather than freshly observed.
                 let _ = self.inner.hosts.mark_health(id, HostHealth::Unreachable);
-                return Ok(self.in_scope_sessions(&host));
+                return Ok((
+                    self.in_scope_sessions(&host),
+                    InventoryOutcome::ServedFromCache,
+                ));
             }
         };
         let scope = host.a2a_scope.as_deref();
@@ -740,7 +783,7 @@ impl AppState {
             .inner
             .hosts
             .record_observation(id, HostHealth::Connected, None, now_ms());
-        Ok(reconciled)
+        Ok((reconciled, InventoryOutcome::Observed))
     }
 
     /// A redacted read of a session's visible terminal screen.
@@ -1297,6 +1340,321 @@ impl AppState {
             }),
             Err(_) => false,
         }
+    }
+
+    /// At startup, reconcile the control-action projection against the journal,
+    /// mirroring [`AppState::reconcile_launches`]. The journal, not the
+    /// possibly-unwritten projection, is the authority: a pending record whose
+    /// committing lifecycle event is absent never applied and is marked
+    /// `Aborted`; a pending record whose event is present is committed at the
+    /// event's own sequence; a committed record whose event vanished is aborted.
+    /// Because the projection is always written pending before the append, a
+    /// committed event never lacks a record, so no record is fabricated here.
+    pub fn reconcile_control_actions(&self) {
+        for action in self.inner.control.actions() {
+            match action.status {
+                ControlStatus::Pending
+                | ControlStatus::Accepted
+                | ControlStatus::NeedsReconciliation => {
+                    match self.control_event_seq(&action.action_id) {
+                        Some(seq) => {
+                            if action.applicable_at_cursor != Some(seq) {
+                                let _ = self.inner.control.set_committed(&action.action_id, seq);
+                            }
+                        }
+                        None => {
+                            let _ = self
+                                .inner
+                                .control
+                                .set_status(&action.action_id, ControlStatus::Aborted);
+                        }
+                    }
+                }
+                ControlStatus::Succeeded | ControlStatus::Superseded | ControlStatus::Aborted => {}
+            }
+        }
+    }
+
+    /// The sequence of the committed lifecycle event carrying `action_id`, or
+    /// `None` when the journal holds no such event. Scans the journal in
+    /// bounded pages, used only to reconcile a control action at startup.
+    fn control_event_seq(&self, action_id: &str) -> Option<u64> {
+        let mut cursor = 0u64;
+        loop {
+            let events = self.events_since(cursor, 256).ok()?;
+            if events.is_empty() {
+                return None;
+            }
+            for event in &events {
+                if event.action_id.as_deref() == Some(action_id) {
+                    return Some(event.seq);
+                }
+            }
+            cursor = events.last().map(|e| e.seq)?;
+        }
+    }
+
+    /// Apply a lifecycle control command to a launched run as a typed,
+    /// published intent, then reconcile. Order mirrors a launch: validate the
+    /// session, the run and the optimistic version; write the control
+    /// projection pending; append the lifecycle event carrying the action id
+    /// (the single durable commit); commit the engine; mark the projection
+    /// committed at that sequence. The daemon records, commits and publishes
+    /// the intent; the real holding of an attached run's next unit is the
+    /// coordinator's job (integration), not performed here. `launch_flow` is
+    /// unchanged: no admission precontrol is added to it.
+    pub fn apply_lifecycle(
+        &self,
+        session_id: Uuid,
+        run_id: &str,
+        command: ControlCommand,
+        expected_version: u64,
+        reason: Option<String>,
+    ) -> Result<LifecycleActionView, LifecycleError> {
+        if !self.session_is_open(session_id) {
+            return Err(LifecycleError::UnknownSession);
+        }
+        if self.committed_flow(run_id).is_none() {
+            return Err(LifecycleError::UnknownRun);
+        }
+        // Resume is opposable to a fresh reconciliation: refuse unless recovery
+        // is complete for this run (D3).
+        if command == ControlCommand::Resume && !self.recovery_complete(run_id) {
+            return Err(LifecycleError::ReconciliationIncomplete);
+        }
+        let core_command = match command {
+            ControlCommand::Pause => Command::Pause,
+            ControlCommand::Resume => Command::Resume,
+            ControlCommand::Cancel => Command::Stop,
+        };
+        let mut engine = self.inner.engine.lock().expect("engine mutex poisoned");
+        if engine.cursor() != expected_version {
+            return Err(LifecycleError::Stale {
+                expected: engine.cursor(),
+            });
+        }
+        // Validate the transition before any durable write, so an invalid
+        // command never leaves an orphan pending record.
+        let action_id = Uuid::new_v4().to_string();
+        let event = engine
+            .prepare_control(core_command, now_ms(), Some(action_id.clone()), reason)
+            .map_err(LifecycleError::Rejected)?;
+        let seq = event.seq;
+        // Pending projection is written before the append, like a launch
+        // manifest; the append is the single durable commit.
+        self.inner
+            .control
+            .put_pending(ControlAction {
+                action_id: action_id.clone(),
+                run_id: run_id.to_string(),
+                command,
+                requested_cursor: expected_version,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: now_ms(),
+            })
+            .map_err(|_| LifecycleError::Persist)?;
+        self.inner
+            .store
+            .append(&event)
+            .map_err(LifecycleError::PersistIo)?;
+        engine
+            .commit(&event)
+            .expect("a prepared event always follows the cursor");
+        let state = engine.state();
+        let cursor = engine.cursor();
+        drop(engine);
+        // The journal committed the action; mark the projection committed at
+        // the event's sequence. A failure here is reconciled from the journal
+        // at startup, so it does not lose the action.
+        let _ = self.inner.control.set_committed(&action_id, seq);
+        let _ = self.inner.events_tx.send(event);
+        Ok(LifecycleActionView {
+            action_id,
+            status: ControlStatus::Accepted,
+            applicable_at_cursor: seq,
+            state,
+            cursor,
+        })
+    }
+
+    /// The current applicable control action for a run, as a consumer reads it.
+    /// Resolves the attachment and revalidates the UUID-to-canonical pairing
+    /// through [`AppState::reopen_attached`]; a run that is not attached or no
+    /// longer revalidates reports `no_applicable_action` (never another run's
+    /// action). A merely-prepared or superseded action is not applicable, so
+    /// the consumer only ever sees a live committed action.
+    pub fn current_control(&self, app_run_id: &str) -> ControlView {
+        let none = |canonical: Option<String>| ControlView {
+            run_id: app_run_id.to_string(),
+            canonical_run_id: canonical,
+            action: None,
+            no_applicable_action: true,
+        };
+        let Some(attachment) = self.inner.reviews.attachment(app_run_id) else {
+            return none(None);
+        };
+        // Revalidate the UUID-to-canonical binding before exposing anything.
+        if self.reopen_attached(&attachment).is_err() {
+            return none(None);
+        }
+        match self.inner.control.current_for_run(app_run_id) {
+            Some(action) => ControlView {
+                run_id: app_run_id.to_string(),
+                canonical_run_id: Some(attachment.canonical_run_id.clone()),
+                action: Some(ControlActionView {
+                    action_id: action.action_id,
+                    command: action.command,
+                    applicable_at_cursor: action.applicable_at_cursor.unwrap_or(0),
+                    status: action.status,
+                }),
+                no_applicable_action: false,
+            },
+            None => none(Some(attachment.canonical_run_id)),
+        }
+    }
+
+    /// Observe the coordinator's acknowledgments for a run and confirm the
+    /// control actions they answer. Read-only on the canonical journal: an
+    /// acknowledgment confirms an action only when it is written under this
+    /// run's verified identity, cites the exact committed version that made the
+    /// action applicable, and carries a decision compatible with the command.
+    /// An unmatched, cross-run or incompatible acknowledgment confirms nothing.
+    pub fn reconcile_control_receipts(&self, app_run_id: &str) {
+        let Some(attachment) = self.inner.reviews.attachment(app_run_id) else {
+            return;
+        };
+        let Ok(run) = self.reopen_attached(&attachment) else {
+            return;
+        };
+        let acks = run.control_acks();
+        for action in self.inner.control.actions_for_run(app_run_id) {
+            if !action.status.is_applicable() {
+                continue;
+            }
+            let Some(applicable_at) = action.applicable_at_cursor else {
+                continue;
+            };
+            // An acknowledgment confirms the action only when it matches the
+            // verified identity, cites the exact applicable version and carries
+            // a decision compatible with the command. Matching on compatibility
+            // here means a stray incompatible receipt never shadows a correct
+            // one for the same action.
+            let confirmed = acks.iter().find_map(|a| {
+                let decision = AckDecision::from_wire(&a.decision)?;
+                let matches = a.action_id == action.action_id
+                    && a.applicable_at_cursor == Some(applicable_at)
+                    && a.run_id.as_deref() == Some(attachment.canonical_run_id.as_str())
+                    && decision.is_compatible_with(action.command);
+                matches.then_some(decision)
+            });
+            if let Some(decision) = confirmed {
+                let _ = self.inner.control.set_ack(
+                    &action.action_id,
+                    decision,
+                    ControlStatus::Succeeded,
+                );
+            }
+        }
+    }
+
+    /// Whether a run's reconciliation is complete, so a Resume may proceed. A
+    /// locally-driven run that is not attached to a coordinator has nothing
+    /// external to reconcile. An attached run is complete only when its
+    /// canonical identity still revalidates. T3 enriches this with the full
+    /// recovery view; the Resume gate uses the same predicate.
+    fn recovery_complete(&self, app_run_id: &str) -> bool {
+        match self.inner.reviews.attachment(app_run_id) {
+            None => true,
+            Some(attachment) => self.reopen_attached(&attachment).is_ok(),
+        }
+    }
+
+    /// A read-only recovery view of a run: the business state restored from the
+    /// journal, the current control action if any, the run-scoped session
+    /// inventory with the freshness of this read's own inventory call, and a
+    /// settled verdict with the condition a resume awaits. This observability
+    /// read may consult the live inventory; the pause/resume/cancel commands
+    /// never do (D2).
+    pub async fn recovery_view(&self, app_run_id: &str) -> Result<RecoveryView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        let (state, cursor) = {
+            let engine = self.inner.engine.lock().expect("engine mutex poisoned");
+            (engine.state(), engine.cursor())
+        };
+        let attachment = self.inner.reviews.attachment(app_run_id);
+        // Revalidate the attached identity without a live call; a mismatch makes
+        // recovery unverifiable rather than silently reporting another run.
+        let attached = attachment
+            .as_ref()
+            .map(|a| self.reopen_attached(a).is_ok())
+            .unwrap_or(false);
+        let canonical = attachment.as_ref().map(|a| a.canonical_run_id.clone());
+
+        let pending_action =
+            self.inner
+                .control
+                .current_for_run(app_run_id)
+                .map(|a| ControlActionView {
+                    action_id: a.action_id,
+                    command: a.command,
+                    applicable_at_cursor: a.applicable_at_cursor.unwrap_or(0),
+                    status: a.status,
+                });
+
+        let (sessions, inventory) = self
+            .refresh_host_inventory(&record.manifest.host_id)
+            .await
+            .unwrap_or_else(|_| (Vec::new(), InventoryOutcome::NoTransport));
+        // Scope the inventory to this run when it is attached: only sessions the
+        // canonical run owns. An unattached local run keeps the host's sessions.
+        let sessions = match &canonical {
+            Some(canonical_id) => sessions
+                .into_iter()
+                .filter(|s| s.run_id.as_deref() == Some(canonical_id.as_str()))
+                .collect(),
+            None => sessions,
+        };
+
+        let (result, resume_condition) = if attachment.is_some() && !attached {
+            (
+                RecoveryResult::Unverifiable,
+                Some(
+                    "the attached run identity no longer matches; re-attach before resuming".into(),
+                ),
+            )
+        } else {
+            match inventory {
+                InventoryOutcome::Observed => (RecoveryResult::Complete, None),
+                InventoryOutcome::ServedFromCache => (
+                    RecoveryResult::Incomplete,
+                    Some(
+                        "the host is unreachable; the session inventory is stale, retry when it reconnects"
+                            .into(),
+                    ),
+                ),
+                InventoryOutcome::NoTransport => (
+                    RecoveryResult::Unverifiable,
+                    Some("the host has no inventory transport to verify sessions".into()),
+                ),
+            }
+        };
+
+        Ok(RecoveryView {
+            run_id: app_run_id.to_string(),
+            state,
+            cursor,
+            attached,
+            canonical_run_id: canonical,
+            pending_action,
+            inventory,
+            sessions,
+            result,
+            resume_condition,
+        })
     }
 
     /// Whether the single flow is free for a launch of the given key: idle, or
@@ -1957,6 +2315,7 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let exec_sessions = SessionsStore::open(&config.data_dir)?;
     let flows = FlowStore::open(&config.data_dir)?;
     let reviews = ReviewStore::open(&config.data_dir)?;
+    let control = ControlStore::open(&config.data_dir)?;
     let app = AppState::build_full(
         engine,
         Arc::new(opened.log),
@@ -1970,8 +2329,10 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         Arc::new(SocketHerdrControl::from_env()),
         flows,
         reviews,
+        control,
     );
     app.reconcile_launches();
+    app.reconcile_control_actions();
     Ok(app)
 }
 
@@ -2490,6 +2851,9 @@ pub mod test_support {
 
         let flows = FlowStore::open(&dir.join("flows")).unwrap();
         let reviews = ReviewStore::open(dir).unwrap();
+        // The control projection lives alongside the review store at the data
+        // root, matching the daemon bootstrap's `ControlStore::open(data_dir)`.
+        let control = ControlStore::open(dir).unwrap();
         let app = AppState::build_full(
             engine,
             make_store(opened.log),
@@ -2503,6 +2867,7 @@ pub mod test_support {
             Arc::new(OfflineHerdr),
             flows,
             reviews,
+            control,
         );
         app.reconcile_launches();
 
@@ -3541,6 +3906,248 @@ mod review_tests {
         let plan = view.phases.iter().find(|p| p.phase == "plan").unwrap();
         assert_eq!(plan.status, "pending");
         assert!(!view.conclusion_ready);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn session_of(app: &AppState) -> Uuid {
+        Uuid::parse_str(&app.open_session().session_id).unwrap()
+    }
+
+    // A lifecycle command commits one journaled event that carries the action
+    // id and refuses the out-of-band cases (CA-01/CA-03, a2a-app side): the
+    // command is published as a durable intent, versioned, session-scoped.
+    #[tokio::test]
+    async fn lifecycle_commands_commit_and_refuse_out_of_band() {
+        let (app, run_id, _body, base, _repo) = launched().await;
+        let session = session_of(&app);
+        // A launch leaves the single flow Running at cursor 1.
+        assert_eq!(app.state_view().state, FlowState::Running);
+        let v1 = app.state_view().cursor;
+
+        // Pause commits one event carrying the action id at cursor N+1.
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .expect("pause accepted");
+        assert_eq!(paused.state, FlowState::Paused);
+        assert_eq!(paused.status, ControlStatus::Accepted);
+        assert_eq!(paused.applicable_at_cursor, v1 + 1);
+        let committing = app.events_since(v1, 1).unwrap().into_iter().next().unwrap();
+        assert_eq!(committing.seq, paused.applicable_at_cursor);
+        assert_eq!(
+            committing.action_id.as_deref(),
+            Some(paused.action_id.as_str())
+        );
+
+        // A stale optimistic version is refused.
+        match app.apply_lifecycle(session, &run_id, ControlCommand::Resume, v1, None) {
+            Err(LifecycleError::Stale { expected }) => assert_eq!(expected, v1 + 1),
+            other => panic!("expected stale, got {other:?}"),
+        }
+        // An unknown run and an unknown session are refused before any commit.
+        assert!(matches!(
+            app.apply_lifecycle(session, "no-such-run", ControlCommand::Pause, v1 + 1, None),
+            Err(LifecycleError::UnknownRun)
+        ));
+        assert!(matches!(
+            app.apply_lifecycle(Uuid::new_v4(), &run_id, ControlCommand::Pause, v1 + 1, None),
+            Err(LifecycleError::UnknownSession)
+        ));
+
+        // Resume is allowed for a locally-driven (unattached) run, which has
+        // nothing external to reconcile; it returns to Running.
+        let resumed = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, v1 + 1, None)
+            .expect("resume accepted");
+        assert_eq!(resumed.state, FlowState::Running);
+
+        // Cancel carries its reason and is terminal; a later command is refused.
+        let cancelled = app
+            .apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Cancel,
+                resumed.cursor,
+                Some("operator stopped".into()),
+            )
+            .expect("cancel accepted");
+        assert_eq!(cancelled.state, FlowState::Stopped);
+        let stop_event = app
+            .events_since(resumed.cursor, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(stop_event.reason.as_deref(), Some("operator stopped"));
+        assert!(matches!(
+            app.apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Pause,
+                cancelled.cursor,
+                None
+            ),
+            Err(LifecycleError::Rejected(CommandError::Terminal))
+        ));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // After a restart the journal is the authority: the committed pause replays
+    // (CA-02) and its projection survives, while a prepared record whose append
+    // never happened is reconciled to Aborted, never double-applied.
+    #[tokio::test]
+    async fn control_actions_reconcile_from_the_journal_after_restart() {
+        let s = seeded();
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let session = session_of(&s.app);
+        let cursor = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .expect("pause accepted");
+        // Simulate a crash after writing the projection pending but before the
+        // append: a prepared record with no committing event.
+        s.app
+            .inner
+            .control
+            .put_pending(ControlAction {
+                action_id: "orphan-prepared".into(),
+                run_id: run_id.clone(),
+                command: ControlCommand::Cancel,
+                requested_cursor: cursor,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: 0,
+            })
+            .unwrap();
+        let dir = s.dir.clone();
+        let repo = s.repo.clone();
+        drop(s);
+
+        // Reopen over the same durable journal and reconcile at startup.
+        let s2 = super::test_support::build_over(&dir, &repo);
+        s2.app.reconcile_control_actions();
+        assert_eq!(s2.app.state_view().state, FlowState::Paused);
+        assert_eq!(
+            s2.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Accepted
+        );
+        assert_eq!(
+            s2.app.inner.control.get("orphan-prepared").unwrap().status,
+            ControlStatus::Aborted
+        );
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
+    // A coordinator's acknowledgment confirms the action only under the
+    // verified run identity, the exact applicable version and a compatible
+    // decision; an incompatible decision confirms nothing.
+    #[tokio::test]
+    async fn a_receipt_confirms_only_a_compatible_acknowledgment() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .expect("pause accepted");
+
+        let append_ack = |run: &str, action: &str, at: u64, decision: &str| {
+            use std::io::Write;
+            let line = serde_json::json!({
+                "type": "control_ack",
+                "run_id": run,
+                "action_id": action,
+                "applicable_at_cursor": at,
+                "decision": decision,
+                "from": "coordinator",
+            });
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("events.jsonl"))
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        };
+
+        // An incompatible decision (resumed, for a pause) confirms nothing.
+        append_ack(
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+            "resumed",
+        );
+        app.reconcile_control_receipts(&run_id);
+        assert_eq!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Accepted
+        );
+
+        // The compatible decision under the verified identity confirms it.
+        append_ack(
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+            "held",
+        );
+        app.reconcile_control_receipts(&run_id);
+        let confirmed = app.inner.control.get(&paused.action_id).unwrap();
+        assert_eq!(confirmed.status, ControlStatus::Succeeded);
+        assert_eq!(confirmed.receiver_ack, Some(AckDecision::Held));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The recovery read reports the restored state, the current control action
+    // and the run's inventory freshness, and reports an unknown run rather than
+    // guessing.
+    #[tokio::test]
+    async fn recovery_view_reports_state_pending_action_and_freshness() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .expect("pause accepted");
+
+        let view = app.recovery_view(&run_id).await.expect("recovery view");
+        assert_eq!(view.state, FlowState::Paused);
+        assert_eq!(view.cursor, paused.applicable_at_cursor);
+        assert!(view.attached);
+        assert_eq!(
+            view.canonical_run_id.as_deref(),
+            Some(RUN_ID),
+            "the attached canonical identity is reported"
+        );
+        assert_eq!(
+            view.pending_action.expect("a current action").action_id,
+            paused.action_id
+        );
+        assert!(matches!(
+            app.recovery_view("no-such-run").await,
+            Err(ReviewError::UnknownRun)
+        ));
         std::fs::remove_dir_all(&base).ok();
     }
 }

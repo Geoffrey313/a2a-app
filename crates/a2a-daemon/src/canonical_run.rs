@@ -222,6 +222,30 @@ struct Envelope {
     // the submission's report bytes can be checked against what was submitted.
     #[serde(default)]
     artifact_sha256: Option<String>,
+    // Lifecycle-control acknowledgment fields (A2A-US-015). Additive and
+    // ignored by every other reader: a `control_ack` event the coordinator
+    // writes correlates its decision to one committed control action by the
+    // action id and the committed version that made it applicable.
+    #[serde(default)]
+    action_id: Option<String>,
+    #[serde(default)]
+    applicable_at_cursor: Option<u64>,
+    #[serde(default)]
+    decision: Option<String>,
+}
+
+/// A lifecycle-control acknowledgment read from a coordinator's canonical
+/// journal. Its fields are the minimal correlation the daemon needs to confirm
+/// one action under the verified run identity: the run it belongs to, the
+/// action id, the committed version that made the action applicable, the
+/// decision, and the author.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlAckRead {
+    pub run_id: Option<String>,
+    pub action_id: String,
+    pub applicable_at_cursor: Option<u64>,
+    pub decision: String,
+    pub from: Option<String>,
 }
 
 /// A canonical harness run opened read-only.
@@ -273,6 +297,25 @@ impl CanonicalRun {
     /// The run's own canonical id, for the attachment identity check.
     pub fn run_id(&self) -> Option<&str> {
         self.launcher.run_id.as_deref()
+    }
+
+    /// Every lifecycle-control acknowledgment in the journal, read-only and
+    /// additive: this does not touch the verdict-correlation reads US-013
+    /// relies on. A `control_ack` without an action id is skipped.
+    pub fn control_acks(&self) -> Vec<ControlAckRead> {
+        self.events
+            .iter()
+            .filter(|e| e.kind == "control_ack")
+            .filter_map(|e| {
+                e.action_id.as_ref().map(|action_id| ControlAckRead {
+                    run_id: e.run_id.clone(),
+                    action_id: action_id.clone(),
+                    applicable_at_cursor: e.applicable_at_cursor,
+                    decision: e.decision.clone().unwrap_or_default(),
+                    from: e.from.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Whether the run's topology is single/us.

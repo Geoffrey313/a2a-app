@@ -90,6 +90,11 @@ function tauriStub(fixture) {
   // Runs attached to a canonical review directory, read by flow_cycle.
   const attachedRuns = new Set();
   const WRITEBACK_TARGET = 'doc-preview';
+  // Per-run lifecycle state, so pause/resume/cancel and the recovery read
+  // reflect the commands the Run details card drives, with the version the next
+  // command must match.
+  const lifecycleState = new Map();
+  const runLifecycle = (runId) => lifecycleState.get(runId) ?? { state: 'running', cursor: 1 };
   const reviewCycle = (runId) => {
     if (!attachedRuns.has(runId)) {
       return {
@@ -465,6 +470,55 @@ function tauriStub(fixture) {
           if (dir === '') throw 'path_not_allowed: choose the canonical run directory';
           attachedRuns.add(args.runId);
           return reviewCycle(args.runId);
+        }
+        case 'flow_lifecycle': {
+          const cur = runLifecycle(args.runId);
+          if (args.expectedVersion !== cur.cursor) {
+            throw `stale: the run has advanced; its current version is ${cur.cursor}`;
+          }
+          if (cur.state === 'stopped') throw 'terminal: the flow is stopped';
+          const next =
+            args.command === 'pause'
+              ? 'paused'
+              : args.command === 'resume'
+                ? 'running'
+                : 'stopped';
+          const allowed =
+            (args.command === 'pause' && cur.state === 'running') ||
+            (args.command === 'resume' && cur.state === 'paused') ||
+            args.command === 'cancel';
+          if (!allowed) throw 'invalid_transition: not allowed in the current state';
+          const cursor = cur.cursor + 1;
+          const action = {
+            action_id: `a${cursor}`,
+            command: args.command,
+            applicable_at_cursor: cursor,
+            status: 'accepted',
+          };
+          lifecycleState.set(args.runId, { state: next, cursor, action });
+          return { action_id: action.action_id, status: 'accepted', applicable_at_cursor: cursor, state: next, cursor };
+        }
+        case 'flow_control': {
+          const cur = lifecycleState.get(args.runId);
+          if (attachedRuns.has(args.runId) && cur?.action) {
+            return { run_id: args.runId, canonical_run_id: 'canon-preview', action: cur.action, no_applicable_action: false };
+          }
+          return { run_id: args.runId, no_applicable_action: true };
+        }
+        case 'flow_recovery': {
+          const cur = runLifecycle(args.runId);
+          const attached = attachedRuns.has(args.runId);
+          return {
+            run_id: args.runId,
+            state: cur.state,
+            cursor: cur.cursor,
+            attached,
+            canonical_run_id: attached ? 'canon-preview' : undefined,
+            pending_action: cur.action,
+            inventory: 'observed',
+            sessions: [],
+            result: 'complete',
+          };
         }
         case 'conclude_flow': {
           if (args.target !== WRITEBACK_TARGET) {
@@ -965,6 +1019,21 @@ async function main() {
       await expectText(page.getByRole('heading', { name: 'Run details' }), 'Run details');
       await capture(page, `single-review-detail-${colorScheme}.png`);
 
+      // Lifecycle & recovery: pause then resume the run. Each is a durable,
+      // versioned intent the card publishes and reflects from the observed
+      // state; Resume is enabled only once the run reads as paused.
+      await expectText(
+        page.getByRole('heading', { name: 'Lifecycle & recovery' }),
+        'Lifecycle & recovery',
+      );
+      await page.getByRole('button', { name: 'Pause' }).click();
+      const resumeBtn = page.getByRole('button', { name: 'Resume' });
+      await resumeBtn.waitFor();
+      await capture(page, `single-review-paused-${colorScheme}.png`);
+      await resumeBtn.click();
+      await page.getByRole('button', { name: 'Pause' }).waitFor();
+      await capture(page, `single-review-resumed-${colorScheme}.png`);
+
       // Attach the canonical run; the five phases then render.
       await page.getByLabel('Canonical run directory').fill('/runs/preview/A2A-US-013');
       await page.getByRole('button', { name: 'Attach' }).click();
@@ -978,6 +1047,14 @@ async function main() {
       await page.getByRole('button', { name: 'Conclude' }).click();
       await expectText(page.getByRole('alert'), 'writeback_pending');
       await capture(page, `single-review-writeback-pending-${colorScheme}.png`);
+
+      // Cancel is terminal, so it asks for an inline confirmation first; the
+      // card then reflects the stopped run (CA-03: evidence is kept, nothing is
+      // erased by the app).
+      await page.getByRole('button', { name: 'Cancel…' }).click();
+      await page.getByRole('button', { name: 'Confirm cancel' }).click();
+      await expectText(page.getByText('stopped', { exact: false }).first(), 'stopped');
+      await capture(page, `single-review-cancelled-${colorScheme}.png`);
       await context.close();
     }
 

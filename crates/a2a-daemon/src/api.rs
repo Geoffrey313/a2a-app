@@ -26,16 +26,17 @@ use a2a_core::tickets::TicketError;
 use a2a_core::workflow::{CommandError, Event};
 
 use crate::agents_store::{ProfileInput, StoreError};
+use crate::control_store::ControlCommand;
 use crate::dto::{
     ApiError, AttachRequest, AttachedSpecView, CommandRequest, ConcludeRequest, EngineProfileDto,
-    EventsPage, FlowLaunchRequest, ImportWorkflowRequest, NewVersionRequest, ResolvedSpec,
-    SkillDetail, SkillSummary, SpecResolveRequest, TestProfileRequest, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    EventsPage, FlowLaunchRequest, ImportWorkflowRequest, LifecycleRequest, NewVersionRequest,
+    ResolvedSpec, SkillDetail, SkillSummary, SpecResolveRequest, TestProfileRequest,
+    ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
     WorktreeRemoveRequest,
 };
 use crate::hosts_store::StoreError as HostStoreError;
 use crate::skills_store::{RolesInput, SkillInput, StoreError as SkillStoreError};
-use crate::state::{AppState, ExecError, FlowError, ReviewError, SubmitError};
+use crate::state::{AppState, ExecError, FlowError, LifecycleError, ReviewError, SubmitError};
 use crate::templates_store::StoreError as TemplateStoreError;
 use crate::tickets_store::{StoreError as TicketStoreError, TicketInput, TicketPatch};
 
@@ -121,6 +122,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/flows/{run_id}/attach", post(post_flow_attach))
         .route("/api/v1/flows/{run_id}/cycle", get(get_flow_cycle))
         .route("/api/v1/flows/{run_id}/conclude", post(post_flow_conclude))
+        .route("/api/v1/flows/{run_id}/pause", post(post_flow_pause))
+        .route("/api/v1/flows/{run_id}/resume", post(post_flow_resume))
+        .route("/api/v1/flows/{run_id}/cancel", post(post_flow_cancel))
+        .route("/api/v1/flows/{run_id}/control", get(get_flow_control))
+        .route("/api/v1/flows/{run_id}/recovery", get(get_flow_recovery))
         .with_state(state)
 }
 
@@ -686,6 +692,135 @@ async fn post_flow_conclude(
         Ok(Ok(outcome)) => (StatusCode::OK, Json(outcome)).into_response(),
         Ok(Err(e)) => review_error(e),
         Err(resp) => resp,
+    }
+}
+
+async fn post_flow_pause(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Result<Json<LifecycleRequest>, JsonRejection>,
+) -> Response {
+    lifecycle_command(app, headers, run_id, body, ControlCommand::Pause).await
+}
+
+async fn post_flow_resume(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Result<Json<LifecycleRequest>, JsonRejection>,
+) -> Response {
+    lifecycle_command(app, headers, run_id, body, ControlCommand::Resume).await
+}
+
+async fn post_flow_cancel(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    body: Result<Json<LifecycleRequest>, JsonRejection>,
+) -> Response {
+    lifecycle_command(app, headers, run_id, body, ControlCommand::Cancel).await
+}
+
+/// Shared body of the three lifecycle control routes: parse the body, require a
+/// valid session (X-A2A-Session), then apply the command run-scoped under the
+/// optimistic version. The command itself is fixed by the route.
+async fn lifecycle_command(
+    app: AppState,
+    headers: HeaderMap,
+    run_id: String,
+    body: Result<Json<LifecycleRequest>, JsonRejection>,
+    command: ControlCommand,
+) -> Response {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let session_id = match session_from_headers(&headers) {
+        Some(id) => id,
+        None => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "missing_session",
+                "a valid X-A2A-Session header is required",
+            )
+        }
+    };
+    match blocking(move || {
+        app.apply_lifecycle(
+            session_id,
+            &run_id,
+            command,
+            req.expected_version,
+            req.reason,
+        )
+    })
+    .await
+    {
+        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(Err(e)) => lifecycle_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_flow_recovery(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
+    match app.recovery_view(&run_id).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => review_error(e),
+    }
+}
+
+async fn get_flow_control(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
+    // Reading the contract is the point where the daemon observes the
+    // coordinator's receipts and confirms matching actions; both the
+    // reconciliation and the read are read-only on the canonical journal.
+    match blocking(move || {
+        app.reconcile_control_receipts(&run_id);
+        app.current_control(&run_id)
+    })
+    .await
+    {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+fn lifecycle_error(e: LifecycleError) -> Response {
+    match e {
+        LifecycleError::UnknownSession => error(
+            StatusCode::BAD_REQUEST,
+            "unknown_session",
+            "the session is not open",
+        ),
+        LifecycleError::UnknownRun => error(StatusCode::NOT_FOUND, "unknown_run", "no such run"),
+        LifecycleError::Stale { expected } => error(
+            StatusCode::CONFLICT,
+            "stale",
+            &format!("the run has advanced; its current version is {expected}"),
+        ),
+        LifecycleError::ReconciliationIncomplete => error(
+            StatusCode::CONFLICT,
+            "reconciliation_incomplete",
+            "resume requires a complete reconciliation of the run",
+        ),
+        LifecycleError::Rejected(CommandError::InvalidTransition { .. }) => error(
+            StatusCode::CONFLICT,
+            "invalid_transition",
+            "the command is not allowed in the current state",
+        ),
+        LifecycleError::Rejected(CommandError::Terminal) => {
+            error(StatusCode::CONFLICT, "terminal", "the flow is stopped")
+        }
+        LifecycleError::Persist => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            "the control action could not be persisted",
+        ),
+        LifecycleError::PersistIo(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
     }
 }
 

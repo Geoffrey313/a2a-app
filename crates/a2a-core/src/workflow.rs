@@ -48,6 +48,15 @@ pub enum EventKind {
 /// that committed it rather than to a sequence a failed append may leave
 /// reusable. It is absent on every other transition and on events written
 /// before this field existed; such a line still deserializes and replays.
+///
+/// `action_id` tags a lifecycle transition (pause/resume/stop) with the
+/// control action that caused it, following the same discipline as
+/// `launch_id`: the committed event carries the action identity, so the
+/// journal append is the single durable commit of that action and a side
+/// projection can be reconciled against it. `reason` carries an optional
+/// human motive, used on a `Stopped` (cancellation) event. Both are absent on
+/// every other event and on events written before these fields existed; such a
+/// line still deserializes and replays unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub schema_version: u32,
@@ -57,6 +66,10 @@ pub struct Event {
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A command rejected by the service.
@@ -166,6 +179,35 @@ impl Engine {
             state,
             at_ms,
             launch_id,
+            action_id: None,
+            reason: None,
+        })
+    }
+
+    /// Like [`Engine::prepare`], but tags the produced event with the control
+    /// action that caused the transition, and an optional motive. A lifecycle
+    /// command (pause/resume/stop) driven by a control action passes its
+    /// `action_id` so the committed event carries it; a later match on that id
+    /// decides whether the action committed, exactly as `launch_id` does for a
+    /// launch. `reason` records a cancellation motive on a `Stopped` event.
+    /// The two are independent of `launch_id`, which stays `None` here.
+    pub fn prepare_control(
+        &self,
+        command: Command,
+        at_ms: u64,
+        action_id: Option<String>,
+        reason: Option<String>,
+    ) -> Result<Event, CommandError> {
+        let (state, kind) = transition(self.state, command)?;
+        Ok(Event {
+            schema_version: EVENT_SCHEMA_VERSION,
+            seq: self.cursor + 1,
+            kind,
+            state,
+            at_ms,
+            launch_id: None,
+            action_id,
+            reason,
         })
     }
 
@@ -310,6 +352,8 @@ mod tests {
             state: FlowState::Running,
             at_ms: 0,
             launch_id: None,
+            action_id: None,
+            reason: None,
         };
         assert_eq!(
             Engine::replay(&[event]).unwrap_err(),
@@ -330,10 +374,76 @@ mod tests {
             state: FlowState::Paused,
             at_ms: 0,
             launch_id: None,
+            action_id: None,
+            reason: None,
         };
         assert_eq!(
             Engine::replay(&[event]).unwrap_err(),
             ReplayError::Inconsistent { seq: 1 }
         );
+    }
+
+    #[test]
+    fn prepare_control_tags_the_transition_with_action_and_reason() {
+        let mut engine = Engine::new();
+        engine
+            .commit(&engine.prepare(Command::Start, 0).unwrap())
+            .unwrap();
+        let paused = engine
+            .prepare_control(Command::Pause, 5, Some("act-1".into()), None)
+            .unwrap();
+        assert_eq!(paused.action_id.as_deref(), Some("act-1"));
+        assert_eq!(paused.reason, None);
+        assert_eq!(paused.launch_id, None);
+        engine.commit(&paused).unwrap();
+        engine
+            .commit(&engine.prepare(Command::Resume, 6).unwrap())
+            .unwrap();
+        let stopped = engine
+            .prepare_control(
+                Command::Stop,
+                7,
+                Some("act-2".into()),
+                Some("operator cancel".into()),
+            )
+            .unwrap();
+        assert_eq!(stopped.kind, EventKind::Stopped);
+        assert_eq!(stopped.action_id.as_deref(), Some("act-2"));
+        assert_eq!(stopped.reason.as_deref(), Some("operator cancel"));
+    }
+
+    #[test]
+    fn legacy_event_without_new_fields_deserializes_and_replays() {
+        // A line written before action_id/reason (and even before launch_id)
+        // existed must still deserialize with the fields absent and replay.
+        let line = r#"{"schema_version":1,"seq":1,"kind":"started","state":"running","at_ms":0}"#;
+        let event: Event = serde_json::from_str(line).unwrap();
+        assert_eq!(event.launch_id, None);
+        assert_eq!(event.action_id, None);
+        assert_eq!(event.reason, None);
+        let engine = Engine::replay(&[event]).unwrap();
+        assert_eq!(engine.state(), FlowState::Running);
+        assert_eq!(engine.cursor(), 1);
+    }
+
+    #[test]
+    fn control_event_round_trips_through_serde_and_omits_absent_fields() {
+        let mut engine = Engine::new();
+        engine
+            .commit(&engine.prepare(Command::Start, 0).unwrap())
+            .unwrap();
+        let stopped = engine
+            .prepare_control(Command::Stop, 9, Some("act-9".into()), Some("done".into()))
+            .unwrap();
+        let text = serde_json::to_string(&stopped).unwrap();
+        // launch_id is absent, so it is omitted; action_id and reason are present.
+        assert!(
+            !text.contains("launch_id"),
+            "absent launch_id must be omitted: {text}"
+        );
+        assert!(text.contains("\"action_id\":\"act-9\""), "{text}");
+        assert!(text.contains("\"reason\":\"done\""), "{text}");
+        let back: Event = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, stopped);
     }
 }

@@ -1,0 +1,114 @@
+// Run lifecycle hook (A2A-US-015): read a run's recovery view and control
+// contract, and drive pause/resume/cancel as durable, versioned intents. The
+// optimistic version a command carries is the cursor the recovery read last
+// reported, so a command never races a state the UI has not seen. Every refusal
+// (stale version, invalid transition, resume before reconciliation) surfaces as
+// a described action error, never as a thrown value. The daemon records and
+// publishes the intent; honoring it on an attached run's next unit is the
+// coordinator's job, so this hook reports state and never claims the harness
+// stopped.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { openSession } from '../api/ipc';
+import { flowControl, flowLifecycle, flowRecovery } from '../api/review';
+import { describeError } from '../api/errors';
+import type { ControlCommand, ControlView, RecoveryView } from '../api/types';
+
+export interface RunLifecycle {
+  recovery: RecoveryView | null;
+  control: ControlView | null;
+  loadError: string | null;
+  actionError: string | null;
+  busy: boolean;
+  reload: () => Promise<void>;
+  pause: () => Promise<void>;
+  resume: () => Promise<void>;
+  cancel: (reason?: string) => Promise<void>;
+}
+
+export function useRunLifecycle(runId: string): RunLifecycle {
+  const [recovery, setRecovery] = useState<RecoveryView | null>(null);
+  const [control, setControl] = useState<ControlView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // A monotonic token identifies the run request in flight, so a late reply for
+  // a previous run can never overwrite the selected run's state.
+  const token = useRef(0);
+  // One session for this hook's mutations, opened lazily and reused.
+  const session = useRef<string | null>(null);
+
+  const ensureSession = useCallback(async (): Promise<string> => {
+    if (session.current) return session.current;
+    const handshake = await openSession();
+    session.current = handshake.session_id;
+    return handshake.session_id;
+  }, []);
+
+  const reload = useCallback(async () => {
+    const ticket = (token.current += 1);
+    setRecovery(null);
+    setControl(null);
+    setLoadError(null);
+    setActionError(null);
+    if (runId === '') {
+      return;
+    }
+    setBusy(true);
+    try {
+      const [nextRecovery, nextControl] = await Promise.all([
+        flowRecovery(runId),
+        flowControl(runId),
+      ]);
+      if (ticket !== token.current) return;
+      setRecovery(nextRecovery);
+      setControl(nextControl);
+    } catch (reason) {
+      if (ticket !== token.current) return;
+      setLoadError(describeError(reason));
+    } finally {
+      if (ticket === token.current) setBusy(false);
+    }
+  }, [runId]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const run = useCallback(
+    async (command: ControlCommand, reason?: string) => {
+      // Act only for the run whose recovery view is currently shown, using the
+      // version it reported: a stale cursor is refused by the daemon.
+      const current = recovery;
+      if (!current || current.run_id !== runId) {
+        setActionError('The run is not loaded yet.');
+        return;
+      }
+      const ticket = token.current;
+      setBusy(true);
+      setActionError(null);
+      try {
+        const sessionId = await ensureSession();
+        await flowLifecycle(sessionId, runId, command, current.cursor, reason ?? null);
+        const [nextRecovery, nextControl] = await Promise.all([
+          flowRecovery(runId),
+          flowControl(runId),
+        ]);
+        if (ticket !== token.current) return;
+        setRecovery(nextRecovery);
+        setControl(nextControl);
+      } catch (reason) {
+        if (ticket !== token.current) return;
+        setActionError(describeError(reason));
+      } finally {
+        if (ticket === token.current) setBusy(false);
+      }
+    },
+    [runId, recovery, ensureSession],
+  );
+
+  const pause = useCallback(() => run('pause'), [run]);
+  const resume = useCallback(() => run('resume'), [run]);
+  const cancel = useCallback((reason?: string) => run('cancel', reason), [run]);
+
+  return { recovery, control, loadError, actionError, busy, reload, pause, resume, cancel };
+}

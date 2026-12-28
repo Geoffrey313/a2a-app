@@ -539,3 +539,65 @@ export interface ConcludeOutcome {
   blocks?: string[];
   refusal?: string;
 }
+
+// Run lifecycle control (A2A-US-015). The command the UI publishes as a durable
+// intent; ControlStatus is how far it has progressed, derived from the journal.
+export type ControlCommand = 'pause' | 'resume' | 'cancel';
+export type ControlStatus =
+  | 'pending'
+  | 'accepted'
+  | 'succeeded'
+  | 'needs_reconciliation'
+  | 'superseded'
+  | 'aborted';
+
+// Body of a lifecycle control call: the optimistic version the UI last saw and
+// an optional cancellation reason (ignored by pause/resume).
+export interface LifecycleRequest {
+  expected_version: number;
+  reason?: string | null;
+}
+
+// The accepted-then-reconciled result of a lifecycle control action.
+export interface LifecycleActionView {
+  action_id: string;
+  status: ControlStatus;
+  applicable_at_cursor: number;
+  state: FlowState;
+  cursor: number;
+}
+
+// The applicable action a coordinator must honor.
+export interface ControlActionView {
+  action_id: string;
+  command: ControlCommand;
+  applicable_at_cursor: number;
+  status: ControlStatus;
+}
+
+// The current control contract for a run, or no_applicable_action.
+export interface ControlView {
+  run_id: string;
+  canonical_run_id?: string;
+  action?: ControlActionView;
+  no_applicable_action: boolean;
+}
+
+// How fresh the session inventory behind a recovery read is.
+export type InventoryOutcome = 'observed' | 'served_from_cache' | 'no_transport';
+// Whether a run's recovery is settled enough to resume.
+export type RecoveryResult = 'complete' | 'incomplete' | 'unverifiable';
+
+// A read-only recovery view of a run.
+export interface RecoveryView {
+  run_id: string;
+  state: FlowState;
+  cursor: number;
+  attached: boolean;
+  canonical_run_id?: string;
+  pending_action?: ControlActionView;
+  inventory: InventoryOutcome;
+  sessions: ExecSession[];
+  result: RecoveryResult;
+  resume_condition?: string;
+}

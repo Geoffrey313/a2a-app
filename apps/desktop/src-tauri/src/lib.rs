@@ -32,12 +32,14 @@ use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
 use a2a_daemon::config::{DaemonConfig, EnvInputs};
+use a2a_daemon::control_store::ControlCommand;
 use a2a_daemon::dto::{
-    AttachRequest, AttachedSpec, AttachedSpecView, ConcludeOutcome, ConcludeRequest,
+    AttachRequest, AttachedSpec, AttachedSpecView, ConcludeOutcome, ConcludeRequest, ControlView,
     EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest,
-    LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec, ReviewCycleView,
-    SessionHandshake, SessionLogView, SkillDetail, SkillSummary, StateView, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    LaunchOutcome, LifecycleActionView, LifecycleRequest, NewVersionRequest, PreflightView,
+    RecoveryView, ResolvedSpec, ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail,
+    SkillSummary, StateView, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail,
+    WorkflowSummary, WorkflowVersionMeta,
 };
 use a2a_daemon::skills_store::SkillInput;
 use a2a_daemon::tickets_store::{TicketInput, TicketPatch};
@@ -609,6 +611,57 @@ async fn conclude_flow(
 }
 
 #[tauri::command]
+async fn flow_lifecycle(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    run_id: String,
+    command: ControlCommand,
+    expected_version: u64,
+    reason: Option<String>,
+) -> Result<LifecycleActionView, CommandError> {
+    // The typed error (its code) tells the UI a stale version from a refused
+    // transition or an incomplete reconciliation, so keep CommandError here.
+    let name = match command {
+        ControlCommand::Pause => "pause",
+        ControlCommand::Resume => "resume",
+        ControlCommand::Cancel => "cancel",
+    };
+    client::flow_lifecycle(
+        &state.client,
+        &state.base,
+        &session_id,
+        &run_id,
+        name,
+        &LifecycleRequest {
+            expected_version,
+            reason,
+        },
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn flow_control(
+    state: State<'_, DesktopState>,
+    run_id: String,
+) -> Result<ControlView, CommandError> {
+    client::flow_control(&state.client, &state.base, &run_id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn flow_recovery(
+    state: State<'_, DesktopState>,
+    run_id: String,
+) -> Result<RecoveryView, CommandError> {
+    client::flow_recovery(&state.client, &state.base, &run_id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 async fn add_worktree(
     state: State<'_, DesktopState>,
     session_id: String,
@@ -1042,6 +1095,9 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             attach_flow_run,
             flow_cycle,
             conclude_flow,
+            flow_lifecycle,
+            flow_control,
+            flow_recovery,
             confirm_workspace_folder,
             add_worktree,
             remove_worktree,
@@ -1400,6 +1456,102 @@ mod tests {
             conclude_err.get("kind").is_some(),
             "typed error: {conclude_err}"
         );
+        seeded.cleanup();
+    }
+
+    // The lifecycle, control and recovery commands cross the IPC boundary for a
+    // launched run: pause commits and is readable, a stale version is a typed
+    // refusal, and the control and recovery reads return their typed views.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_and_recovery_ipc_commands_drive_the_daemon() {
+        let (base, seeded) = spawn_seeded_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        let request =
+            serde_json::to_value(seeded.request(std::collections::BTreeMap::new(), None)).unwrap();
+        let dry =
+            body_json(invoke(&webview, "flow_dry_run", json!({ "request": request })).unwrap());
+        let mut launch_request = request.clone();
+        launch_request["prepared_source"] = dry["resolved_source"].clone();
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+        let outcome = body_json(
+            invoke(
+                &webview,
+                "flow_launch",
+                json!({ "sessionId": handshake.session_id, "request": launch_request }),
+            )
+            .unwrap(),
+        );
+        let run_id = outcome["run"]["run_id"].as_str().unwrap().to_string();
+
+        // Pause commits one durable action at the next version.
+        let paused: LifecycleActionView = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "flow_lifecycle",
+                json!({
+                    "sessionId": handshake.session_id,
+                    "runId": run_id,
+                    "command": "pause",
+                    "expectedVersion": 1,
+                    "reason": null,
+                }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(paused.state, a2a_core::workflow::FlowState::Paused);
+        assert_eq!(paused.applicable_at_cursor, 2);
+
+        // Re-issuing at the old version is a typed stale refusal.
+        let stale = invoke(
+            &webview,
+            "flow_lifecycle",
+            json!({
+                "sessionId": handshake.session_id,
+                "runId": run_id,
+                "command": "resume",
+                "expectedVersion": 1,
+                "reason": null,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            stale["code"].as_str(),
+            Some("stale"),
+            "typed stale: {stale}"
+        );
+
+        // The control read returns its typed view; an unattached run has no
+        // applicable action for a coordinator to honor.
+        let control: ControlView = serde_json::from_value(body_json(
+            invoke(&webview, "flow_control", json!({ "runId": run_id })).unwrap(),
+        ))
+        .unwrap();
+        assert!(control.no_applicable_action);
+
+        // The recovery read reports the restored paused state for the run.
+        let recovery: RecoveryView = serde_json::from_value(body_json(
+            invoke(&webview, "flow_recovery", json!({ "runId": run_id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(recovery.state, a2a_core::workflow::FlowState::Paused);
+        assert_eq!(recovery.run_id, run_id);
         seeded.cleanup();
     }
 

@@ -6,12 +6,18 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type { Project } from '../projects/types';
 import type {
+  ControlActionView,
+  ControlCommand,
+  ControlView,
   EngineProfileDto,
   EngineType,
   ExecSession,
   Failure,
   FlowLaunchRequest,
   FlowRunView,
+  FlowState,
+  LifecycleActionView,
+  RecoveryView,
   HostInput,
   HostView,
   ImportWorkflowRequest,
@@ -112,6 +118,20 @@ let fixtureFlows: FlowRunView[] = [];
 let attachedPreviewRuns: Set<string> = new Set();
 // The single authorized writeback target in the preview.
 const PREVIEW_WRITEBACK_TARGET = 'doc-preview';
+// The canonical run id an attached preview run pairs with, so the control read
+// reports an identity a coordinator would check.
+const PREVIEW_CANONICAL_RUN = 'canon-preview';
+// Per-run lifecycle state for the preview, so pause/resume/cancel and the
+// recovery read reflect the commands a review drives, with an optimistic
+// version the next command must match.
+let previewLifecycle: Map<string, { state: FlowState; cursor: number; action?: ControlActionView }> =
+  new Map();
+
+// The preview lifecycle state for a run, defaulting to a freshly launched run
+// (running at version 1), matching a launch's single committed Started.
+function previewRunLifecycle(runId: string): { state: FlowState; cursor: number; action?: ControlActionView } {
+  return previewLifecycle.get(runId) ?? { state: 'running', cursor: 1 };
+}
 
 /** Reset the in-memory fixtures. Used by tests of the preview path. */
 export function resetDevFixtures(): void {
@@ -143,6 +163,7 @@ export function resetDevFixtures(): void {
   fixtureFlowProjects = freshFlowProjectFixtures();
   fixtureFlows = [];
   attachedPreviewRuns = new Set();
+  previewLifecycle = new Map();
 }
 
 // The derived single-review cycle a run reads as in the preview. Before an
@@ -1168,6 +1189,83 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       }
       attachedPreviewRuns.add(runId);
       return Promise.resolve(previewReviewCycle(runId) as unknown as T);
+    }
+    case 'flow_lifecycle': {
+      const runId = args?.runId as string;
+      const command = args?.command as ControlCommand;
+      const expected = args?.expectedVersion as number;
+      const current = previewRunLifecycle(runId);
+      if (expected !== current.cursor) {
+        return Promise.reject({
+          kind: 'api',
+          code: 'stale',
+          message: `The run has advanced; its current version is ${current.cursor}.`,
+        });
+      }
+      if (current.state === 'stopped') {
+        return Promise.reject({ kind: 'api', code: 'terminal', message: 'The flow is stopped.' });
+      }
+      const next: FlowState =
+        command === 'pause' ? 'paused' : command === 'resume' ? 'running' : 'stopped';
+      const allowed =
+        (command === 'pause' && current.state === 'running') ||
+        (command === 'resume' && current.state === 'paused') ||
+        command === 'cancel';
+      if (!allowed) {
+        return Promise.reject({
+          kind: 'api',
+          code: 'invalid_transition',
+          message: 'The command is not allowed in the current state.',
+        });
+      }
+      const cursor = current.cursor + 1;
+      const action: ControlActionView = {
+        action_id: `preview-action-${cursor}`,
+        command,
+        applicable_at_cursor: cursor,
+        status: 'accepted',
+      };
+      previewLifecycle.set(runId, { state: next, cursor, action });
+      const view: LifecycleActionView = {
+        action_id: action.action_id,
+        status: 'accepted',
+        applicable_at_cursor: cursor,
+        state: next,
+        cursor,
+      };
+      return Promise.resolve(view as unknown as T);
+    }
+    case 'flow_control': {
+      const runId = args?.runId as string;
+      const current = previewRunLifecycle(runId);
+      const attached = attachedPreviewRuns.has(runId);
+      const view: ControlView =
+        attached && current.action
+          ? {
+              run_id: runId,
+              canonical_run_id: PREVIEW_CANONICAL_RUN,
+              action: current.action,
+              no_applicable_action: false,
+            }
+          : { run_id: runId, no_applicable_action: true };
+      return Promise.resolve(view as unknown as T);
+    }
+    case 'flow_recovery': {
+      const runId = args?.runId as string;
+      const current = previewRunLifecycle(runId);
+      const attached = attachedPreviewRuns.has(runId);
+      const view: RecoveryView = {
+        run_id: runId,
+        state: current.state,
+        cursor: current.cursor,
+        attached,
+        canonical_run_id: attached ? PREVIEW_CANONICAL_RUN : undefined,
+        pending_action: current.action,
+        inventory: 'observed',
+        sessions: [],
+        result: 'complete',
+      };
+      return Promise.resolve(view as unknown as T);
     }
     case 'conclude_flow': {
       const runId = args?.runId as string;

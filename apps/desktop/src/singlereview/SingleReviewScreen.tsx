@@ -2,8 +2,12 @@ import { useState } from 'react';
 import { Badge, Button, Card, Input, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
 import type { SingleReview } from './useSingleReview';
+import type { RunLifecycle } from './useRunLifecycle';
 import type {
+  FlowState,
+  InventoryOutcome,
   PhaseStatus,
+  RecoveryResult,
   ReviewCycleView,
   ReviewPhase,
   ReviewPhaseView,
@@ -133,13 +137,160 @@ export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
   );
 }
 
+function flowStatePresentation(state: FlowState): { status: Status; label: string } {
+  switch (state) {
+    case 'running':
+      return { status: 'active', label: 'running' };
+    case 'paused':
+      return { status: 'waiting', label: 'paused' };
+    case 'stopped':
+      return { status: 'offline', label: 'stopped' };
+    default:
+      return { status: 'idle', label: 'idle' };
+  }
+}
+
+function recoveryPresentation(result: RecoveryResult): { status: Status; label: string } {
+  switch (result) {
+    case 'complete':
+      return { status: 'verified', label: 'recovery complete' };
+    case 'incomplete':
+      return { status: 'waiting', label: 'recovery incomplete' };
+    default:
+      return { status: 'offline', label: 'recovery unverifiable' };
+  }
+}
+
+const INVENTORY_LABEL: Record<InventoryOutcome, string> = {
+  observed: 'sessions observed live',
+  served_from_cache: 'sessions from cache · host unreachable',
+  no_transport: 'no inventory transport',
+};
+
+// The lifecycle and recovery card. Pause, Resume and Cancel are published as
+// durable, versioned intents and reconciled; the card reports the observed
+// state and never claims it stopped the run's coordinator. Cancel asks for an
+// inline confirmation because it is terminal.
+function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLifecycle }) {
+  const { recovery, control, loadError, actionError, busy, reload, pause, resume, cancel } =
+    lifecycle;
+  const [confirming, setConfirming] = useState(false);
+  const [reason, setReason] = useState('');
+
+  const state = recovery?.state ?? 'idle';
+  const sp = flowStatePresentation(state);
+
+  return (
+    <Card>
+      <div className={styles.phaseHead}>
+        <h3 className={styles.subheading}>Lifecycle &amp; recovery</h3>
+        <StatusIndicator status={sp.status} label={sp.label} />
+      </div>
+      <p className={styles.help}>
+        Pause, Resume and Cancel are published as durable, versioned intents and
+        reconciled. The run’s coordinator honors them on its next unit; this view
+        reports the observed state, it does not stop the coordinator itself.
+      </p>
+
+      {loadError && (
+        <p role="alert" className={styles.error}>
+          {loadError}
+        </p>
+      )}
+
+      {recovery && (
+        <>
+          {(() => {
+            const rp = recoveryPresentation(recovery.result);
+            return <StatusIndicator status={rp.status} label={rp.label} />;
+          })()}
+          <p className={styles.help}>
+            {INVENTORY_LABEL[recovery.inventory]} · {recovery.sessions.length} session
+            {recovery.sessions.length === 1 ? '' : 's'} · version {recovery.cursor}.
+            {recovery.resume_condition ? ` ${recovery.resume_condition}.` : ''}
+          </p>
+          {control && !control.no_applicable_action && control.action && (
+            <p className={styles.help}>
+              Published action: <span className={styles.mono}>{control.action.command}</span> ·{' '}
+              {control.action.status} · applicable at version {control.action.applicable_at_cursor}.
+            </p>
+          )}
+
+          <div className={styles.attachRow}>
+            <Button
+              variant="default"
+              disabled={state !== 'running'}
+              loading={busy}
+              onClick={() => void pause()}
+            >
+              Pause
+            </Button>
+            <Button
+              variant="default"
+              disabled={state !== 'paused'}
+              loading={busy}
+              onClick={() => void resume()}
+            >
+              Resume
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={state === 'stopped' || confirming}
+              onClick={() => setConfirming(true)}
+            >
+              Cancel…
+            </Button>
+            <Button variant="default" onClick={() => void reload()} loading={busy}>
+              Refresh
+            </Button>
+          </div>
+
+          {confirming && (
+            <div className={styles.attachRow}>
+              <Input
+                aria-label="Cancellation reason"
+                placeholder="Reason (optional)"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+              />
+              <Button
+                variant="primary"
+                loading={busy}
+                onClick={() => {
+                  const r = reason.trim();
+                  setConfirming(false);
+                  setReason('');
+                  void cancel(r === '' ? undefined : r);
+                }}
+              >
+                Confirm cancel
+              </Button>
+              <Button variant="ghost" onClick={() => setConfirming(false)}>
+                Keep running
+              </Button>
+            </div>
+          )}
+
+          {actionError && (
+            <p role="alert" className={styles.error}>
+              {actionError}
+            </p>
+          )}
+        </>
+      )}
+      {!recovery && !loadError && <p className={styles.help}>Loading recovery for {runId}…</p>}
+    </Card>
+  );
+}
+
 export interface SingleReviewScreenProps {
   runId: string;
   review: SingleReview;
+  lifecycle?: RunLifecycle;
   onClose?: () => void;
 }
 
-export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScreenProps) {
+export function SingleReviewScreen({ runId, review, lifecycle, onClose }: SingleReviewScreenProps) {
   const { cycle, loadError, actionError, busy, reload, attach, conclude } = review;
   const [directory, setDirectory] = useState('');
 
@@ -168,6 +319,8 @@ export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScree
           {loadError}
         </p>
       )}
+
+      {lifecycle && <LifecycleCard runId={runId} lifecycle={lifecycle} />}
 
       {cycle && !cycle.supported && (
         <Card>
