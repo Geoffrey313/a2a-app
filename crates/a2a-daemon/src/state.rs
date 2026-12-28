@@ -1495,16 +1495,15 @@ impl AppState {
         if self.committed_flow(run_id).is_none() {
             return Err(LifecycleError::UnknownRun);
         }
-        // Resume is opposable to the same recovery verdict the view reports
-        // (D3), not a weaker predicate: for a run attached to a coordinator,
-        // refuse unless recovery is Complete for this run. The verdict must also
-        // apply to the version this mutation commits: the recovery read happens
-        // before the engine lock (it reads the inventory asynchronously), so its
-        // cursor is tied to `expected_version` here, and the lock below refuses
-        // if the engine has since moved (Stale). A locally-driven (unattached)
-        // run has no coordinator to reconcile with, so the local engine
-        // transition alone governs it.
-        if command == ControlCommand::Resume && self.inner.reviews.attachment(run_id).is_some() {
+        // Resume on the run-scoped route is opposable to the same recovery
+        // verdict the view reports (D1 step 4 / D3), not a weaker predicate:
+        // refuse unless recovery is Complete for this version. This gate applies
+        // to EVERY run-scoped Resume, attached or not: an unattached run yields
+        // an Unverifiable recovery, so this route refuses it rather than resuming
+        // on an unverified state. Local resume keeps its own contract through the
+        // historical `POST /api/v1/commands` path (D6), which this gate does not
+        // touch.
+        if command == ControlCommand::Resume {
             // D1 validates the version BEFORE the reconciliation precondition: a
             // command carrying a stale version surfaces as `stale` with the
             // current version (which makes the card refresh its context) in every
@@ -1788,6 +1787,14 @@ impl AppState {
             match current_branch(worktree_path, timeout) {
                 Some(active) if active == branch => {}
                 _ => return GitEvidence::Divergent,
+            }
+            // The pinned base must be contained in the run's OWN working branch,
+            // not only in the source base branch: a working branch whose history
+            // does not descend from the base is divergent (D3/T3).
+            match is_ancestor(repo, base, branch, timeout) {
+                Ok(true) => {}
+                Ok(false) => return GitEvidence::Divergent,
+                Err(_) => return GitEvidence::Unverifiable,
             }
         }
         GitEvidence::Concordant
@@ -4562,13 +4569,15 @@ mod review_tests {
             Err(LifecycleError::UnknownSession)
         ));
 
-        // Resume is allowed for a locally-driven (unattached) run, which has
-        // nothing external to reconcile; it returns to Running.
-        let resumed = app
-            .apply_lifecycle(session, &run_id, ControlCommand::Resume, v1 + 1, None)
-            .await
-            .expect("resume accepted");
-        assert_eq!(resumed.state, FlowState::Running);
+        // The run-scoped Resume route requires a verified recovery (D1/D3). An
+        // unattached, app-launched run yields an Unverifiable recovery, so this
+        // route refuses it rather than resuming on an unverified state; local
+        // resume uses POST /commands (D6). The run stays Paused.
+        assert!(matches!(
+            app.apply_lifecycle(session, &run_id, ControlCommand::Resume, v1 + 1, None)
+                .await,
+            Err(LifecycleError::ReconciliationIncomplete)
+        ));
 
         // Cancel carries its reason and is terminal; a later command is refused.
         let cancelled = app
@@ -4576,14 +4585,14 @@ mod review_tests {
                 session,
                 &run_id,
                 ControlCommand::Cancel,
-                resumed.cursor,
+                v1 + 1,
                 Some("operator stopped".into()),
             )
             .await
             .expect("cancel accepted");
         assert_eq!(cancelled.state, FlowState::Stopped);
         let stop_event = app
-            .events_since(resumed.cursor, 1)
+            .events_since(v1 + 1, 1)
             .unwrap()
             .into_iter()
             .next()
@@ -5322,6 +5331,63 @@ mod review_tests {
 
         let err = resume.await.unwrap().expect_err("stale resume refused");
         assert!(matches!(err, LifecycleError::Stale { .. }));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The pinned base must be contained in the run's OWN working branch, not
+    // only in the source base branch: a working branch with an independent
+    // history does not settle recovery (C015-01 i8).
+    #[tokio::test]
+    async fn recovery_requires_the_base_in_the_working_branch() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        // A working branch whose history does not descend from the pinned base.
+        let repo_arg = repo.to_string_lossy().into_owned();
+        std::process::Command::new("git")
+            .args(["-C", &repo_arg, "checkout", "--orphan", "feature/indep"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", &repo_arg, "commit", "--allow-empty", "-m", "indep"])
+            .output()
+            .unwrap();
+        rewrite_canonical_branch(&dir, "feature/indep");
+        let view = app.recovery_view(&run_id).await.unwrap();
+        assert_eq!(view.result, RecoveryResult::Incomplete);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The run-scoped Resume route refuses a run whose recovery is Unverifiable,
+    // even for an app-launched run after a restart (no attachment): the route
+    // consumes a Complete recovery for this version, never resumes on an
+    // unverified state (C015-01 i8, D1 step 4 / D3). Local resume uses /commands.
+    #[tokio::test]
+    async fn run_scoped_resume_refuses_an_unverifiable_recovery() {
+        let (app, run_id, _body, base, repo) = launched_reachable().await;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        app.apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        drop(app);
+
+        // Restart over the same durable state: the run replays Paused, but it has
+        // no attachment, so its recovery is Unverifiable.
+        let s2 = super::test_support::build_over_reachable(&base.join("state"), &repo);
+        let view = s2.app.recovery_view(&run_id).await.unwrap();
+        assert_eq!(view.state, FlowState::Paused);
+        assert_eq!(view.result, RecoveryResult::Unverifiable);
+        // The run-scoped Resume route refuses it at the restored version.
+        let session2 = session_of(&s2.app);
+        let cursor2 = s2.app.state_view().cursor;
+        let err = s2
+            .app
+            .apply_lifecycle(session2, &run_id, ControlCommand::Resume, cursor2, None)
+            .await
+            .expect_err("resume refused on unverifiable recovery");
+        assert!(matches!(err, LifecycleError::ReconciliationIncomplete));
         std::fs::remove_dir_all(&base).ok();
     }
 
