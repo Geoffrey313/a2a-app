@@ -1208,14 +1208,14 @@ impl CanonicalRun {
                     let commit_ref = verify_commit.as_ref().map(|(r, c)| (*r, c.as_str()));
                     for role in &expected {
                         if let Some(child) = journal.children.get(role) {
-                            if let Some(leaf) = self
-                                .leaf_report(role, outer_id, outer_kind, dir, child, commit_ref)?
+                            if let Some(leaf) =
+                                self.leaf_report(role, outer, outer_kind, dir, child, commit_ref)?
                             {
                                 leaves.push(leaf);
                             }
                         }
                     }
-                    arbitration = self.arbitration_facts(&journal, outer_id, outer_kind, dir)?;
+                    arbitration = self.arbitration_facts(&journal, outer, outer_kind, dir)?;
                 }
             }
         }
@@ -1245,13 +1245,13 @@ impl CanonicalRun {
     fn leaf_report(
         &self,
         role: &str,
-        outer_id: &str,
+        outer: &Envelope,
         outer_kind: &str,
         dir: &str,
         child: &ReviewChild,
         commit: Option<(&Path, &str)>,
     ) -> Result<Option<LeafAuditReport>, CanonicalError> {
-        let chain = self.current_chain();
+        let outer_id = outer.event_id.as_deref().unwrap_or_default();
         let (Some(req), Some(resp)) = (child.request.as_ref(), child.response.as_ref()) else {
             return Ok(None);
         };
@@ -1261,15 +1261,14 @@ impl CanonicalRun {
         let arbitrator = self.arbitrator();
 
         // The child request: dispatched by the arbiter to this leaf, for this
-        // outer request and role, pinning the reviewed chain (and submission).
+        // outer request and role, over the exact immutable scope of the external
+        // request (requirements, plan, revision, iteration, base and commit).
         let request_ok = req.parent_request_id.as_deref() == Some(outer_id)
             && req.review_role.as_deref() == Some(role)
             && req.from.as_deref() == arbitrator
             && req.to.as_deref() == Some(name)
             && req.kind == outer_kind
-            && req.requirements_sha256.as_deref() == Some(chain.requirements_sha256.as_str())
-            && req.plan_sha256.as_deref() == Some(chain.plan_sha256.as_str())
-            && req.plan_revision == Some(chain.plan_revision)
+            && scope_matches(req, outer)
             && self.commit_fields_ok(req, commit);
         if !request_ok {
             return Ok(None);
@@ -1277,7 +1276,7 @@ impl CanonicalRun {
 
         // The child response: from this leaf to the arbiter, replying to its own
         // child request, carrying a leaf verdict of the round's phase, this outer
-        // id and role, and the same reviewed chain and submission.
+        // id and role, and the same immutable scope as the external request.
         let Some(verdict) = leaf_verdict(&resp.kind) else {
             return Ok(None);
         };
@@ -1289,9 +1288,7 @@ impl CanonicalRun {
             && resp.review_role.as_deref() == Some(role)
             && resp.event_id.is_some()
             && resp.event_id != req.event_id
-            && resp.requirements_sha256.as_deref() == Some(chain.requirements_sha256.as_str())
-            && resp.plan_sha256.as_deref() == Some(chain.plan_sha256.as_str())
-            && resp.plan_revision == Some(chain.plan_revision)
+            && scope_matches(resp, outer)
             && self.commit_fields_ok(resp, commit);
         if !response_ok {
             return Ok(None);
@@ -1377,10 +1374,11 @@ impl CanonicalRun {
     fn arbitration_facts(
         &self,
         journal: &ReviewJournal,
-        outer_id: &str,
+        outer: &Envelope,
         outer_kind: &str,
         dir: &str,
     ) -> Result<Option<ArbitrationFacts>, CanonicalError> {
+        let outer_id = outer.event_id.as_deref().unwrap_or_default();
         let Some(fr) = journal.final_response.as_ref() else {
             return Ok(None);
         };
@@ -1389,11 +1387,16 @@ impl CanonicalRun {
         };
         let arbitrator = self.arbitrator();
         let report_ref = format!("{dir}/arbitration.md");
+        // The outer verdict replies to the external request, of its phase, and
+        // carries the exact immutable scope of that request (requirements, plan,
+        // revision, iteration, base and commit), so the decision provably bears
+        // on the same submission that was reviewed.
         let outer_ok = verdict_matches_phase(&fr.kind, outer_kind)
             && fr.from.as_deref() == arbitrator
             && fr.to.as_deref() == self.implementer()
             && fr.in_reply_to.as_deref() == Some(outer_id)
-            && fr.artifact.as_deref() == Some(report_ref.as_str());
+            && fr.artifact.as_deref() == Some(report_ref.as_str())
+            && scope_matches(fr, outer);
         if !outer_ok {
             return Ok(None);
         }
@@ -1441,17 +1444,27 @@ impl CanonicalRun {
                     return Ok(None);
                 }
 
-                // A leaf is covered only when the arbitration body cites its
-                // recorded report digest, so coverage reflects the arbiter
-                // actually weighing that leaf's evidence, not the journal keys.
+                // A leaf is covered only when the arbitration body cites both the
+                // leaf's report file and its recorded digest, so a citation binds
+                // the reference to its evidence (not a bare digest, and not the
+                // journal keys). The file is matched by the role report's name as
+                // the arbiter actually writes it, a reference relative to the
+                // round directory.
                 let covered_roles = journal
                     .children
                     .iter()
                     .filter(|(_, c)| {
-                        c.response.is_some()
-                            && c.report_sha256
-                                .as_deref()
-                                .is_some_and(|s| !s.trim().is_empty() && body.contains(s))
+                        let digest_cited = c
+                            .report_sha256
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty() && body.contains(s));
+                        let file_cited = c
+                            .response
+                            .as_ref()
+                            .and_then(|r| r.artifact.as_deref())
+                            .map(report_file_name)
+                            .is_some_and(|name| !name.is_empty() && body.contains(name));
+                        digest_cited && file_cited
                     })
                     .map(|(role, _)| role.clone())
                     .collect();
@@ -1570,6 +1583,29 @@ fn verdict_matches_phase(kind: &str, outer_kind: &str) -> bool {
 /// non-authoritative fields are not compared, matching the documented tolerance
 /// for the historical journal. Used to tie a journal-recorded envelope to the
 /// exact event logged globally and to the envelope embedded in its report.
+/// Whether an envelope carries the same immutable review scope as the external
+/// request: the frozen requirements and plan digests and revision, and the
+/// submission's iteration, base and commit, under this run and user story. Leaf
+/// responses and the arbitral verdict are tied to the external request through
+/// this, so a report cannot be read under a scope the request did not set. Peer
+/// and correlation fields, which legitimately differ per message, are not here.
+fn scope_matches(e: &Envelope, outer: &Envelope) -> bool {
+    e.run_id == outer.run_id
+        && e.user_story == outer.user_story
+        && e.requirements_sha256 == outer.requirements_sha256
+        && e.plan_sha256 == outer.plan_sha256
+        && e.plan_revision == outer.plan_revision
+        && e.iteration == outer.iteration
+        && e.base_sha == outer.base_sha
+        && e.commit_sha == outer.commit_sha
+}
+
+/// The final path component of a report reference, the role report's name as the
+/// arbitration body cites it (a reference relative to the round directory).
+fn report_file_name(report_ref: &str) -> &str {
+    report_ref.rsplit('/').next().unwrap_or(report_ref)
+}
+
 fn authoritative_match(a: &Envelope, b: &Envelope) -> bool {
     a.event_id == b.event_id
         && a.kind == b.kind
@@ -1877,6 +1913,7 @@ mod tests {
         processed: bool,
         corrupt_a1_digest: bool,
         a1_bad_version: bool,
+        a1_divergent_scope: bool,
         omit_final_event: bool,
         arb_skip_a2_citation: bool,
     }
@@ -1892,6 +1929,7 @@ mod tests {
                 processed: true,
                 corrupt_a1_digest: false,
                 a1_bad_version: false,
+                a1_divergent_scope: false,
                 omit_final_event: false,
                 arb_skip_a2_citation: false,
             }
@@ -1992,12 +2030,18 @@ mod tests {
             };
             std::fs::write(dir.join("events.jsonl"), journal_lines).unwrap();
 
-            // Leaf a1. Its response may carry a mismatched plan digest to prove
-            // the reader refuses a leaf whose version fields do not match.
+            // Leaf a1. Its response may carry a mismatched plan digest or a
+            // user story that diverges from the external request, to prove the
+            // reader refuses a leaf whose scope does not match the external one.
             let a1_plan_sha = if self.a1_bad_version {
                 "wrong-plan-sha".to_string()
             } else {
                 plan_sha.clone()
+            };
+            let a1_user_story = if self.a1_divergent_scope {
+                "QSC-US-OTHER"
+            } else {
+                US
             };
             let (a1_resp, a1_sha) = self.write_leaf(
                 dir,
@@ -2009,6 +2053,7 @@ mod tests {
                 self.a1_kind,
                 &req_sha,
                 &a1_plan_sha,
+                a1_user_story,
             );
             let a1_stored = if self.corrupt_a1_digest {
                 "deadbeef".to_string()
@@ -2026,18 +2071,19 @@ mod tests {
                 self.a2_kind,
                 &req_sha,
                 &plan_sha,
+                US,
             );
 
-            // Arbitration. The body cites each leaf's recorded report digest, so
-            // the reader can establish the arbiter weighed that leaf's evidence.
-            // A knob omits the a2 citation to prove an uncited leaf is uncovered.
+            // Arbitration. The body cites each leaf's report file and its recorded
+            // digest, so a citation binds the reference to its evidence. A knob
+            // omits the a2 citation to prove an uncited leaf is uncovered.
             let a2_citation = if self.arb_skip_a2_citation {
                 String::new()
             } else {
-                format!("Leaf a2 report {a2_sha}\n")
+                format!("Leaf a2 report auditor-a2-codex.md sha256 {a2_sha}\n")
             };
             let arb_body = format!(
-                "# Arbitration\n\nLeaf a1 report {a1_stored}\n{a2_citation}\n```json\n{}\n```\n",
+                "# Arbitration\n\nLeaf a1 report auditor-a1-claude.md sha256 {a1_stored}\n{a2_citation}\n```json\n{}\n```\n",
                 serde_json::to_string_pretty(&final_env).unwrap()
             );
             std::fs::write(dir.join(round_dir).join("arbitration.md"), &arb_body).unwrap();
@@ -2073,13 +2119,14 @@ mod tests {
             kind: &str,
             req_sha: &str,
             plan_sha: &str,
+            user_story: &str,
         ) -> (Value, String) {
             let resp = json!({
                 "event_id": format!("evt-{role}-resp"), "type": kind,
                 "run_id": RUN, "from": name, "to": ARB,
                 "in_reply_to": format!("evt-{role}-req"),
                 "parent_request_id": outer_id, "review_role": role,
-                "user_story": US, "requirements_sha256": req_sha,
+                "user_story": user_story, "requirements_sha256": req_sha,
                 "plan_revision": 1, "plan_sha256": plan_sha,
                 "artifact": format!("{round_dir}/{file}"),
             });
@@ -2205,6 +2252,23 @@ mod tests {
         let round = &multi.rounds()[0];
         // The leaf whose response carries the wrong plan digest is refused, even
         // though its report re-hashes, so a mismatched version cannot slip in.
+        assert_eq!(round.leaves.len(), 1);
+        assert_eq!(round.leaves[0].role, "a2");
+        assert_eq!(round.status().code(), "collecting");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_leaf_whose_scope_diverges_from_the_external_request_is_dropped() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        // The a1 response carries a user story the external request did not set:
+        // its scope diverges from the external request, so it is refused.
+        fx.a1_divergent_scope = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
         assert_eq!(round.leaves.len(), 1);
         assert_eq!(round.leaves[0].role, "a2");
         assert_eq!(round.status().code(), "collecting");

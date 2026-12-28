@@ -3266,7 +3266,7 @@ mod review_tests {
         let (a2_child, a2_sha) = leaf("a2", A2, "auditor-a2-codex.md", "PLAN_CHANGES_REQUESTED");
 
         let arb_body = format!(
-            "# Arbitration\n\nLeaf a1 report {a1_sha}\nLeaf a2 report {a2_sha}\n\n```json\n{}\n```\n",
+            "# Arbitration\n\nLeaf a1 report auditor-a1-claude.md sha256 {a1_sha}\nLeaf a2 report auditor-a2-codex.md sha256 {a2_sha}\n\n```json\n{}\n```\n",
             serde_json::to_string_pretty(&final_env).unwrap()
         );
         std::fs::write(dir.join(round_dir).join("arbitration.md"), &arb_body).unwrap();

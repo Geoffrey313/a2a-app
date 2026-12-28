@@ -254,22 +254,25 @@ impl MultiAuditRound {
             .len()
     }
 
-    /// The processing state of the round.
+    /// The processing state of the round, derived from the same unmet conditions
+    /// the consolidation guard reports, so the status and the guard can never
+    /// disagree. `Processed` means every consolidation condition holds (a
+    /// confirmed, received and consolidated decision); `DecidedLocal` means the
+    /// only thing missing is the implementer having processed the outer verdict,
+    /// which keeps the reception of the external event distinct from the review's
+    /// probative consolidation; anything else substantive missing is `Collecting`.
     pub fn status(&self) -> RoundStatus {
         if self.journal_status.eq_ignore_ascii_case("blocked") {
             return RoundStatus::Blocked;
         }
-        let Some(arbitration) = self.arbitration.as_ref() else {
-            return RoundStatus::Collecting;
-        };
-        if !self.all_leaves_present() || !self.arbitration_covers_expected(arbitration) {
-            return RoundStatus::Collecting;
+        let blocks = self.consolidation_blocks();
+        if blocks.is_empty() {
+            return RoundStatus::Processed;
         }
-        if arbitration.processed && self.is_decided() {
-            RoundStatus::Processed
-        } else {
-            RoundStatus::DecidedLocal
+        if blocks == [MultiAuditBlock::ArbitrationNotProcessed] {
+            return RoundStatus::DecidedLocal;
         }
+        RoundStatus::Collecting
     }
 
     /// Whether the arbitration's covered roles include every expected role.
@@ -279,16 +282,14 @@ impl MultiAuditRound {
             .all(|role| arbitration.covered_roles.iter().any(|c| c == role))
     }
 
-    /// The consolidation guard: a round is a confirmed decision only with two or
+    /// Every unmet precondition for a confirmed, consolidated decision: two or
     /// more distinct independent auditors, every expected leaf reconciled, the
     /// journal in its decided final state, an arbitration covering every leaf,
-    /// and an outer verdict processed by the implementer. These are exactly the
-    /// conditions under which `status()` returns `Processed`, so the confirmed
-    /// status and the consolidation never disagree. Returns every unmet
-    /// precondition when it cannot.
-    pub fn consolidation(&self) -> Result<Consolidated, Vec<MultiAuditBlock>> {
+    /// and the outer verdict processed by the implementer. `status()` and
+    /// `consolidation()` both read this one list, so they share a single
+    /// confirmation decision.
+    fn consolidation_blocks(&self) -> Vec<MultiAuditBlock> {
         let mut blocks = Vec::new();
-
         if self.distinct_auditors() < 2 {
             blocks.push(MultiAuditBlock::InsufficientIndependentAuditors);
         }
@@ -309,7 +310,14 @@ impl MultiAuditRound {
                 }
             }
         }
+        blocks
+    }
 
+    /// The consolidation guard: `Ok` only when `consolidation_blocks` is empty,
+    /// the exact condition under which `status()` returns `Processed`. Returns
+    /// every unmet precondition otherwise.
+    pub fn consolidation(&self) -> Result<Consolidated, Vec<MultiAuditBlock>> {
+        let blocks = self.consolidation_blocks();
         if !blocks.is_empty() {
             return Err(blocks);
         }
@@ -416,6 +424,41 @@ mod tests {
     }
 
     #[test]
+    fn processed_status_holds_exactly_when_consolidation_succeeds() {
+        // The status and the guard share one confirmation decision: a round reads
+        // Processed if and only if it consolidates, across the decided/processed,
+        // decided-local, same-auditor and journal-collecting shapes.
+        let cases = [
+            (true, true, "DECIDED", vec!["a1", "a2"], true),
+            (true, false, "DECIDED", vec!["a1", "a2"], false),
+            (false, true, "DECIDED", vec!["a1", "a2"], false),
+            (true, true, "COLLECTING", vec!["a1", "a2"], false),
+            (true, true, "DECIDED", vec!["a1"], false),
+        ];
+        for (distinct, processed, journal, covers, expect_processed) in cases {
+            let (mut a1, mut a2) = (
+                leaf("a1", LeafVerdict::Approved),
+                leaf("a2", LeafVerdict::Approved),
+            );
+            if !distinct {
+                a1.auditor = "same".into();
+                a2.auditor = "same".into();
+            }
+            let r = round(
+                vec![a1, a2],
+                Some(arbitration(LeafVerdict::Approved, processed, &covers)),
+                journal,
+            );
+            assert_eq!(
+                r.status() == RoundStatus::Processed,
+                r.consolidation().is_ok(),
+                "status and guard disagree for {journal} distinct={distinct} processed={processed}"
+            );
+            assert_eq!(r.status() == RoundStatus::Processed, expect_processed);
+        }
+    }
+
+    #[test]
     fn same_verdict_type_with_different_findings_still_converges_by_type_but_keeps_both_reports() {
         // Verdict-type comparison is a coarse summary: two change requests
         // converge on type, yet both leaf reports stay present so the reader can
@@ -509,6 +552,10 @@ mod tests {
         );
         let err = r.consolidation().unwrap_err();
         assert!(err.contains(&MultiAuditBlock::InsufficientIndependentAuditors));
+        // The status shares the guard's decision: an unconsolidatable round is
+        // never presented as a confirmed decision.
+        assert_eq!(r.status(), RoundStatus::Collecting);
+        assert_ne!(r.status(), RoundStatus::Processed);
     }
 
     #[test]
@@ -533,7 +580,8 @@ mod tests {
     #[test]
     fn a_journal_not_in_its_decided_state_does_not_consolidate() {
         // Every leaf and a processed arbitration are present, but the journal is
-        // still collecting: the round is decided-local at most, never confirmed.
+        // still deciding: this is not merely the external verdict pending, so the
+        // round is still collecting, never confirmed.
         let r = round(
             vec![
                 leaf("a1", LeafVerdict::Approved),
@@ -542,7 +590,7 @@ mod tests {
             Some(arbitration(LeafVerdict::Approved, true, &["a1", "a2"])),
             "COLLECTING",
         );
-        assert_eq!(r.status(), RoundStatus::DecidedLocal);
+        assert_eq!(r.status(), RoundStatus::Collecting);
         let err = r.consolidation().unwrap_err();
         assert!(err.contains(&MultiAuditBlock::JournalNotDecided));
     }
