@@ -45,7 +45,7 @@ use crate::control_store::{
 use crate::dto::{
     AttachedSpec, CancellationView, ConcludeOutcome, ControlActionView, ControlView, EvidenceView,
     FlowLaunchRequest, FlowRunView, HostView, InventoryOutcome, LaunchOutcome, LifecycleActionView,
-    PreflightView, RecoveryResult, RecoveryView, ReviewCycleView, ReviewPhaseView,
+    PendingDemand, PreflightView, RecoveryResult, RecoveryView, ReviewCycleView, ReviewPhaseView,
     SessionHandshake, SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
@@ -1095,6 +1095,7 @@ impl AppState {
                 run_directory: root.to_string_lossy().into_owned(),
                 canonical_run_id,
                 outline_document_id: run.authorized_target().to_string(),
+                base_sha: run.state().git_base_sha().map(str::to_string),
                 attached_at_ms: now_ms(),
             })
             .map_err(persist_error)?;
@@ -1634,13 +1635,13 @@ impl AppState {
                 None => {
                     // An applicable action observed without a confirming receipt
                     // is left pending reconciliation (§3bis), so recovery does
-                    // not read it as honored.
-                    if action.status == ControlStatus::Accepted {
-                        let _ = self
-                            .inner
-                            .control
-                            .set_status(&action.action_id, ControlStatus::NeedsReconciliation);
-                    }
+                    // not read it as honored. The downgrade is conditional under
+                    // the store lock: a receipt that confirmed this action
+                    // concurrently is never overwritten by this stale snapshot.
+                    let _ = self
+                        .inner
+                        .control
+                        .mark_needs_reconciliation_if_accepted(&action.action_id, applicable_at);
                 }
             }
         }
@@ -1674,10 +1675,24 @@ impl AppState {
         let pending_event_id = run
             .as_ref()
             .and_then(|r| r.state().pending_event_id().map(str::to_string));
-        let git_present = run
-            .as_ref()
-            .map(|r| r.state().git_base_sha().is_some())
-            .unwrap_or(false);
+        // Correlate the pending demand to the journal (D3): a recorded pending
+        // request with no matching envelope does not settle recovery.
+        let pending_demand = match &run {
+            Some(r) if r.state().pending_event_id().is_none() => PendingDemand::None,
+            Some(r) if r.pending_is_correlated() => PendingDemand::Correlated,
+            Some(_) => PendingDemand::Uncorrelated,
+            None => PendingDemand::None,
+        };
+        // Git concordance: the canonical base recorded at attach must still match
+        // the run's current base. A base that diverged after attachment is not
+        // concordant; a legacy attachment with no recorded base cannot detect it.
+        let git_concordant = match (
+            attachment.as_ref().and_then(|a| a.base_sha.as_deref()),
+            run.as_ref().and_then(|r| r.state().git_base_sha()),
+        ) {
+            (Some(attached_base), Some(current_base)) => attached_base == current_base,
+            _ => true,
+        };
 
         let current = self.inner.control.current_for_run(app_run_id);
         let pending_action = current.as_ref().map(|a| ControlActionView {
@@ -1710,13 +1725,15 @@ impl AppState {
             None
         };
 
-        // The recovery verdict is the single result the Resume gate consumes.
-        // For an attached run it is Complete only when the identity revalidates,
-        // the live inventory of this call is not stale, the control action the
-        // run published has been honored by the coordinator (or there is
-        // legitimately none), and the recorded git context is present. A
-        // locally-driven run has no coordinator to reconcile with, so its
-        // lifecycle is governed by the local engine, not this verdict.
+        // The recovery verdict is the single result the Resume gate consumes
+        // (D3). For an attached run it is Complete only when the identity
+        // revalidates, this call observed a live inventory, the pending demand
+        // correlates (or is legitimately absent), the control action the run
+        // published has been honored by the coordinator (or there is none), and
+        // the canonical base still matches the attachment. A cached or absent
+        // inventory does not settle recovery: the call does not know the live
+        // sessions. A locally-driven run has no coordinator to reconcile with,
+        // so its lifecycle is governed by the local engine, not this verdict.
         let (result, resume_condition) = if attachment.is_none() {
             (
                 RecoveryResult::Unverifiable,
@@ -1731,15 +1748,18 @@ impl AppState {
                     "the attached run identity no longer matches; re-attach before resuming".into(),
                 ),
             )
-        } else if inventory == InventoryOutcome::ServedFromCache && !sessions.is_empty() {
-            // A stale inventory blocks resume only when the run has sessions to
-            // verify: the last observation of those sessions is cached, not
-            // live. A run with no sessions on an unreachable host has nothing to
-            // reconcile against, so staleness is not a blocker.
+        } else if inventory != InventoryOutcome::Observed {
+            let condition = if inventory == InventoryOutcome::ServedFromCache {
+                "the host is unreachable; the session inventory is stale, retry when it reconnects"
+            } else {
+                "no live session inventory is available to verify this run; retry when its host reconnects"
+            };
+            (RecoveryResult::Incomplete, Some(condition.into()))
+        } else if pending_demand == PendingDemand::Uncorrelated {
             (
                 RecoveryResult::Incomplete,
                 Some(
-                    "the host is unreachable; the session inventory is stale, retry when it reconnects"
+                    "a recorded pending request is not correlated in the run journal; reconcile before resuming"
                         .into(),
                 ),
             )
@@ -1754,11 +1774,11 @@ impl AppState {
                         .into(),
                 ),
             )
-        } else if !git_present {
+        } else if !git_concordant {
             (
                 RecoveryResult::Incomplete,
                 Some(
-                    "the run's recorded base commit is unavailable; verify the worktree before resuming"
+                    "the run's base commit diverged from the attachment; verify the worktree before resuming"
                         .into(),
                 ),
             )
@@ -1773,6 +1793,7 @@ impl AppState {
             attached,
             canonical_run_id: canonical,
             pending_event_id,
+            pending_demand,
             pending_action,
             cancellation,
             inventory,
@@ -2910,6 +2931,26 @@ pub mod test_support {
         repo: &Path,
         make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
     ) -> SeededLaunch {
+        build_over_seeded(dir, repo, make_store, Arc::new(OfflineHerdr))
+    }
+
+    /// As `build_over`, but with a reachable in-memory Herdr, so a recovery read
+    /// yields a live (`Observed`) inventory rather than a cached one.
+    pub fn build_over_reachable(dir: &Path, repo: &Path) -> SeededLaunch {
+        build_over_seeded(
+            dir,
+            repo,
+            |log| Arc::new(log),
+            Arc::new(crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new())),
+        )
+    }
+
+    fn build_over_seeded(
+        dir: &Path,
+        repo: &Path,
+        make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
+        herdr: Arc<dyn HerdrControl>,
+    ) -> SeededLaunch {
         let opened = FileEventLog::open(dir).unwrap();
         let engine = Engine::replay(&opened.events).unwrap();
         std::fs::create_dir_all(dir.join("projects")).unwrap();
@@ -3027,7 +3068,7 @@ pub mod test_support {
             TicketsStore::in_memory(),
             hosts,
             SessionsStore::in_memory(),
-            Arc::new(OfflineHerdr),
+            herdr,
             flows,
             reviews,
             control,
@@ -3061,11 +3102,23 @@ pub mod test_support {
         std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
         build_over(&dir, &repo)
     }
+
+    /// As `seeded`, but the host's Herdr is reachable, so a recovery read sees a
+    /// live inventory.
+    pub fn seeded_reachable() -> SeededLaunch {
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        build_over_reachable(&dir, &repo)
+    }
 }
 
 #[cfg(test)]
 mod review_tests {
-    use super::test_support::seeded;
+    use super::test_support::{seeded, seeded_reachable};
     use super::*;
     use crate::client;
     use std::collections::BTreeMap;
@@ -3132,6 +3185,9 @@ mod review_tests {
         /// different value models a receipt relative to another document, which
         /// does not describe this publication.
         receipt_document: Option<String>,
+        /// A pending request id to write into the canonical state, for recovery
+        /// correlation tests. `None` is the default (nothing pending).
+        pending_event_id: Option<String>,
     }
 
     impl Fixture {
@@ -3159,6 +3215,7 @@ mod review_tests {
                 receipt_parent: DOC.into(),
                 receipt_identity: true,
                 receipt_document: None,
+                pending_event_id: None,
             }
         }
 
@@ -3250,6 +3307,7 @@ mod review_tests {
                     "approved_commit": if self.include_code_approved { Some(self.commit_rev.clone()) } else { None },
                 },
                 "processed_event_ids": processed,
+                "pending_event_id": self.pending_event_id,
                 "outline_writeback": outline_writeback,
             });
             std::fs::write(
@@ -3420,10 +3478,68 @@ mod review_tests {
         (s.app, run_id, body, base, s.repo.clone())
     }
 
+    /// As `launched`, but on a host whose Herdr is reachable, so a recovery read
+    /// yields a live (`Observed`) inventory.
+    async fn launched_reachable() -> (AppState, String, String, PathBuf, PathBuf) {
+        let s = seeded_reachable();
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let outcome = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap();
+        let run_id = outcome.run.expect("launched").run_id;
+        let base = s.dir.parent().unwrap().to_path_buf();
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        (s.app, run_id, body, base, s.repo.clone())
+    }
+
     fn canon_dir(base: &Path) -> PathBuf {
         let dir = base.join(format!("canon-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Append a coordinator `held` acknowledgment to a canonical run's journal,
+    /// authored by the pinned coordinator, so a pause confirms on reconcile.
+    fn append_control_ack(dir: &Path, canonical: &str, action_id: &str, applicable_at: u64) {
+        use std::io::Write;
+        let line = serde_json::json!({
+            "type": "control_ack",
+            "run_id": canonical,
+            "action_id": action_id,
+            "applicable_at_cursor": applicable_at,
+            "decision": "held",
+            "from": IMPL,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    /// Rewrite a canonical run's recorded base commit, to model a base that
+    /// diverged from the one pinned at attach time.
+    fn rewrite_canonical_base(dir: &Path, new_base: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"]["base_sha"] = serde_json::Value::String(new_base.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
     }
 
     #[tokio::test]
@@ -4290,7 +4406,7 @@ mod review_tests {
     // has honored it under the verified identity.
     #[tokio::test]
     async fn resume_on_an_attached_run_consumes_the_recovery_verdict() {
-        let (app, run_id, body, base, repo) = launched().await;
+        let (app, run_id, body, base, repo) = launched_reachable().await;
         let dir = canon_dir(&base);
         Fixture::complete(&repo, &body).write(&dir, &repo);
         app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
@@ -4359,6 +4475,76 @@ mod review_tests {
             .expect("resume accepted after reconciliation");
         assert_eq!(resumed.state, FlowState::Running);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The recovery verdict refuses to settle on a cached inventory, a pending
+    // demand absent from the journal, or a canonical base that diverged after
+    // attachment (C015-01, D3), even once the control action is acknowledged.
+    #[tokio::test]
+    async fn recovery_refuses_to_settle_on_missing_or_divergent_evidence() {
+        // 1) A cached inventory (unreachable host) never settles recovery, even
+        //    with an empty session cache: the call does not know the live set.
+        {
+            let (app, run_id, body, base, repo) = launched().await; // offline Herdr
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let canonical = app
+                .inner
+                .reviews
+                .attachment(&run_id)
+                .unwrap()
+                .canonical_run_id;
+            let session = session_of(&app);
+            let cursor = app.state_view().cursor;
+            let paused = app
+                .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+                .await
+                .expect("pause accepted");
+            append_control_ack(
+                &dir,
+                &canonical,
+                &paused.action_id,
+                paused.applicable_at_cursor,
+            );
+            app.reconcile_control_receipts(&run_id);
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.inventory, InventoryOutcome::ServedFromCache);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) A recorded pending_event_id with no matching journal envelope does
+        //    not correlate, so recovery stays Incomplete on a live inventory.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-not-in-journal".into());
+            fixture.write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) A canonical base that diverges after attachment is not concordant,
+        //    so recovery stays Incomplete even with a live inventory.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_base(&dir, "0000000000000000000000000000000000000000");
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            assert!(view
+                .resume_condition
+                .as_deref()
+                .is_some_and(|c| c.contains("diverged")));
+            std::fs::remove_dir_all(&base).ok();
+        }
     }
 
     // A coordinator's acknowledgment confirms the action only under the

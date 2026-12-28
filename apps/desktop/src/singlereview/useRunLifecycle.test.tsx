@@ -34,6 +34,7 @@ function recovery(state: FlowState, cursor: number): RecoveryView {
     cursor,
     attached: true,
     canonical_run_id: 'canon-015',
+    pending_demand: 'none',
     inventory: 'observed',
     sessions: [],
     result: 'complete',
@@ -148,6 +149,48 @@ it('surfaces a typed refusal (stale version) as a described action error', async
   await waitFor(() => expect(pause).toBeEnabled());
   await userEvent.click(pause);
   expect(await screen.findByText(/stale:/)).toBeInTheDocument();
+});
+
+it('invalidates the stale context when the post-refusal refresh also fails', async () => {
+  let recoveryCalls = 0;
+  h.invoke.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case 'flow_cycle':
+        return Promise.resolve(unattachedCycle());
+      case 'open_session':
+        return Promise.resolve({ session_id: 's', protocol_version: 1, state: 'running', cursor: 1 });
+      case 'flow_recovery':
+        recoveryCalls += 1;
+        // The initial load succeeds; the refresh triggered by the refusal fails
+        // (the daemon is still unreachable after the restart).
+        return recoveryCalls === 1
+          ? Promise.resolve(recovery('running', 1))
+          : Promise.reject(new Error('daemon unreachable'));
+      case 'flow_control':
+        return Promise.resolve({ run_id: RUN, no_applicable_action: true });
+      case 'flow_lifecycle':
+        return Promise.reject({
+          kind: 'api',
+          code: 'unknown_session',
+          message: 'the session is not open',
+        });
+      default:
+        return Promise.reject(new Error(`unexpected ${cmd}`));
+    }
+  });
+
+  renderScreen();
+  const pause = await screen.findByRole('button', { name: 'Pause' });
+  await waitFor(() => expect(pause).toBeEnabled());
+
+  await userEvent.click(pause);
+  // The refusal surfaces, and because the refresh failed the stale context is
+  // dropped: the card shows the reload prompt and the controls are gone, so no
+  // stale cursor remains for a next command to submit at.
+  expect(await screen.findByText(/could not be refreshed/)).toBeInTheDocument();
+  await waitFor(() =>
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument(),
+  );
 });
 
 it('renews the daemon session after a restart before the next action, without replaying', async () => {

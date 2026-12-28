@@ -7,6 +7,7 @@ import type {
   ControlStatus,
   FlowState,
   InventoryOutcome,
+  PendingDemand,
   PhaseStatus,
   RecoveryResult,
   ReviewCycleView,
@@ -168,6 +169,14 @@ const INVENTORY_LABEL: Record<InventoryOutcome, string> = {
   no_transport: 'no inventory transport',
 };
 
+// How the run's pending demand correlates to its journal, a recovery proof the
+// card surfaces: an uncorrelated demand blocks resume until it is reconciled.
+const PENDING_DEMAND_LABEL: Record<PendingDemand, string> = {
+  none: 'none',
+  correlated: 'correlated',
+  uncorrelated: 'not correlated',
+};
+
 // How the coordinator's confirmation of a published action reads, kept distinct
 // from the daemon's own committed state: an accepted action is published but
 // not yet honored, a succeeded one has been acknowledged by the coordinator.
@@ -208,9 +217,10 @@ function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLife
       </div>
       <p className={styles.help}>
         Pause, Resume and Cancel are the daemon’s own committed, versioned
-        intents. The badge above is the daemon’s state, not proof the
-        coordinator acted: an attached run’s coordinator honors the intent on its
-        next unit, and that acknowledgment is shown separately below.
+        intents. The badge above is the daemon’s state. An attached run’s
+        coordinator honors an intent only by acknowledging it; until it does, the
+        action reads as awaiting confirmation below. This view never reports the
+        coordinator’s effect as done from the daemon state alone.
       </p>
 
       {loadError && (
@@ -225,11 +235,24 @@ function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLife
             const rp = recoveryPresentation(recovery.result);
             return <StatusIndicator status={rp.status} label={rp.label} />;
           })()}
-          <p className={styles.help}>
-            {INVENTORY_LABEL[recovery.inventory]} · {recovery.sessions.length} session
-            {recovery.sessions.length === 1 ? '' : 's'} · version {recovery.cursor}.
-            {recovery.resume_condition ? ` ${recovery.resume_condition}.` : ''}
-          </p>
+          {(() => {
+            // Classify the run's sessions so the card shows kept, absent and
+            // unverifiable counts, not just a total: a recovery read must show
+            // what the inventory actually knows about each session.
+            const kept = recovery.sessions.filter((s) =>
+              s.state === 'live' || s.state === 'idle' || s.state === 'working',
+            ).length;
+            const absent = recovery.sessions.filter((s) => s.state === 'exited').length;
+            const unverifiable = recovery.sessions.filter((s) => s.state === 'unavailable').length;
+            return (
+              <p className={styles.help}>
+                {INVENTORY_LABEL[recovery.inventory]} · sessions: {kept} kept, {absent} absent,{' '}
+                {unverifiable} unverifiable · pending request:{' '}
+                {PENDING_DEMAND_LABEL[recovery.pending_demand]} · version {recovery.cursor}.
+                {recovery.resume_condition ? ` ${recovery.resume_condition}.` : ''}
+              </p>
+            );
+          })()}
           {control && !control.no_applicable_action && control.action && (
             <p className={styles.help}>
               Daemon intent: <span className={styles.mono}>{control.action.command}</span> ·

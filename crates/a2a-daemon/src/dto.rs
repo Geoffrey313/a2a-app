@@ -96,6 +96,19 @@ pub enum InventoryOutcome {
     NoTransport,
 }
 
+/// How the run's pending demand correlates to its journal, a phase evidence the
+/// recovery verdict integrates. `None` is a legitimate "nothing pending";
+/// `Correlated` ties a recorded pending request to a journal envelope of this
+/// run; `Uncorrelated` is a recorded pending id with no matching envelope, which
+/// recovery must not read as settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingDemand {
+    None,
+    Correlated,
+    Uncorrelated,
+}
+
 /// Whether a run's recovery is settled enough to resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +154,8 @@ pub struct RecoveryView {
     /// waiting on one; absent is a legitimate "nothing pending" signal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_event_id: Option<String>,
+    /// How the pending demand correlates to the run journal (a recovery proof).
+    pub pending_demand: PendingDemand,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_action: Option<ControlActionView>,
     /// Present once the run is cancelled: the motive and the prior phase.

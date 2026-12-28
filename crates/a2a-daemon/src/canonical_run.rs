@@ -310,6 +310,23 @@ impl CanonicalRun {
         self.launcher.run_id.as_deref()
     }
 
+    /// Whether the run's pending demand correlates to its journal. When the run
+    /// records no `pending_event_id`, that is a legitimate "nothing pending" and
+    /// correlates. When it records one, it correlates only when the journal holds
+    /// an envelope with that event id that belongs to this run (its run id
+    /// matches, or is absent). A recorded pending id with no matching journal
+    /// envelope does not correlate, so recovery must not read it as settled
+    /// (A2A-US-015 D3).
+    pub fn pending_is_correlated(&self) -> bool {
+        match self.state.pending_event_id.as_deref() {
+            None => true,
+            Some(id) => self.events.iter().any(|e| {
+                e.event_id.as_deref() == Some(id)
+                    && e.run_id.as_deref().is_none_or(|r| Some(r) == self.run_id())
+            }),
+        }
+    }
+
     /// The agent that drives this run, pinned from the launcher. A lifecycle
     /// acknowledgment is honored only when its author is this coordinator, so a
     /// receipt with no author or a different author never confirms an action

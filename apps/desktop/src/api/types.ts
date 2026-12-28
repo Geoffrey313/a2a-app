@@ -587,6 +587,8 @@ export interface ControlView {
 export type InventoryOutcome = 'observed' | 'served_from_cache' | 'no_transport';
 // Whether a run's recovery is settled enough to resume.
 export type RecoveryResult = 'complete' | 'incomplete' | 'unverifiable';
+// How the run's pending demand correlates to its journal, a recovery proof.
+export type PendingDemand = 'none' | 'correlated' | 'uncorrelated';
 
 // The cancellation history restored from the journal: the operator's motive
 // and the phase the run held just before it stopped.
@@ -606,6 +608,7 @@ export interface RecoveryView {
   attached: boolean;
   canonical_run_id?: string;
   pending_event_id?: string;
+  pending_demand: PendingDemand;
   pending_action?: ControlActionView;
   cancellation?: CancellationView;
   inventory: InventoryOutcome;

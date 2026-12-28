@@ -115,13 +115,28 @@ export function useRunLifecycle(runId: string): RunLifecycle {
           session.current = null;
         }
         if (code && (SESSION_STALE_CODES.has(code) || VERSION_STALE_CODES.has(code))) {
-          const [nextRecovery, nextControl] = await Promise.all([
-            flowRecovery(runId),
-            flowControl(runId),
-          ]).catch(() => [null, null] as const);
+          // The context is stale: the current recovery view (its cursor above
+          // all) must not be reused. Invalidate it first, so a refresh that
+          // fails leaves no stale version a next action could submit at. Only a
+          // successful read restores a usable context. The mutation is never
+          // replayed automatically.
+          let refreshed: readonly [RecoveryView | null, ControlView | null] | null = null;
+          try {
+            refreshed = await Promise.all([flowRecovery(runId), flowControl(runId)]);
+          } catch {
+            refreshed = null;
+          }
           if (ticket !== token.current) return;
-          if (nextRecovery) setRecovery(nextRecovery);
-          if (nextControl) setControl(nextControl);
+          if (refreshed && refreshed[0]) {
+            setRecovery(refreshed[0]);
+            setControl(refreshed[1]);
+          } else {
+            setRecovery(null);
+            setControl(null);
+            setLoadError(
+              'The run context is stale and could not be refreshed. Reload before acting again.',
+            );
+          }
         }
       } finally {
         if (ticket === token.current) setBusy(false);

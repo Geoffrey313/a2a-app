@@ -311,6 +311,34 @@ impl ControlStore {
         Ok(true)
     }
 
+    /// Downgrade an action to `NeedsReconciliation`, but only when it is still
+    /// `Accepted` at the given committed version under the store lock. A receipt
+    /// that confirmed the action to `Succeeded` concurrently is never clobbered:
+    /// applicability is re-checked here, at write time, not from a stale
+    /// snapshot. Returns whether the record was downgraded.
+    pub fn mark_needs_reconciliation_if_accepted(
+        &self,
+        action_id: &str,
+        applicable_at_cursor: u64,
+    ) -> Result<bool, StoreError> {
+        let mut data = self.lock();
+        let mut candidate = data.clone();
+        let record = candidate
+            .actions
+            .iter_mut()
+            .find(|a| a.action_id == action_id)
+            .ok_or(StoreError::UnknownAction)?;
+        if record.status != ControlStatus::Accepted
+            || record.applicable_at_cursor != Some(applicable_at_cursor)
+        {
+            return Ok(false);
+        }
+        record.status = ControlStatus::NeedsReconciliation;
+        self.persist(&candidate).map_err(StoreError::Io)?;
+        *data = candidate;
+        Ok(true)
+    }
+
     /// Set a record's status (used by reconciliation, e.g. mark `Aborted`).
     pub fn set_status(&self, action_id: &str, status: ControlStatus) -> Result<(), StoreError> {
         let mut data = self.lock();
@@ -446,6 +474,37 @@ mod tests {
         let current = store.current_for_run("r1").unwrap();
         assert_eq!(current.action_id, "a2");
         assert_eq!(store.get("a1").unwrap().status, ControlStatus::Superseded);
+    }
+
+    #[test]
+    fn a_stale_downgrade_never_clobbers_a_concurrent_confirmation() {
+        let store = ControlStore::in_memory();
+        store
+            .put_pending(action("a1", "r1", ControlCommand::Pause, 1))
+            .unwrap();
+        store.set_committed("a1", 2).unwrap();
+        // A receipt confirms the action to Succeeded.
+        assert!(store
+            .set_ack("a1", AckDecision::Held, ControlStatus::Succeeded)
+            .unwrap());
+        // A reconcile pass that read the action as Accepted before the receipt
+        // tries to downgrade it: the conditional write refuses, Succeeded stands.
+        assert!(!store
+            .mark_needs_reconciliation_if_accepted("a1", 2)
+            .unwrap());
+        assert_eq!(store.get("a1").unwrap().status, ControlStatus::Succeeded);
+        // The downgrade does apply when the action is genuinely still Accepted.
+        store
+            .put_pending(action("a2", "r2", ControlCommand::Pause, 1))
+            .unwrap();
+        store.set_committed("a2", 2).unwrap();
+        assert!(store
+            .mark_needs_reconciliation_if_accepted("a2", 2)
+            .unwrap());
+        assert_eq!(
+            store.get("a2").unwrap().status,
+            ControlStatus::NeedsReconciliation
+        );
     }
 
     #[test]

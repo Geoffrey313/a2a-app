@@ -1273,6 +1273,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         cursor: current.cursor,
         attached,
         canonical_run_id: attached ? PREVIEW_CANONICAL_RUN : undefined,
+        pending_demand: 'none',
         pending_action: current.action,
         cancellation:
           current.state === 'stopped'
