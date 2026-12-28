@@ -299,10 +299,16 @@ describe('NewFlowScreen', () => {
     expect(launch).not.toHaveBeenCalled();
   });
 
-  it('seeds topology from the preference, a workflow overrides it, and an explicit choice reaches the request', async () => {
-    const user = userEvent.setup();
-    let dryRunRequest: { review_mode: string; decomposition: string } | null = null;
-    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+  // A catalog mock whose get_workflow detail and get_preferences are supplied by
+  // the test, capturing the dry-run request. Roles stay single (two roles) so a
+  // dry run is reachable without the multi four-role dance.
+  function catalogMock(opts: {
+    detail: unknown;
+    preferences?: unknown;
+    preferencesFail?: boolean;
+    onDryRun: (request: { review_mode: string; decomposition: string }) => void;
+  }) {
+    return (cmd: string, args?: Record<string, unknown>) => {
       switch (cmd) {
         case 'list_projects':
           return Promise.resolve([project]);
@@ -315,59 +321,121 @@ describe('NewFlowScreen', () => {
         case 'get_role_assignments':
           return Promise.resolve({ implementer: 'eng1' });
         case 'get_workflow':
-          // The workflow's topology is single/us.
-          return Promise.resolve(workflowDetail);
+          return Promise.resolve(opts.detail);
         case 'get_preferences':
-          // The preference default is multi/tickets.
-          return Promise.resolve({
-            appearance: 'system',
-            default_review_mode: 'multi',
-            default_decomposition: 'tickets',
-            notifications: { stopped_flow: true, review_requested: true },
-          });
+          return opts.preferencesFail
+            ? Promise.reject('preferences_unavailable')
+            : Promise.resolve(opts.preferences);
         case 'flow_dry_run': {
           const request = args?.request as { review_mode: string; decomposition: string };
-          dryRunRequest = { review_mode: request.review_mode, decomposition: request.decomposition };
+          opts.onDryRun({ review_mode: request.review_mode, decomposition: request.decomposition });
           return Promise.resolve(okVerdict());
         }
         default:
           return Promise.reject(`no handler for ${cmd}`);
       }
-    });
+    };
+  }
 
-    renderScreen();
-
+  async function dryRunSingleReview(user: ReturnType<typeof userEvent.setup>) {
     await user.selectOptions(await screen.findByLabelText('Project'), 'p1');
     await user.type(screen.getByLabelText('Specification source'), 'spec://demo');
     await user.click(screen.getByRole('button', { name: 'Next' }));
-
-    // On the Workflow step, before a workflow is chosen, the preference seeds
-    // the topology: multi and tickets.
-    const reviewMode = await screen.findByLabelText('Review mode');
-    await waitFor(() => expect((reviewMode as HTMLSelectElement).value).toBe('multi'));
-    expect((screen.getByLabelText('Decomposition') as HTMLSelectElement).value).toBe('tickets');
-
-    // Choosing a workflow overrides the preference with its own topology.
     await user.selectOptions(await screen.findByLabelText('Workflow template'), 'wf1');
     await screen.findByLabelText('Revision');
-    await waitFor(() =>
-      expect((screen.getByLabelText('Review mode') as HTMLSelectElement).value).toBe('single'),
-    );
-    expect((screen.getByLabelText('Decomposition') as HTMLSelectElement).value).toBe('us');
-
-    // An explicit choice wins over both, and travels to the prepared request.
-    await user.selectOptions(screen.getByLabelText('Review mode'), 'multi');
     await user.click(screen.getByRole('button', { name: 'Next' }));
-
-    // Multi review needs the four roles assigned before the step can be left.
-    for (const role of ['implementer', 'a1', 'a2', 'arbitrator']) {
-      await user.selectOptions(await screen.findByLabelText(role), 'eng1');
-    }
+    await user.selectOptions(await screen.findByLabelText('implementer'), 'eng1');
+    await user.selectOptions(screen.getByLabelText('auditor'), 'eng1');
     await user.selectOptions(screen.getByLabelText('Host'), 'h1');
     await user.click(screen.getByRole('button', { name: 'Next' }));
-
     await user.click(screen.getByRole('button', { name: 'Dry run' }));
-    await waitFor(() => expect(dryRunRequest).not.toBeNull());
-    expect(dryRunRequest).toEqual({ review_mode: 'multi', decomposition: 'us' });
+  }
+
+  it('keeps a preference the workflow permits even when the workflow default differs', async () => {
+    const user = userEvent.setup();
+    let request: { review_mode: string; decomposition: string } | null = null;
+    // The workflow defaults to us but permits tickets; the preference is tickets.
+    const detail = {
+      ...workflowDetail,
+      review_mode: 'single',
+      decomposition: 'us',
+      manifest: { parameters: { decomposition: { default: 'us', allowed: ['us', 'tickets'] } } },
+    };
+    h.invoke.mockImplementation(
+      catalogMock({
+        detail,
+        preferences: {
+          appearance: 'system',
+          default_review_mode: 'single',
+          default_decomposition: 'tickets',
+          notifications: { stopped_flow: true, review_requested: true },
+        },
+        onDryRun: (r) => {
+          request = r;
+        },
+      }),
+    );
+
+    renderScreen();
+    await dryRunSingleReview(user);
+
+    // The permitted preference, not the workflow default, reaches the request.
+    await waitFor(() => expect(request).not.toBeNull());
+    expect(request).toEqual({ review_mode: 'single', decomposition: 'tickets' });
+  });
+
+  it('falls back to the workflow default when the preference is incompatible', async () => {
+    const user = userEvent.setup();
+    let request: { review_mode: string; decomposition: string } | null = null;
+    // The workflow pins us (no allowed set), so the tickets preference is refused.
+    const detail = {
+      ...workflowDetail,
+      review_mode: 'single',
+      decomposition: 'us',
+      manifest: { parameters: {} },
+    };
+    h.invoke.mockImplementation(
+      catalogMock({
+        detail,
+        preferences: {
+          appearance: 'system',
+          default_review_mode: 'single',
+          default_decomposition: 'tickets',
+          notifications: { stopped_flow: true, review_requested: true },
+        },
+        onDryRun: (r) => {
+          request = r;
+        },
+      }),
+    );
+
+    renderScreen();
+    await dryRunSingleReview(user);
+
+    await waitFor(() => expect(request).not.toBeNull());
+    expect(request).toEqual({ review_mode: 'single', decomposition: 'us' });
+  });
+
+  it('loads the catalogs and launches when the preferences read fails on its own', async () => {
+    const user = userEvent.setup();
+    let request: { review_mode: string; decomposition: string } | null = null;
+    const detail = { ...workflowDetail, review_mode: 'single', decomposition: 'us', manifest: {} };
+    h.invoke.mockImplementation(
+      catalogMock({
+        detail,
+        preferencesFail: true,
+        onDryRun: (r) => {
+          request = r;
+        },
+      }),
+    );
+
+    renderScreen();
+    // The project catalog loads and the launch proceeds despite the failed
+    // preferences read; dryRunSingleReview selecting the project proves it.
+    await dryRunSingleReview(user);
+
+    await waitFor(() => expect(request).not.toBeNull());
+    expect(request).toEqual({ review_mode: 'single', decomposition: 'us' });
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Card, Select, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
 import { useTheme } from '../theme';
@@ -89,7 +89,12 @@ function download(name: string, value: unknown): void {
   URL.revokeObjectURL(url);
 }
 
-export function SettingsScreen() {
+export interface SettingsScreenProps {
+  /** Open the Setup section, for the import flow referenced from Storage. */
+  onOpenSetup?: () => void;
+}
+
+export function SettingsScreen({ onOpenSetup }: SettingsScreenProps = {}) {
   const { setMode } = useTheme();
   const [tab, setTab] = useState<Tab>('General');
   const [prefs, setPrefs] = useState<Preferences | null>(null);
@@ -150,31 +155,35 @@ export function SettingsScreen() {
         </div>
       </header>
 
-      <nav className={styles.tabs} aria-label="Settings sections">
-        {TABS.map((name) => (
-          <button
-            key={name}
-            type="button"
-            className={name === tab ? styles.tabCurrent : styles.tab}
-            aria-current={name === tab ? 'page' : undefined}
-            onClick={() => setTab(name)}
-          >
-            {name}
-          </button>
-        ))}
-      </nav>
+      <div className={styles.body}>
+        <nav className={styles.tabs} aria-label="Settings sections">
+          {TABS.map((name) => (
+            <button
+              key={name}
+              type="button"
+              className={name === tab ? styles.tabCurrent : styles.tab}
+              aria-current={name === tab ? 'page' : undefined}
+              onClick={() => setTab(name)}
+            >
+              {name}
+            </button>
+          ))}
+        </nav>
 
-      {error && (
-        <p role="alert" className={styles.error}>
-          {error}
-        </p>
-      )}
+        <div className={styles.content}>
+          {error && (
+            <p role="alert" className={styles.error}>
+              {error}
+            </p>
+          )}
 
-      {tab === 'General' && <GeneralTab prefs={prefs} busy={busy} onSave={save} />}
-      {tab === 'Defaults' && <DefaultsTab prefs={prefs} busy={busy} onSave={save} />}
-      {tab === 'Storage' && <StorageTab />}
-      {tab === 'Privacy' && <PrivacyTab />}
-      {tab === 'About' && <AboutTab />}
+          {tab === 'General' && <GeneralTab prefs={prefs} busy={busy} onSave={save} />}
+          {tab === 'Defaults' && <DefaultsTab prefs={prefs} busy={busy} onSave={save} />}
+          {tab === 'Storage' && <StorageTab onOpenSetup={onOpenSetup} />}
+          {tab === 'Privacy' && <PrivacyTab />}
+          {tab === 'About' && <AboutTab />}
+        </div>
+      </div>
     </section>
   );
 }
@@ -236,13 +245,25 @@ function NotificationsCard({ prefs, busy, onSave }: TabProps) {
   );
 }
 
+interface AttentionRead {
+  flows: FlowRunView[];
+  cycles: Record<string, ReviewCycleView | undefined>;
+}
+
 function AttentionSurface({ notifications }: { notifications: NotificationPreferences }) {
-  const [items, setItems] = useState<AttentionItem[]>([]);
+  const [read, setRead] = useState<AttentionRead | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Identifies the latest read, so a slower earlier response is discarded
+  // instead of overwriting a newer one.
+  const latest = useRef(0);
 
-  // Read on open and on manual refresh only; there is no polling loop.
+  // Read on open and on manual refresh only; there is no polling loop. The read
+  // does not depend on the preferences: toggling a category re-filters the same
+  // read rather than refetching.
   const refresh = useCallback(async () => {
+    const id = latest.current + 1;
+    latest.current = id;
     setError(null);
     try {
       const flows: FlowRunView[] = await listFlows();
@@ -257,16 +278,30 @@ function AttentionSurface({ notifications }: { notifications: NotificationPrefer
           }
         }),
       );
-      setItems(attentionItems(flows, cycles, notifications));
+      if (id !== latest.current) {
+        // A newer refresh superseded this one; drop this result.
+        return;
+      }
+      setRead({ flows, cycles });
       setLoaded(true);
     } catch (reason) {
+      if (id !== latest.current) {
+        return;
+      }
       setError(describeError(reason));
     }
-  }, [notifications]);
+  }, []);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Items derive from the latest read and the preferences in force, so a
+  // disabled category hides immediately and a superseded read never restores it.
+  const items = useMemo(
+    () => (read ? attentionItems(read.flows, read.cycles, notifications) : []),
+    [read, notifications],
+  );
 
   const label = (category: AttentionItem['category']): string =>
     category === 'stopped_flow' ? 'Stopped' : 'Changes requested';
@@ -333,7 +368,7 @@ function DefaultsTab({ prefs, busy, onSave }: TabProps) {
   );
 }
 
-function StorageTab() {
+function StorageTab({ onOpenSetup }: { onOpenSetup?: () => void }) {
   const [usage, setUsage] = useState<StorageUsage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -421,24 +456,47 @@ function StorageTab() {
           Import an existing installation from the Setup section, which previews it before any
           change.
         </p>
+        {onOpenSetup && (
+          <div className={styles.actions}>
+            <Button variant="default" onClick={onOpenSetup}>
+              Open Setup to import
+            </Button>
+          </div>
+        )}
       </Card>
     </div>
   );
 }
 
+type DaemonState = 'pending' | 'reachable' | 'unreachable';
+
 function PrivacyTab() {
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
-  const [reachable, setReachable] = useState(true);
+  const [daemon, setDaemon] = useState<DaemonState>('pending');
   const [error, setError] = useState<string | null>(null);
+  // Identifies the latest read, so a slow earlier response never resurrects a
+  // stale report over a newer verdict.
+  const latest = useRef(0);
 
   const load = useCallback(async () => {
+    const id = latest.current + 1;
+    latest.current = id;
     setError(null);
     try {
-      setReport(await getDiagnostics());
-      setReachable(true);
+      const next = await getDiagnostics();
+      if (id !== latest.current) {
+        return;
+      }
+      setReport(next);
+      setDaemon('reachable');
     } catch (reason) {
-      // The daemon did not answer: report the unreachable state distinctly.
-      setReachable(false);
+      if (id !== latest.current) {
+        return;
+      }
+      // The daemon did not answer: drop the previous report so no stale detail
+      // or export is offered, and report the unreachable state distinctly.
+      setReport(null);
+      setDaemon('unreachable');
       setError(describeError(reason));
     }
   }, []);
@@ -453,13 +511,19 @@ function PrivacyTab() {
         <h3 className={styles.subheading}>Diagnostics</h3>
         <div className={styles.actions}>
           <StatusIndicator
-            status={reachable ? 'verified' : 'error'}
-            label={reachable ? 'Daemon reachable' : 'Daemon unreachable'}
+            status={daemon === 'reachable' ? 'verified' : daemon === 'unreachable' ? 'error' : 'waiting'}
+            label={
+              daemon === 'reachable'
+                ? 'Daemon reachable'
+                : daemon === 'unreachable'
+                  ? 'Daemon unreachable'
+                  : 'Checking daemon…'
+            }
           />
           <Button variant="ghost" onClick={() => void load()}>
             Refresh
           </Button>
-          {report && (
+          {daemon === 'reachable' && report && (
             <Button
               variant="ghost"
               onClick={() => download('a2a-diagnostics.json', report)}
@@ -468,7 +532,7 @@ function PrivacyTab() {
             </Button>
           )}
         </div>
-        {!reachable && error && <p className={styles.muted}>{error}</p>}
+        {daemon === 'unreachable' && error && <p className={styles.muted}>{error}</p>}
         {report && (
           <>
             <dl className={styles.meta}>

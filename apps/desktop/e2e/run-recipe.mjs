@@ -489,6 +489,9 @@ function tauriStub(fixture) {
           return { ...prefs };
         }
         case 'get_diagnostics':
+          if (fixture.diagnosticsUnreachable) {
+            throw 'daemon_unreachable: the local daemon did not answer';
+          }
           return {
             reachable: true,
             app: 'A2A Studio',
@@ -1048,10 +1051,11 @@ async function main() {
       await context.close();
     }
 
-    // Settings parcours: the General tab loads the stored preferences and an
-    // appearance change applies live; the Privacy tab reports the daemon as
-    // reachable and shows host health and staleness as two distinct facts
-    // (CA-02); the Storage tab reports usage and reclaims space. Light and dark.
+    // Settings parcours: each theme is captured at the context's own resolved
+    // theme (the stored appearance is "system", so startup follows the OS
+    // scheme), so the light and dark captures genuinely differ. The Privacy tab
+    // reports the daemon as reachable and shows host health and staleness as two
+    // distinct facts (CA-02); the Storage tab reports usage and reclaims space.
     for (const colorScheme of ['light', 'dark']) {
       const context = await browser.newContext({
         viewport: { width: 1280, height: 860 },
@@ -1063,12 +1067,11 @@ async function main() {
       await page.getByRole('button', { name: 'Settings' }).click();
       await expectText(page.getByRole('heading', { name: 'Settings', level: 2 }), 'Settings');
 
-      // The appearance control reflects the stored preference and applies a
-      // change to the live theme.
+      // The capture must show the context's own theme, not a forced one: assert
+      // the rendered theme matches the scheme before the General capture.
+      await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
       const theme = page.getByLabel('Theme', { exact: true });
       await expect(theme).toBeEnabled();
-      await theme.selectOption('dark');
-      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
       await capture(page, `settings-general-${colorScheme}.png`);
 
       // Privacy: the daemon is reachable; the connected host and the offline,
@@ -1085,6 +1088,43 @@ async function main() {
       await page.getByRole('button', { name: 'Reclaim space' }).click();
       await expectText(page.getByRole('status'), 'Reclaimed');
       await capture(page, `settings-storage-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // Appearance change applies live: in a light context, selecting dark turns
+    // the rendered theme dark without a reload.
+    {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme: 'light',
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Settings' }).click();
+      const theme = page.getByLabel('Theme', { exact: true });
+      await expect(theme).toBeEnabled();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+      await theme.selectOption('dark');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await capture(page, 'settings-appearance-applied.png');
+      await context.close();
+    }
+
+    // Daemon-unreachable case from the plan: the Privacy tab reports the
+    // unreachable state distinctly, in both themes.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, { ...fixture, diagnosticsUnreachable: true });
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Settings' }).click();
+      await page.getByRole('button', { name: 'Privacy' }).click();
+      await expectText(page.getByText('Daemon unreachable'), 'Daemon unreachable');
+      await capture(page, `settings-diagnostic-unreachable-${colorScheme}.png`);
       await context.close();
     }
 

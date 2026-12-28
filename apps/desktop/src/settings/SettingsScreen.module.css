@@ -43,10 +43,31 @@
   font-size: 13px;
 }
 
+/* A vertical sub-navigation beside the section content, matching the reference
+   layout: the sections list on the left, the active section's compact rows on
+   the right. */
+.body {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+
 .tabs {
   display: flex;
+  flex-direction: column;
   gap: var(--space-1);
-  border-bottom: 1px solid var(--border);
+  flex: 0 0 180px;
+  border-right: 1px solid var(--border);
+  padding-right: var(--space-2);
+}
+
+.content {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 640px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
 }
 
 .tab,
@@ -54,17 +75,19 @@
   appearance: none;
   background: transparent;
   border: none;
-  border-bottom: 2px solid transparent;
+  border-left: 2px solid transparent;
+  text-align: left;
   padding: var(--space-2) var(--space-3);
   font: inherit;
   font-size: 13px;
   color: var(--muted);
   cursor: pointer;
+  border-radius: var(--radius-sm, 4px);
 }
 
 .tabCurrent {
   color: var(--text);
-  border-bottom-color: var(--accent);
+  border-left-color: var(--accent);
   font-weight: 600;
 }
 

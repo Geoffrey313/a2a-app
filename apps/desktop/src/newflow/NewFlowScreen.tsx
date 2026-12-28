@@ -17,6 +17,7 @@ import type {
   FlowLaunchRequest,
   HostView,
   LaunchOutcome,
+  Preferences,
   PreflightView,
   ReviewMode,
   WorkflowDetail,
@@ -39,6 +40,46 @@ function effectiveRoles(mode: ReviewMode): string[] {
   return mode === 'multi'
     ? ['implementer', 'a1', 'a2', 'arbitrator']
     : ['implementer', 'auditor'];
+}
+
+/**
+ * The values a workflow permits for a topology axis, or null when it declares no
+ * closed set. The daemon admits a value that equals the default or appears in
+ * the declared set; a parameter with no set admits only its default. This mirror
+ * lets the launch wizard keep a compatible preference instead of forcing the
+ * workflow default on every pick.
+ */
+function allowedValues(detail: WorkflowDetail, key: 'review_mode' | 'decomposition'): string[] | null {
+  const allowed = detail.manifest.parameters?.[key]?.allowed;
+  if (!Array.isArray(allowed)) {
+    return null;
+  }
+  return allowed.filter((v): v is string => typeof v === 'string');
+}
+
+/** Whether the workflow permits `value`: it is the default, or in the set. */
+function permits<T extends string>(value: T, wfDefault: T, allowed: string[] | null): boolean {
+  return value === wfDefault || (allowed !== null && allowed.includes(value));
+}
+
+/**
+ * Resolve one topology axis after a workflow is chosen: an explicit operator
+ * choice wins when permitted, else a compatible preference, else the workflow's
+ * own default. The result is always a value the workflow permits.
+ */
+function resolveTopology<T extends string>(
+  choice: T | null,
+  preference: T | null,
+  wfDefault: T,
+  allowed: string[] | null,
+): T {
+  if (choice !== null && permits(choice, wfDefault, allowed)) {
+    return choice;
+  }
+  if (preference !== null && permits(preference, wfDefault, allowed)) {
+    return preference;
+  }
+  return wfDefault;
 }
 
 function messageOf(reason: unknown, fallback: string): string {
@@ -72,10 +113,16 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
   const [revision, setRevision] = useState(0);
   const [reviewMode, setReviewMode] = useState<ReviewMode>('single');
   const [decomposition, setDecomposition] = useState<Decomposition>('us');
-  // Once a workflow is picked or the operator changes the topology, the stored
-  // preference no longer re-applies: workflow topology and an explicit choice
-  // both take precedence over the preference default.
-  const topologyTouched = useRef(false);
+  // The loaded preference defaults, once read. Preferences are optional: a read
+  // failure leaves this null and the existing defaults stand.
+  const prefs = useRef<Preferences | null>(null);
+  // An explicit operator choice on each axis, which outranks the preference and
+  // is preserved across a workflow choice whenever the workflow permits it.
+  const reviewChoice = useRef<ReviewMode | null>(null);
+  const decompChoice = useRef<Decomposition | null>(null);
+  // Set once a workflow has been chosen, so a late preference read does not
+  // re-seed the topology over the workflow's resolution.
+  const workflowPicked = useRef(false);
 
   // Step 3: roles, host, tracker, writeback.
   const [roles, setRoles] = useState<Record<string, string>>({});
@@ -91,15 +138,10 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
 
   useEffect(() => {
     let live = true;
-    Promise.all([
-      listFlowProjects(),
-      listWorkflows(),
-      listHosts(),
-      listEngines(),
-      getRoleAssignments(),
-      getPreferences(),
-    ])
-      .then(([p, w, h, e, assigned, prefs]) => {
+    // The catalogs are what a launch depends on; they load on their own so a
+    // failure to read the optional preferences never blocks them.
+    Promise.all([listFlowProjects(), listWorkflows(), listHosts(), listEngines(), getRoleAssignments()])
+      .then(([p, w, h, e, assigned]) => {
         if (!live) {
           return;
         }
@@ -108,19 +150,27 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
         setHosts(h);
         setEngines(e);
         setRoles((current) => ({ ...assigned, ...current }));
-        // Seed the topology from the preference default only while neither a
-        // workflow nor an explicit choice has set it, so a workflow or an
-        // explicit choice always wins over the preference. The catalogs and the
-        // preference resolve together, so no workflow can be chosen before this.
-        if (!topologyTouched.current) {
-          setReviewMode(prefs.default_review_mode);
-          setDecomposition(prefs.default_decomposition);
-        }
       })
       .catch((reason) => {
         if (live) {
           setError(messageOf(reason, 'The launch catalogs could not be loaded.'));
         }
+      });
+    // Preferences are a separate, non-blocking read. They seed the topology only
+    // while no workflow and no explicit choice have set it.
+    getPreferences()
+      .then((loaded) => {
+        if (!live) {
+          return;
+        }
+        prefs.current = loaded;
+        if (!workflowPicked.current && reviewChoice.current === null && decompChoice.current === null) {
+          setReviewMode(loaded.default_review_mode);
+          setDecomposition(loaded.default_decomposition);
+        }
+      })
+      .catch(() => {
+        // Preferences are optional; the existing defaults stand.
       });
     return () => {
       live = false;
@@ -142,12 +192,28 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
         }
         setDetail(d);
         setRevision(d.revision);
-        // A chosen workflow's topology takes precedence over the preference
-        // default, and marks the topology as set so the preference never
-        // re-applies over it.
-        topologyTouched.current = true;
-        setReviewMode(d.review_mode === 'multi' ? 'multi' : 'single');
-        setDecomposition(d.decomposition === 'tickets' ? 'tickets' : 'us');
+        workflowPicked.current = true;
+        // Resolve each axis against what the workflow permits: an explicit choice
+        // wins when the workflow allows it, otherwise a compatible preference
+        // stays effective, otherwise the workflow's own default applies.
+        const wfReview: ReviewMode = d.review_mode === 'multi' ? 'multi' : 'single';
+        const wfDecomp: Decomposition = d.decomposition === 'tickets' ? 'tickets' : 'us';
+        setReviewMode(
+          resolveTopology(
+            reviewChoice.current,
+            prefs.current?.default_review_mode ?? null,
+            wfReview,
+            allowedValues(d, 'review_mode'),
+          ),
+        );
+        setDecomposition(
+          resolveTopology(
+            decompChoice.current,
+            prefs.current?.default_decomposition ?? null,
+            wfDecomp,
+            allowedValues(d, 'decomposition'),
+          ),
+        );
       })
       .catch((reason) => {
         if (live) {
@@ -375,8 +441,9 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                 ]}
                 value={reviewMode}
                 onChange={(e) => {
-                  topologyTouched.current = true;
-                  setReviewMode(e.target.value as ReviewMode);
+                  const next = e.target.value as ReviewMode;
+                  reviewChoice.current = next;
+                  setReviewMode(next);
                 }}
               />
               <Select
@@ -387,8 +454,9 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                 ]}
                 value={decomposition}
                 onChange={(e) => {
-                  topologyTouched.current = true;
-                  setDecomposition(e.target.value as Decomposition);
+                  const next = e.target.value as Decomposition;
+                  decompChoice.current = next;
+                  setDecomposition(next);
                 }}
               />
             </div>

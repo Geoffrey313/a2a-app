@@ -236,19 +236,33 @@ fn backup_prefix(config_path: &Path) -> Option<String> {
         .map(|name| format!("{name}{MIGRATION_BACKUP_INFIX}"))
 }
 
+/// Whether `name` is the name of a migration backup of a configuration with the
+/// given prefix: the prefix followed by the unique identifier
+/// [`io::write_backup`] appends. Only the identifier family the migration
+/// produces is recognized, so a sibling that merely starts with the prefix, such
+/// as a manual copy, is not treated as a backup and never becomes a prune
+/// candidate or a kept rollback point.
+fn is_backup_family(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .map(|id| uuid::Uuid::parse_str(id).is_ok())
+        .unwrap_or(false)
+}
+
 /// Whether `entry` is a regular file (not a symbolic link) whose name marks it
 /// as a migration backup of a configuration with the given name prefix.
 ///
 /// The check is on the unfollowed entry (`symlink_metadata`), so a symbolic link
 /// placed under a backup name is rejected rather than followed, including a link
-/// that points back inside the workspace.
+/// that points back inside the workspace. The name must be the exact family the
+/// migration produces (prefix plus a parseable identifier), not merely the
+/// prefix.
 fn is_migration_backup(path: &Path, prefix: &str) -> bool {
-    let named = path
+    let is_family = path
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|name| name.starts_with(prefix))
+        .map(|name| is_backup_family(name, prefix))
         .unwrap_or(false);
-    if !named {
+    if !is_family {
         return false;
     }
     std::fs::symlink_metadata(path)
@@ -280,6 +294,31 @@ pub fn migration_backups(config_path: &Path) -> Result<Vec<PathBuf>, ConfigError
     Ok(found)
 }
 
+/// The migration backups of `config_path`, newest first by modification time.
+///
+/// An entry whose time cannot be read sorts oldest, so it is treated as a prune
+/// candidate rather than a retained rollback point.
+fn sorted_backups(config_path: &Path) -> Vec<PathBuf> {
+    let mut backups = migration_backups(config_path).unwrap_or_default();
+    backups.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+    backups
+}
+
+/// The migration backups a prune would reclaim, keeping the `retention` most
+/// recent as rollback points.
+///
+/// Read-only and lock-free, for an inventory that must match the authoritative
+/// prune: the same family, the same newest-first retention. The prune repeats
+/// the selection under the writer lock before removing anything, so the measured
+/// set and the removed set agree for a single backup, for several, and after a
+/// prune has already run.
+pub fn reclaimable_backups(config_path: &Path, retention: usize) -> Vec<PathBuf> {
+    sorted_backups(config_path)
+        .into_iter()
+        .skip(retention)
+        .collect()
+}
+
 /// Reclaim migration backups of `config_path`, keeping the `retention` most
 /// recent as rollback points.
 ///
@@ -299,15 +338,39 @@ pub fn prune_migration_backups(
     let Some(prefix) = backup_prefix(config_path) else {
         return Ok(PruneReport::default());
     };
+    let Some(dir) = config_path.parent() else {
+        return Ok(PruneReport::default());
+    };
     let _lock = io::FileLock::acquire(config_path)?;
-    let mut backups = migration_backups(config_path)?;
+
+    let mut report = PruneReport::default();
+    // Partition the prefix-matching siblings under the held lock. A confirmed
+    // family member (a regular file whose suffix is the migration identifier) is
+    // a candidate; anything else that merely shares the prefix (a symbolic link,
+    // a directory, a neighbour whose suffix is not the identifier) is uncertain
+    // and left in place, reported as skipped. This keeps a manual copy or a
+    // planted link out of both the removed and the kept rollback set.
+    let mut family = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        if is_migration_backup(&path, &prefix) {
+            family.push(path);
+        } else {
+            report.skipped.push(path);
+        }
+    }
     // Newest first by modification time, so the retained rollback points are the
     // most recent. An entry whose time cannot be read sorts oldest, so it is a
     // prune candidate rather than a kept one.
-    backups.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+    family.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
 
-    let mut report = PruneReport::default();
-    for (index, path) in backups.into_iter().enumerate() {
+    for (index, path) in family.into_iter().enumerate() {
         if index < retention {
             report.kept.push(path);
             continue;
@@ -587,27 +650,88 @@ mod tests {
         std::fs::write(&target, b"version: 1\n").unwrap();
         // The newest real backup is the rollback point to keep.
         let kept = make_backup(&target, b"v: real\n");
-        // An attacker-planted older link, named like a backup, points at a
-        // sensitive internal file. It must be refused, never followed and
-        // removed as if it were the backup it names.
+        // An attacker-planted older link, named exactly like a family backup (a
+        // real identifier), points at a sensitive internal file. It must be
+        // refused, never followed and removed as if it were the backup it names.
         let sensitive = dir.join("sensitive.txt");
         std::fs::write(&sensitive, b"keep me\n").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
-        let link = dir.join("config.yaml.before-migration-planted");
+        let link = dir.join(format!(
+            "config.yaml.before-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
         symlink(&sensitive, &link).unwrap();
 
         // The link is not a regular file, so it is never a reclaim candidate: it
-        // is neither kept, removed nor skipped, and is left exactly as placed.
+        // is left exactly as placed and reported as skipped, not removed.
         let report = prune_migration_backups(&target, 1).unwrap();
         assert!(report.kept.contains(&kept));
         assert!(!report.removed.contains(&link));
-        assert!(!report.skipped.contains(&link));
+        assert!(report.skipped.contains(&link));
         assert!(link.symlink_metadata().is_ok(), "the link was removed");
         assert_eq!(
             std::fs::read(&sensitive).unwrap(),
             b"keep me\n",
             "the link target was touched"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_leaves_a_neighbour_named_file_in_place() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        std::fs::write(&target, b"version: 1\n").unwrap();
+        // One genuine family backup, the sole rollback point.
+        let real = make_backup(&target, b"v: real\n");
+        // A regular file that only shares the backup prefix: a manual copy whose
+        // suffix is not the migration identifier. It is uncertain, so it is left
+        // in place and reported, never a prune candidate and never a rollback
+        // point that could displace the genuine backup.
+        let neighbour = dir.join("config.yaml.before-migration-manual-copy");
+        std::fs::write(&neighbour, b"not a real backup").unwrap();
+
+        let report = prune_migration_backups(&target, 1).unwrap();
+        assert_eq!(report.kept, vec![real.clone()]);
+        assert!(report.removed.is_empty());
+        assert!(report.skipped.contains(&neighbour));
+        assert!(neighbour.exists(), "the neighbour file was removed");
+        assert!(real.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_waits_for_the_configuration_writer_lock() {
+        use std::sync::mpsc;
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        std::fs::write(&target, b"version: 1\n").unwrap();
+        let older = make_backup(&target, b"v: a\n");
+        let newest = make_backup(&target, b"v: bb\n");
+        // Hold the same writer lock a migration takes. A prune must not proceed
+        // while the lock is held, so it cannot race a migration mid-publish.
+        let lock = io::FileLock::acquire(&target).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let target_thread = target.clone();
+        let handle = std::thread::spawn(move || {
+            let report = prune_migration_backups(&target_thread, 1).unwrap();
+            tx.send(()).unwrap();
+            report
+        });
+        // While the lock is held the prune is blocked: no completion arrives.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the prune ran while the writer lock was held"
+        );
+        // Releasing the lock lets the prune complete; it keeps the newest
+        // rollback and removes the older backup.
+        drop(lock);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let report = handle.join().unwrap();
+        assert_eq!(report.kept, vec![newest.clone()]);
+        assert!(report.removed.contains(&older));
         std::fs::remove_dir_all(&dir).ok();
     }
 

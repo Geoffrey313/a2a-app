@@ -193,7 +193,7 @@ export default function App() {
         {view === 'workflows' && <WorkflowsScreen />}
         {view === 'tickets' && <TicketsScreen />}
         {view === 'execution' && <ExecutionScreen />}
-        {view === 'settings' && <SettingsScreen />}
+        {view === 'settings' && <SettingsScreen onOpenSetup={() => setView('onboarding')} />}
         {view === 'projects' && (
           <>
             <ProjectsView

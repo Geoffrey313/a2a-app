@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// `active_bytes` is the total size of the daemon's durable state directory, the
 /// journal and the store documents that must not be touched. `reclaimable_bytes`
-/// and `reclaimable_count` describe the migration backups that a prune could
-/// remove beyond the retained rollback point.
+/// and `reclaimable_count` describe only the migration backups that a prune with
+/// the same retention would actually remove, so the inventory the operator sees
+/// matches what reclaiming frees: with a single backup kept as the rollback
+/// point, nothing is reclaimable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageUsage {
     pub active_bytes: u64,
@@ -23,18 +25,21 @@ pub struct StorageUsage {
     pub reclaimable_count: u64,
 }
 
-/// Measure the active state under `data_dir` and the reclaimable migration
-/// backups of `config_path`.
+/// Measure the active state under `data_dir` and the migration backups of
+/// `config_path` that a prune keeping `retention` rollback points would remove.
 ///
-/// Both measurements ignore symbolic links rather than following them, so a link
-/// planted in the tree never inflates the total or points the scan outside the
-/// workspace. A directory that cannot be read contributes nothing rather than
-/// failing the whole measurement, because this is an advisory inventory.
-pub fn usage(config_path: &Path, data_dir: &Path) -> StorageUsage {
+/// The reclaimable set is exactly [`crate::config::reclaimable_backups`], the
+/// same family and retention the prune uses, so the announced count and size
+/// never promise a reclaim the prune would not perform. Both measurements ignore
+/// symbolic links rather than following them, so a link planted in the tree
+/// never inflates the total or points the scan outside the workspace. A
+/// directory that cannot be read contributes nothing rather than failing the
+/// whole measurement, because this is an advisory inventory.
+pub fn usage(config_path: &Path, data_dir: &Path, retention: usize) -> StorageUsage {
     let active_bytes = dir_size(data_dir);
-    let backups = crate::config::migration_backups(config_path).unwrap_or_default();
+    let reclaimable = crate::config::reclaimable_backups(config_path, retention);
     let mut reclaimable_bytes = 0;
-    for backup in &backups {
+    for backup in &reclaimable {
         if let Ok(meta) = std::fs::symlink_metadata(backup) {
             reclaimable_bytes += meta.len();
         }
@@ -42,7 +47,7 @@ pub fn usage(config_path: &Path, data_dir: &Path) -> StorageUsage {
     StorageUsage {
         active_bytes,
         reclaimable_bytes,
-        reclaimable_count: backups.len() as u64,
+        reclaimable_count: reclaimable.len() as u64,
     }
 }
 
@@ -80,6 +85,20 @@ mod tests {
         dir
     }
 
+    /// A migration-backup sibling of `config` named with a real identifier and
+    /// holding `bytes`, with a short pause so modification times order siblings.
+    fn backup(config: &Path, bytes: &[u8]) -> PathBuf {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let name = format!(
+            "{}.before-migration-{}",
+            config.file_name().unwrap().to_str().unwrap(),
+            uuid::Uuid::new_v4()
+        );
+        let path = config.with_file_name(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     #[test]
     fn active_size_sums_regular_files_recursively() {
         let root = scratch();
@@ -90,7 +109,7 @@ mod tests {
         let config = root.join("config.yaml");
         std::fs::write(&config, b"version: 1\n").unwrap();
 
-        let usage = usage(&config, &data);
+        let usage = usage(&config, &data, 1);
         assert_eq!(usage.active_bytes, 8);
         assert_eq!(usage.reclaimable_bytes, 0);
         assert_eq!(usage.reclaimable_count, 0);
@@ -98,23 +117,30 @@ mod tests {
     }
 
     #[test]
-    fn reclaimable_counts_migration_backups_only() {
+    fn reclaimable_is_the_family_beyond_retention_only() {
         let root = scratch();
         let data = root.join("daemon-state");
         std::fs::create_dir_all(&data).unwrap();
         let config = root.join("config.yaml");
         std::fs::write(&config, b"version: 1\n").unwrap();
-        // Two migration backups and one unrelated sibling.
-        crate::config::migration_backups(&config).unwrap();
-        let b1 = root.join("config.yaml.before-migration-aaa");
-        let b2 = root.join("config.yaml.before-migration-bbb");
-        std::fs::write(&b1, b"1234").unwrap();
-        std::fs::write(&b2, b"12").unwrap();
+        // One unrelated sibling and a neighbour sharing only the prefix are never
+        // counted; only genuine family backups are.
         std::fs::write(root.join("unrelated.txt"), b"xxxxxx").unwrap();
+        std::fs::write(root.join("config.yaml.before-migration-copy"), b"zzzz").unwrap();
 
-        let usage = usage(&config, &data);
-        assert_eq!(usage.reclaimable_count, 2);
-        assert_eq!(usage.reclaimable_bytes, 6);
+        // A single backup is the retained rollback point, so nothing is
+        // reclaimable even though a backup exists.
+        let _oldest = backup(&config, b"1234");
+        let one = usage(&config, &data, 1);
+        assert_eq!(one.reclaimable_count, 0);
+        assert_eq!(one.reclaimable_bytes, 0);
+
+        // A second, newer backup makes the older one reclaimable: its bytes, not
+        // the retained newest's, are announced.
+        let _newest = backup(&config, b"12");
+        let two = usage(&config, &data, 1);
+        assert_eq!(two.reclaimable_count, 1);
+        assert_eq!(two.reclaimable_bytes, 4);
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -132,7 +158,7 @@ mod tests {
         std::fs::write(&config, b"version: 1\n").unwrap();
 
         // Only the real file counts; the link's 10-byte target is not followed.
-        let usage = usage(&config, &data);
+        let usage = usage(&config, &data, 1);
         assert_eq!(usage.active_bytes, 4);
         std::fs::remove_dir_all(&root).ok();
     }

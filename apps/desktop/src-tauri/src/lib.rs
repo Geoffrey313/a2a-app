@@ -284,7 +284,10 @@ fn select_workspace_target(
     }
     let (config_path, data_dir, approved_state_dir) = match mode {
         SelectionMode::Create => {
-            let config_path = root.join(".a2a").join("config.yaml");
+            // Confine the derived configuration path to the root at this step,
+            // like the import branch, so a later native access resolves a path
+            // already checked against the workspace rather than a bare join.
+            let config_path = auth.authorize_path(&root.join(".a2a").join("config.yaml"))?;
             (config_path, onboarding::derived_data_dir(&root), None)
         }
         SelectionMode::Import => {
@@ -404,10 +407,16 @@ fn get_storage_overview(
     state: State<'_, DesktopState>,
 ) -> Result<StorageUsage, OnboardingIpcError> {
     let selection = current_selection(&state)?;
-    let _auth = authorize(&selection)?;
+    let auth = authorize(&selection)?;
+    // Resolve and confine the paths actually read, at the access boundary, like
+    // the onboarding commands. A config or state path that resolves outside the
+    // authorized workspace is refused here rather than measured.
+    let config_path = auth.authorize_path(&selection.config_path)?;
+    let data_dir = auth.authorize_path(&selection.data_dir)?;
     Ok(a2a_core::storage::usage(
-        &selection.config_path,
-        &selection.data_dir,
+        &config_path,
+        &data_dir,
+        BACKUP_RETENTION,
     ))
 }
 
@@ -420,12 +429,14 @@ fn get_storage_overview(
 #[tauri::command]
 fn reclaim_storage(state: State<'_, DesktopState>) -> Result<StorageReclaim, OnboardingIpcError> {
     let selection = current_selection(&state)?;
-    let _auth = authorize(&selection)?;
-    let report =
-        a2a_core::config::prune_migration_backups(&selection.config_path, BACKUP_RETENTION)
-            .map_err(|e| OnboardingIpcError::Config {
-                message: e.to_string(),
-            })?;
+    let auth = authorize(&selection)?;
+    // Confine the configuration path at the access boundary before the prune
+    // opens it; a path outside the authorized workspace is refused here.
+    let config_path = auth.authorize_path(&selection.config_path)?;
+    let report = a2a_core::config::prune_migration_backups(&config_path, BACKUP_RETENTION)
+        .map_err(|e| OnboardingIpcError::Config {
+            message: e.to_string(),
+        })?;
     Ok(StorageReclaim {
         removed: report.removed.len(),
         kept: report.kept.len(),
@@ -2722,22 +2733,47 @@ states:
         .unwrap();
         let config_path = outcome.config_path;
 
-        // Plant two migration backups next to the configuration, the older one
-        // first so modification times order them.
-        let older = config_path.with_file_name("config.yaml.before-migration-old");
-        std::fs::write(&older, b"old-backup").unwrap();
-        std::thread::sleep(Duration::from_millis(10));
-        let newer = config_path.with_file_name("config.yaml.before-migration-new");
-        std::fs::write(&newer, b"new").unwrap();
+        // A sibling that only shares the backup prefix is not a family member:
+        // it must never be counted or removed.
+        let neighbour = config_path.with_file_name("config.yaml.before-migration-manual");
+        std::fs::write(&neighbour, b"manual-copy").unwrap();
 
-        // The overview sees the two reclaimable backups.
+        // Plant a single genuine migration backup (a real identifier). As the
+        // sole rollback point it is retained, so the overview announces nothing
+        // reclaimable, matching what a reclaim would free.
+        let backup_name = |bytes: &[u8]| {
+            let p = config_path.with_file_name(format!(
+                "config.yaml.before-migration-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let older = backup_name(b"old-backup");
+        let one: StorageUsage = serde_json::from_value(body_json(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            one.reclaimable_count, 0,
+            "a lone backup is the rollback point"
+        );
+        assert_eq!(one.reclaimable_bytes, 0);
+
+        // A second, newer backup makes the older one reclaimable.
+        std::thread::sleep(Duration::from_millis(10));
+        let newer = backup_name(b"new");
+
+        // The overview now sees exactly the one reclaimable backup.
         let usage: StorageUsage = serde_json::from_value(body_json(
             invoke(&webview, "get_storage_overview", json!({})).unwrap(),
         ))
         .unwrap();
-        assert_eq!(usage.reclaimable_count, 2);
+        assert_eq!(usage.reclaimable_count, 1);
+        assert_eq!(usage.reclaimable_bytes, b"old-backup".len() as u64);
 
-        // Reclaim keeps the newest rollback point and removes the older backup.
+        // Reclaim keeps the newest rollback point and removes the older backup,
+        // and leaves the neighbour untouched.
         let reclaim: StorageReclaim = serde_json::from_value(body_json(
             invoke(&webview, "reclaim_storage", json!({})).unwrap(),
         ))
@@ -2745,9 +2781,71 @@ states:
         assert_eq!(reclaim.removed, 1);
         assert_eq!(reclaim.kept, 1);
         assert_eq!(reclaim.freed_bytes, b"old-backup".len() as u64);
+        assert!(neighbour.exists(), "a neighbour-named file was removed");
         assert!(!older.exists());
+
+        // After the prune only the rollback point remains, so a reload announces
+        // nothing further reclaimable.
+        let after: StorageUsage = serde_json::from_value(body_json(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(after.reclaimable_count, 0);
         assert!(newer.exists(), "the rollback point is kept");
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn storage_ipc_refuses_a_selection_resolving_outside_the_workspace() {
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: DEFAULT_BASE.to_string(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        // A confirmed workspace root, with a selection whose configuration path
+        // resolves outside it. This is the state a later tampering would leave;
+        // the storage commands must refuse it at the access boundary rather than
+        // measure or prune a path beyond the workspace.
+        let root = std::env::temp_dir().join(format!("a2a-stg-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let outside =
+            std::env::temp_dir().join(format!("a2a-stg-out-elsewhere-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = outside.canonicalize().unwrap();
+        std::fs::write(outside.join("config.yaml"), b"version: 1\n").unwrap();
+
+        let state = app.state::<DesktopState>();
+        *state.confirmed.lock().unwrap() = Some(root.clone());
+        *state.selection.lock().unwrap() = Some(WorkspaceSelection {
+            root: root.clone(),
+            config_path: outside.join("config.yaml"),
+            data_dir: outside.clone(),
+            approved_state_dir: None,
+        });
+
+        assert_eq!(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap_err()["kind"],
+            "outside_workspace"
+        );
+        assert_eq!(
+            invoke(&webview, "reclaim_storage", json!({})).unwrap_err()["kind"],
+            "outside_workspace"
+        );
+        // Nothing outside the workspace was touched.
+        assert!(outside.join("config.yaml").exists());
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }
