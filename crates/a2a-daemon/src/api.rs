@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use a2a_core::agents::{EngineProfile, RoleAssignments};
 use a2a_core::hosts::{HostInput, HostPatch};
+use a2a_core::preferences::PreferencesPatch;
 use a2a_core::projects::{ProjectError, ProjectInput, ProjectPatch, WorktreeInput};
 use a2a_core::spec::{SpecError, DEFAULT_PREVIEW_BYTES, DEFAULT_PREVIEW_LINES};
 use a2a_core::templates::{self, TemplateBody, VersionedTemplate};
@@ -34,6 +35,7 @@ use crate::dto::{
     WorktreeRemoveRequest,
 };
 use crate::hosts_store::StoreError as HostStoreError;
+use crate::preferences_store::StoreError as PreferencesStoreError;
 use crate::skills_store::{RolesInput, SkillInput, StoreError as SkillStoreError};
 use crate::state::{AppState, ExecError, FlowError, ReviewError, SubmitError};
 use crate::templates_store::StoreError as TemplateStoreError;
@@ -64,6 +66,12 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/v1/session", post(post_session))
         .route("/api/v1/state", get(get_state))
+        .route(
+            "/api/v1/preferences",
+            get(get_preferences).put(put_preferences),
+        )
+        .route("/api/v1/diagnostics", get(get_diagnostics))
+        .route("/api/v1/export", get(get_export))
         .route("/api/v1/events/since", get(get_events_since))
         .route("/api/v1/events", get(get_events))
         .route("/api/v1/commands", post(post_commands))
@@ -138,6 +146,45 @@ async fn post_session(State(app): State<AppState>) -> Response {
 
 async fn get_state(State(app): State<AppState>) -> Response {
     (StatusCode::OK, Json(app.state_view())).into_response()
+}
+
+async fn get_preferences(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.preferences())).into_response()
+}
+
+async fn put_preferences(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<PreferencesPatch>, JsonRejection>,
+) -> Response {
+    if let Err(r) = require_session(&headers, &app) {
+        return r;
+    }
+    let patch = match json_or_error(body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match app.update_preferences(patch) {
+        Ok(prefs) => (StatusCode::OK, Json(prefs)).into_response(),
+        Err(PreferencesStoreError::Io(e)) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &e.to_string(),
+        ),
+    }
+}
+
+// The diagnostic and export projections carry only generated identities, typed
+// enums and numeric measurements, never a free-text field a caller could have
+// typed a secret into. That allow-list is the no-secret guarantee: it is not
+// re-filtered through the log-line secret redactor, which masks the generated
+// UUID identities the export is keyed by and would corrupt the document.
+async fn get_diagnostics(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.diagnostics())).into_response()
+}
+
+async fn get_export(State(app): State<AppState>) -> Response {
+    (StatusCode::OK, Json(app.export_workspace())).into_response()
 }
 
 async fn get_events_since(State(app): State<AppState>, Query(q): Query<CursorQuery>) -> Response {

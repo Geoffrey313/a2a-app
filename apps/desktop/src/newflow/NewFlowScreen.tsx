@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Card, Input, Select, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
 import { getRoleAssignments, listEngines } from '../api/agents';
 import { listHosts } from '../api/execution';
+import { getPreferences } from '../api/settings';
 import { getWorkflow, listWorkflows } from '../api/workflows';
 import {
   flowDryRun,
@@ -71,6 +72,10 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
   const [revision, setRevision] = useState(0);
   const [reviewMode, setReviewMode] = useState<ReviewMode>('single');
   const [decomposition, setDecomposition] = useState<Decomposition>('us');
+  // Once a workflow is picked or the operator changes the topology, the stored
+  // preference no longer re-applies: workflow topology and an explicit choice
+  // both take precedence over the preference default.
+  const topologyTouched = useRef(false);
 
   // Step 3: roles, host, tracker, writeback.
   const [roles, setRoles] = useState<Record<string, string>>({});
@@ -86,8 +91,15 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
 
   useEffect(() => {
     let live = true;
-    Promise.all([listFlowProjects(), listWorkflows(), listHosts(), listEngines(), getRoleAssignments()])
-      .then(([p, w, h, e, assigned]) => {
+    Promise.all([
+      listFlowProjects(),
+      listWorkflows(),
+      listHosts(),
+      listEngines(),
+      getRoleAssignments(),
+      getPreferences(),
+    ])
+      .then(([p, w, h, e, assigned, prefs]) => {
         if (!live) {
           return;
         }
@@ -96,6 +108,14 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
         setHosts(h);
         setEngines(e);
         setRoles((current) => ({ ...assigned, ...current }));
+        // Seed the topology from the preference default only while neither a
+        // workflow nor an explicit choice has set it, so a workflow or an
+        // explicit choice always wins over the preference. The catalogs and the
+        // preference resolve together, so no workflow can be chosen before this.
+        if (!topologyTouched.current) {
+          setReviewMode(prefs.default_review_mode);
+          setDecomposition(prefs.default_decomposition);
+        }
       })
       .catch((reason) => {
         if (live) {
@@ -122,6 +142,10 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
         }
         setDetail(d);
         setRevision(d.revision);
+        // A chosen workflow's topology takes precedence over the preference
+        // default, and marks the topology as set so the preference never
+        // re-applies over it.
+        topologyTouched.current = true;
         setReviewMode(d.review_mode === 'multi' ? 'multi' : 'single');
         setDecomposition(d.decomposition === 'tickets' ? 'tickets' : 'us');
       })
@@ -350,7 +374,10 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                   { value: 'multi', label: 'Multiple reviewers' },
                 ]}
                 value={reviewMode}
-                onChange={(e) => setReviewMode(e.target.value as ReviewMode)}
+                onChange={(e) => {
+                  topologyTouched.current = true;
+                  setReviewMode(e.target.value as ReviewMode);
+                }}
               />
               <Select
                 label="Decomposition"
@@ -359,7 +386,10 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                   { value: 'tickets', label: 'Tickets' },
                 ]}
                 value={decomposition}
-                onChange={(e) => setDecomposition(e.target.value as Decomposition)}
+                onChange={(e) => {
+                  topologyTouched.current = true;
+                  setDecomposition(e.target.value as Decomposition);
+                }}
               />
             </div>
           )}

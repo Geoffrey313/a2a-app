@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use a2a_core::agents::{EngineType, ProfileTest, Role, RoleAssignments};
 use a2a_core::hosts::{HostInput, HostPatch};
+use a2a_core::preferences::{Preferences, PreferencesPatch};
 use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
@@ -23,11 +24,11 @@ use reqwest::Client;
 use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest, ConcludeOutcome,
-    ConcludeRequest, EngineProfileDto, EventsPage, FlowLaunchRequest, FlowRunView, HostView,
-    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
-    ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
+    ConcludeRequest, DiagnosticsReport, EngineProfileDto, EventsPage, FlowLaunchRequest,
+    FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView,
+    ResolvedSpec, ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
     SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest,
-    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorktreeRemoveRequest,
+    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorkspaceExport, WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
 use crate::tickets_store::{TicketInput, TicketPatch};
@@ -79,6 +80,49 @@ pub async fn open_session(client: &Client, base: &str) -> Result<SessionHandshak
 /// Read the current state and cursor.
 pub async fn get_state(client: &Client, base: &str) -> Result<StateView, ClientError> {
     let resp = client.get(format!("{base}/api/v1/state")).send().await?;
+    decode_json(resp).await
+}
+
+/// Read the current application preferences.
+pub async fn get_preferences(client: &Client, base: &str) -> Result<Preferences, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/preferences"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Apply a partial update to the application preferences, under a session.
+pub async fn update_preferences(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    patch: &PreferencesPatch,
+) -> Result<Preferences, ClientError> {
+    let resp = client
+        .put(format!("{base}/api/v1/preferences"))
+        .header("x-a2a-session", session_id)
+        .json(patch)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Read the daemon diagnostic report.
+pub async fn get_diagnostics(
+    client: &Client,
+    base: &str,
+) -> Result<DiagnosticsReport, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/diagnostics"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Read a portable workspace export.
+pub async fn export_workspace(client: &Client, base: &str) -> Result<WorkspaceExport, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/export")).send().await?;
     decode_json(resp).await
 }
 

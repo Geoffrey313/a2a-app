@@ -98,6 +98,13 @@ beforeEach(() => {
         return Promise.resolve({ implementer: 'eng1' });
       case 'get_workflow':
         return Promise.resolve(workflowDetail);
+      case 'get_preferences':
+        return Promise.resolve({
+          appearance: 'system',
+          default_review_mode: 'single',
+          default_decomposition: 'us',
+          notifications: { stopped_flow: true, review_requested: true },
+        });
       default:
         return Promise.reject(`no handler for ${cmd}`);
     }
@@ -155,6 +162,13 @@ describe('NewFlowScreen', () => {
           return Promise.resolve({ session_id: 's1', protocol_version: 1, state: 'idle', cursor: 0 });
         case 'flow_launch':
           return Promise.resolve({ launched: true, run: launchedRun, preflight: null });
+        case 'get_preferences':
+          return Promise.resolve({
+            appearance: 'system',
+            default_review_mode: 'single',
+            default_decomposition: 'us',
+            notifications: { stopped_flow: true, review_requested: true },
+          });
         default:
           return Promise.reject(`no handler for ${cmd}`);
       }
@@ -201,6 +215,13 @@ describe('NewFlowScreen', () => {
             resolved_source: okVerdict().resolved_source,
             manifest_key: 'k',
           });
+        case 'get_preferences':
+          return Promise.resolve({
+            appearance: 'system',
+            default_review_mode: 'single',
+            default_decomposition: 'us',
+            notifications: { stopped_flow: true, review_requested: true },
+          });
         default:
           return Promise.reject(`no handler for ${cmd}`);
       }
@@ -243,6 +264,13 @@ describe('NewFlowScreen', () => {
         case 'flow_launch':
           launch();
           return Promise.resolve({ launched: true, run: null, preflight: null });
+        case 'get_preferences':
+          return Promise.resolve({
+            appearance: 'system',
+            default_review_mode: 'single',
+            default_decomposition: 'us',
+            notifications: { stopped_flow: true, review_requested: true },
+          });
         default:
           return Promise.reject(`no handler for ${cmd}`);
       }
@@ -269,5 +297,77 @@ describe('NewFlowScreen', () => {
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'Start' }));
     expect(launch).not.toHaveBeenCalled();
+  });
+
+  it('seeds topology from the preference, a workflow overrides it, and an explicit choice reaches the request', async () => {
+    const user = userEvent.setup();
+    let dryRunRequest: { review_mode: string; decomposition: string } | null = null;
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_projects':
+          return Promise.resolve([project]);
+        case 'list_workflows':
+          return Promise.resolve([workflowSummary]);
+        case 'list_hosts':
+          return Promise.resolve([host]);
+        case 'list_engines':
+          return Promise.resolve([engine]);
+        case 'get_role_assignments':
+          return Promise.resolve({ implementer: 'eng1' });
+        case 'get_workflow':
+          // The workflow's topology is single/us.
+          return Promise.resolve(workflowDetail);
+        case 'get_preferences':
+          // The preference default is multi/tickets.
+          return Promise.resolve({
+            appearance: 'system',
+            default_review_mode: 'multi',
+            default_decomposition: 'tickets',
+            notifications: { stopped_flow: true, review_requested: true },
+          });
+        case 'flow_dry_run': {
+          const request = args?.request as { review_mode: string; decomposition: string };
+          dryRunRequest = { review_mode: request.review_mode, decomposition: request.decomposition };
+          return Promise.resolve(okVerdict());
+        }
+        default:
+          return Promise.reject(`no handler for ${cmd}`);
+      }
+    });
+
+    renderScreen();
+
+    await user.selectOptions(await screen.findByLabelText('Project'), 'p1');
+    await user.type(screen.getByLabelText('Specification source'), 'spec://demo');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+
+    // On the Workflow step, before a workflow is chosen, the preference seeds
+    // the topology: multi and tickets.
+    const reviewMode = await screen.findByLabelText('Review mode');
+    await waitFor(() => expect((reviewMode as HTMLSelectElement).value).toBe('multi'));
+    expect((screen.getByLabelText('Decomposition') as HTMLSelectElement).value).toBe('tickets');
+
+    // Choosing a workflow overrides the preference with its own topology.
+    await user.selectOptions(await screen.findByLabelText('Workflow template'), 'wf1');
+    await screen.findByLabelText('Revision');
+    await waitFor(() =>
+      expect((screen.getByLabelText('Review mode') as HTMLSelectElement).value).toBe('single'),
+    );
+    expect((screen.getByLabelText('Decomposition') as HTMLSelectElement).value).toBe('us');
+
+    // An explicit choice wins over both, and travels to the prepared request.
+    await user.selectOptions(screen.getByLabelText('Review mode'), 'multi');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+
+    // Multi review needs the four roles assigned before the step can be left.
+    for (const role of ['implementer', 'a1', 'a2', 'arbitrator']) {
+      await user.selectOptions(await screen.findByLabelText(role), 'eng1');
+    }
+    await user.selectOptions(screen.getByLabelText('Host'), 'h1');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+
+    await user.click(screen.getByRole('button', { name: 'Dry run' }));
+    await waitFor(() => expect(dryRunRequest).not.toBeNull());
+    expect(dryRunRequest).toEqual({ review_mode: 'multi', decomposition: 'us' });
   });
 });

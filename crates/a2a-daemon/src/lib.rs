@@ -10,6 +10,7 @@ pub mod dto;
 pub mod flow_store;
 pub mod herdr;
 pub mod hosts_store;
+pub mod preferences_store;
 pub mod review_store;
 pub mod sessions_store;
 pub mod skills_store;

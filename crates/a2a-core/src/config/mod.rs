@@ -208,6 +208,139 @@ fn write_under_lock(path: &Path, original: &[u8], bytes: &[u8]) -> Result<(), Co
     }
 }
 
+/// The infix an `io::write_backup` file carries between the configuration file
+/// name and its unique suffix. A sibling of the configuration whose name starts
+/// with `<config file name>` followed by this infix is a migration backup.
+const MIGRATION_BACKUP_INFIX: &str = ".before-migration-";
+
+/// The outcome of a migration-backup prune.
+///
+/// `removed` and `kept` name the backups by path; `freed_bytes` is the size of
+/// the removed files; `skipped` names candidates that could not be confirmed as
+/// a regular backup file or could not be removed, and were therefore left in
+/// place.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub removed: Vec<PathBuf>,
+    pub kept: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+    pub freed_bytes: u64,
+}
+
+/// The prefix a migration backup of `config_path` carries: the configuration
+/// file name followed by [`MIGRATION_BACKUP_INFIX`].
+fn backup_prefix(config_path: &Path) -> Option<String> {
+    config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| format!("{name}{MIGRATION_BACKUP_INFIX}"))
+}
+
+/// Whether `entry` is a regular file (not a symbolic link) whose name marks it
+/// as a migration backup of a configuration with the given name prefix.
+///
+/// The check is on the unfollowed entry (`symlink_metadata`), so a symbolic link
+/// placed under a backup name is rejected rather than followed, including a link
+/// that points back inside the workspace.
+fn is_migration_backup(path: &Path, prefix: &str) -> bool {
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| name.starts_with(prefix))
+        .unwrap_or(false);
+    if !named {
+        return false;
+    }
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+/// List the migration-backup siblings of `config_path` that are regular files.
+///
+/// A backup is a sibling named `<config file name><infix><id>`, the name
+/// [`io::write_backup`] publishes. An entry that is a symbolic link or not a
+/// regular file is skipped: a backup is only ever created as a private regular
+/// file, so anything else under the name is not one. This is a read-only listing
+/// and takes no lock.
+pub fn migration_backups(config_path: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    let Some(prefix) = backup_prefix(config_path) else {
+        return Ok(Vec::new());
+    };
+    let Some(dir) = config_path.parent() else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if is_migration_backup(&path, &prefix) {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// Reclaim migration backups of `config_path`, keeping the `retention` most
+/// recent as rollback points.
+///
+/// The prune runs under the same writer lock as a migration, so no migration can
+/// be mid-way publishing or removing a transient backup while the set is read: a
+/// failed migration has already removed its own backup under this lock, and the
+/// most recent surviving backup is a genuine rollback point. The backups are
+/// ordered newest first by modification time; the first `retention` are kept and
+/// each remaining one is removed only after a fresh symlink-rejecting check
+/// confirms it is still the regular backup file it was, and its size is counted
+/// toward the reclaimed bytes. A candidate that cannot be confirmed or removed is
+/// left in place and reported as skipped.
+pub fn prune_migration_backups(
+    config_path: &Path,
+    retention: usize,
+) -> Result<PruneReport, ConfigError> {
+    let Some(prefix) = backup_prefix(config_path) else {
+        return Ok(PruneReport::default());
+    };
+    let _lock = io::FileLock::acquire(config_path)?;
+    let mut backups = migration_backups(config_path)?;
+    // Newest first by modification time, so the retained rollback points are the
+    // most recent. An entry whose time cannot be read sorts oldest, so it is a
+    // prune candidate rather than a kept one.
+    backups.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+
+    let mut report = PruneReport::default();
+    for (index, path) in backups.into_iter().enumerate() {
+        if index < retention {
+            report.kept.push(path);
+            continue;
+        }
+        // Re-check immediately before removal, under the held lock, so a link
+        // swapped in after the listing is still refused.
+        let size = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() && is_migration_backup(&path, &prefix) => {
+                meta.len()
+            }
+            _ => {
+                report.skipped.push(path);
+                continue;
+            }
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                report.freed_bytes += size;
+                report.removed.push(path);
+            }
+            Err(_) => report.skipped.push(path),
+        }
+    }
+    Ok(report)
+}
+
+/// The modification time of `path`, or the epoch when it cannot be read.
+fn mtime(path: &Path) -> std::time::SystemTime {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
 /// Parse YAML bytes into a top-level mapping.
 fn parse(bytes: &[u8]) -> Result<WorkspaceConfig, ConfigError> {
     let value: Value = serde_yaml::from_slice(bytes).map_err(|err| ConfigError::Parse {
@@ -395,6 +528,125 @@ mod tests {
             strays.is_empty(),
             "temporary left after re-read error: {strays:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Create a migration backup next to `target` holding `bytes`, with a short
+    /// pause so its modification time is strictly later than any earlier one.
+    fn make_backup(target: &Path, bytes: &[u8]) -> PathBuf {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        io::write_backup(target, bytes).unwrap()
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_rollback_point_and_removes_older_backups() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        std::fs::write(&target, b"version: 1\n").unwrap();
+        let oldest = make_backup(&target, b"v: a\n");
+        let middle = make_backup(&target, b"v: bb\n");
+        let newest = make_backup(&target, b"v: ccc\n");
+
+        let report = prune_migration_backups(&target, 1).unwrap();
+        assert_eq!(report.kept, vec![newest.clone()]);
+        assert!(report.removed.contains(&oldest));
+        assert!(report.removed.contains(&middle));
+        assert!(newest.exists(), "the rollback point must be kept");
+        assert!(!oldest.exists());
+        assert!(!middle.exists());
+        // The bytes of the two removed backups are reported as reclaimed.
+        assert_eq!(
+            report.freed_bytes,
+            (b"v: a\n".len() + b"v: bb\n".len()) as u64
+        );
+        // The configuration itself is never touched by a prune.
+        assert_eq!(std::fs::read(&target).unwrap(), b"version: 1\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_keeps_every_backup_when_fewer_than_retention() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        std::fs::write(&target, b"version: 1\n").unwrap();
+        let only = make_backup(&target, b"v: a\n");
+        // A single backup is the sole rollback point; retention keeps it.
+        let report = prune_migration_backups(&target, 1).unwrap();
+        assert_eq!(report.kept, vec![only.clone()]);
+        assert!(report.removed.is_empty());
+        assert_eq!(report.freed_bytes, 0);
+        assert!(only.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_refuses_a_symlink_planted_under_a_backup_name() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        std::fs::write(&target, b"version: 1\n").unwrap();
+        // The newest real backup is the rollback point to keep.
+        let kept = make_backup(&target, b"v: real\n");
+        // An attacker-planted older link, named like a backup, points at a
+        // sensitive internal file. It must be refused, never followed and
+        // removed as if it were the backup it names.
+        let sensitive = dir.join("sensitive.txt");
+        std::fs::write(&sensitive, b"keep me\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let link = dir.join("config.yaml.before-migration-planted");
+        symlink(&sensitive, &link).unwrap();
+
+        // The link is not a regular file, so it is never a reclaim candidate: it
+        // is neither kept, removed nor skipped, and is left exactly as placed.
+        let report = prune_migration_backups(&target, 1).unwrap();
+        assert!(report.kept.contains(&kept));
+        assert!(!report.removed.contains(&link));
+        assert!(!report.skipped.contains(&link));
+        assert!(link.symlink_metadata().is_ok(), "the link was removed");
+        assert_eq!(
+            std::fs::read(&sensitive).unwrap(),
+            b"keep me\n",
+            "the link target was touched"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_migration_removes_its_own_backup_and_prune_keeps_the_prior_rollback() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        std::fs::write(&target, b"version: 1\n").unwrap();
+        // A prior successful migration left a rollback backup.
+        let rollback = make_backup(&target, b"legacy: true\n");
+        // A later migration fails to publish: persist_migration rejects it as a
+        // conflict (the on-disk bytes differ from what it read) and removes the
+        // transient backup it took, under the writer lock.
+        let before = migration_backups(&target).unwrap().len();
+        let failed = persist_migration(&target, b"stale-read\n", b"version: 1\nx: 1\n");
+        assert!(matches!(failed, Err(ConfigError::Conflict { .. })));
+        assert_eq!(
+            migration_backups(&target).unwrap().len(),
+            before,
+            "a failed migration must leave no extra backup"
+        );
+        // The prune, running under the same lock, keeps the surviving rollback.
+        let report = prune_migration_backups(&target, 1).unwrap();
+        assert_eq!(report.kept, vec![rollback.clone()]);
+        assert!(report.removed.is_empty());
+        assert!(rollback.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_backups_lists_only_regular_backup_siblings() {
+        let dir = scratch();
+        let target = dir.join("config.yaml");
+        std::fs::write(&target, b"version: 1\n").unwrap();
+        let backup = io::write_backup(&target, b"v: a\n").unwrap();
+        // An unrelated sibling and the lock file are not backups.
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let found = migration_backups(&target).unwrap();
+        assert_eq!(found, vec![backup]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

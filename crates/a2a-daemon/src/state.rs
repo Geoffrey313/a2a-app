@@ -17,6 +17,7 @@ use a2a_core::hosts::{
     health_from_probe, is_stale, Executor, Host, HostHealth, HostInput, HostKind, HostPatch,
     ProbeOutcome,
 };
+use a2a_core::preferences::{Preferences, PreferencesPatch};
 use a2a_core::projects::{
     HostPolicy, LaunchIntent, Project, ProjectError, ProjectInput, ProjectPatch, ProjectRegistry,
     ProjectStore, ProviderKind, Worktree, WorktreeInput, WorktreeOwner,
@@ -40,15 +41,17 @@ use crate::agents_store::AgentsStore;
 use crate::canonical_run::{CanonicalError, CanonicalRun};
 use crate::config::DaemonConfig;
 use crate::dto::{
-    AttachedSpec, ConcludeOutcome, EvidenceView, FlowLaunchRequest, FlowRunView, HostView,
-    LaunchOutcome, PreflightView, ReviewCycleView, ReviewPhaseView, SessionHandshake,
-    SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
+    AgentExport, AttachedSpec, ConcludeOutcome, DiagnosticsReport, EvidenceView, FlowExport,
+    FlowLaunchRequest, FlowRunView, HostDiagnostic, HostView, LaunchOutcome, PreflightView,
+    ReviewCycleView, ReviewPhaseView, SessionHandshake, SessionLogView, StateView, TemplateExport,
+    WorkspaceExport, WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
 use crate::herdr::{
     executor_installed, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
 };
 use crate::hosts_store::{self, HostsStore};
+use crate::preferences_store::{PreferencesStore, StoreError as PreferencesStoreError};
 use crate::review_store::{Attachment, ConclusionRecord, ReviewStore, TraceOutcome};
 use crate::sessions_store::{self, SessionsStore};
 use crate::skills_store::SkillsStore;
@@ -132,6 +135,7 @@ struct Inner {
     herdr: Arc<dyn HerdrControl>,
     flows: FlowStore,
     reviews: ReviewStore,
+    preferences: PreferencesStore,
 }
 
 impl AppState {
@@ -217,6 +221,7 @@ impl AppState {
             Arc::new(OfflineHerdr),
             FlowStore::in_memory(),
             ReviewStore::in_memory(),
+            PreferencesStore::in_memory(),
         )
     }
 
@@ -236,6 +241,7 @@ impl AppState {
         herdr: Arc<dyn HerdrControl>,
         flows: FlowStore,
         reviews: ReviewStore,
+        preferences: PreferencesStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -256,6 +262,7 @@ impl AppState {
                 herdr,
                 flows,
                 reviews,
+                preferences,
             }),
         }
     }
@@ -285,6 +292,7 @@ impl AppState {
             herdr,
             FlowStore::in_memory(),
             ReviewStore::in_memory(),
+            PreferencesStore::in_memory(),
         )
     }
 
@@ -607,6 +615,103 @@ impl AppState {
             .hosts
             .get(id)
             .map(|h| self.host_view(h, now_ms()))
+    }
+
+    /// The current application preferences.
+    pub fn preferences(&self) -> Preferences {
+        self.inner.preferences.get()
+    }
+
+    /// Apply a partial update to the application preferences.
+    pub fn update_preferences(
+        &self,
+        patch: PreferencesPatch,
+    ) -> Result<Preferences, PreferencesStoreError> {
+        self.inner.preferences.update(patch)
+    }
+
+    /// A by-id diagnostic view of every registered host, with no free-text field.
+    fn host_diagnostics(&self) -> Vec<HostDiagnostic> {
+        self.list_host_views()
+            .iter()
+            .map(HostDiagnostic::from)
+            .collect()
+    }
+
+    /// A diagnostic snapshot: build and protocol versions, the current flow
+    /// state and cursor, and the by-id availability of every host. No host
+    /// name, address, scope or reported version is included.
+    pub fn diagnostics(&self) -> DiagnosticsReport {
+        let state = self.state_view();
+        let hosts = self.host_diagnostics();
+        DiagnosticsReport {
+            reachable: true,
+            app: a2a_core::APP_NAME.to_string(),
+            daemon_version: a2a_core::version().to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            flow_state: state.state,
+            cursor: state.cursor,
+            host_count: hosts.len(),
+            hosts,
+            generated_at_ms: now_ms(),
+        }
+    }
+
+    /// A portable workspace snapshot by stable identity and typed facts.
+    ///
+    /// Every entity is reduced to its generated id, enums, booleans, counts and
+    /// timestamps. No free-text display field (name, model, label, description,
+    /// address or path) is read, so a secret a user placed in one cannot leave
+    /// through the export.
+    pub fn export_workspace(&self) -> WorkspaceExport {
+        let agents = self
+            .agents()
+            .profiles()
+            .into_iter()
+            .map(|p| AgentExport {
+                secret_present: p
+                    .secret_env
+                    .as_ref()
+                    .map(|name| std::env::var_os(name).is_some())
+                    .unwrap_or(false),
+                id: p.id,
+                engine: p.engine,
+            })
+            .collect();
+        let templates = self
+            .templates()
+            .list()
+            .into_iter()
+            .map(|t| TemplateExport {
+                revision: t.versions.last().map(|v| v.revision).unwrap_or(0),
+                version_count: t.versions.len() as u32,
+                id: t.id,
+            })
+            .collect();
+        let flows = self
+            .list_flows()
+            .into_iter()
+            .map(|f| FlowExport {
+                run_id: f.run_id,
+                flow_id: f.flow_id,
+                state: f.state,
+                review_mode: f.review_mode,
+                decomposition: f.decomposition,
+            })
+            .collect();
+        WorkspaceExport {
+            schema_version: 1,
+            generated_at_ms: now_ms(),
+            app: a2a_core::APP_NAME.to_string(),
+            daemon_version: a2a_core::version().to_string(),
+            preferences: self.preferences(),
+            project_ids: self.list_projects().into_iter().map(|p| p.id).collect(),
+            skill_ids: self.skills().skills().into_iter().map(|s| s.id).collect(),
+            hosts: self.host_diagnostics(),
+            agents,
+            templates,
+            flows,
+        }
     }
 
     /// Register a host (mutation).
@@ -1957,6 +2062,7 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let exec_sessions = SessionsStore::open(&config.data_dir)?;
     let flows = FlowStore::open(&config.data_dir)?;
     let reviews = ReviewStore::open(&config.data_dir)?;
+    let preferences = PreferencesStore::open(&config.data_dir)?;
     let app = AppState::build_full(
         engine,
         Arc::new(opened.log),
@@ -1970,6 +2076,7 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         Arc::new(SocketHerdrControl::from_env()),
         flows,
         reviews,
+        preferences,
     );
     app.reconcile_launches();
     Ok(app)
@@ -2503,6 +2610,7 @@ pub mod test_support {
             Arc::new(OfflineHerdr),
             flows,
             reviews,
+            PreferencesStore::in_memory(),
         );
         app.reconcile_launches();
 
