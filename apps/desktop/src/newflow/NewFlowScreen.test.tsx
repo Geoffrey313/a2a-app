@@ -438,4 +438,136 @@ describe('NewFlowScreen', () => {
     await waitFor(() => expect(request).not.toBeNull());
     expect(request).toEqual({ review_mode: 'single', decomposition: 'us' });
   });
+
+  it('applies a compatible preference that arrives after the workflow detail', async () => {
+    const user = userEvent.setup();
+    let request: { review_mode: string; decomposition: string } | null = null;
+    // The workflow permits tickets though it defaults to us.
+    const detail = {
+      ...workflowDetail,
+      review_mode: 'single',
+      decomposition: 'us',
+      manifest: { parameters: { decomposition: { default: 'us', allowed: ['us', 'tickets'] } } },
+    };
+    // The preference read is deferred until after the workflow is chosen.
+    let resolvePrefs: (value: unknown) => void = () => {};
+    const prefsReady = new Promise((resolve) => {
+      resolvePrefs = resolve;
+    });
+    h.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case 'list_projects':
+          return Promise.resolve([project]);
+        case 'list_workflows':
+          return Promise.resolve([workflowSummary]);
+        case 'list_hosts':
+          return Promise.resolve([host]);
+        case 'list_engines':
+          return Promise.resolve([engine]);
+        case 'get_role_assignments':
+          return Promise.resolve({ implementer: 'eng1' });
+        case 'get_workflow':
+          return Promise.resolve(detail);
+        case 'get_preferences':
+          return prefsReady;
+        case 'flow_dry_run': {
+          const r = args?.request as { review_mode: string; decomposition: string };
+          request = { review_mode: r.review_mode, decomposition: r.decomposition };
+          return Promise.resolve(okVerdict());
+        }
+        default:
+          return Promise.reject(`no handler for ${cmd}`);
+      }
+    });
+
+    renderScreen();
+    await user.selectOptions(await screen.findByLabelText('Project'), 'p1');
+    await user.type(screen.getByLabelText('Specification source'), 'spec://demo');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await user.selectOptions(await screen.findByLabelText('Workflow template'), 'wf1');
+    await screen.findByLabelText('Revision');
+
+    // The preference has not arrived, so the workflow default stands.
+    const decompSelect = screen.getByLabelText('Decomposition') as HTMLSelectElement;
+    expect(decompSelect.value).toBe('us');
+
+    // The preference arrives now; the compatible tickets value takes effect.
+    await act(async () => {
+      resolvePrefs({
+        appearance: 'system',
+        default_review_mode: 'single',
+        default_decomposition: 'tickets',
+        notifications: { stopped_flow: true, review_requested: true },
+      });
+      await prefsReady;
+    });
+    await waitFor(() => expect((screen.getByLabelText('Decomposition') as HTMLSelectElement).value).toBe('tickets'));
+
+    // It carries through to the prepared request.
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await user.selectOptions(await screen.findByLabelText('implementer'), 'eng1');
+    await user.selectOptions(screen.getByLabelText('auditor'), 'eng1');
+    await user.selectOptions(screen.getByLabelText('Host'), 'h1');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await user.click(screen.getByRole('button', { name: 'Dry run' }));
+    await waitFor(() => expect(request).not.toBeNull());
+    expect(request).toEqual({ review_mode: 'single', decomposition: 'tickets' });
+  });
+
+  it('follows the selected revision: a preference is not forced onto an older revision', async () => {
+    const user = userEvent.setup();
+    let request: { review_mode: string; decomposition: string } | null = null;
+    // The latest revision (2) permits tickets; an older revision (1) is also
+    // offered. The detail carries only the latest manifest.
+    const detail = {
+      ...workflowDetail,
+      revision: 2,
+      review_mode: 'single',
+      decomposition: 'us',
+      manifest: { parameters: { decomposition: { default: 'us', allowed: ['us', 'tickets'] } } },
+      versions: [
+        { revision: 2, manifest_sha256: 'sha-r2', created_at_ms: 0 },
+        { revision: 1, manifest_sha256: 'sha-r1', created_at_ms: 0 },
+      ],
+    };
+    h.invoke.mockImplementation(
+      catalogMock({
+        detail,
+        preferences: {
+          appearance: 'system',
+          default_review_mode: 'single',
+          default_decomposition: 'tickets',
+          notifications: { stopped_flow: true, review_requested: true },
+        },
+        onDryRun: (r) => {
+          request = r;
+        },
+      }),
+    );
+
+    renderScreen();
+    await user.selectOptions(await screen.findByLabelText('Project'), 'p1');
+    await user.type(screen.getByLabelText('Specification source'), 'spec://demo');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await user.selectOptions(await screen.findByLabelText('Workflow template'), 'wf1');
+    await screen.findByLabelText('Revision');
+
+    // On the latest revision the compatible preference applies.
+    await waitFor(() => expect((screen.getByLabelText('Decomposition') as HTMLSelectElement).value).toBe('tickets'));
+
+    // Selecting the older revision, whose constraints are unknown here, drops
+    // the auto-applied preference back to the workflow default rather than
+    // forcing tickets onto a revision that may refuse it.
+    await user.selectOptions(screen.getByLabelText('Revision'), '1');
+    await waitFor(() => expect((screen.getByLabelText('Decomposition') as HTMLSelectElement).value).toBe('us'));
+
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await user.selectOptions(await screen.findByLabelText('implementer'), 'eng1');
+    await user.selectOptions(screen.getByLabelText('auditor'), 'eng1');
+    await user.selectOptions(screen.getByLabelText('Host'), 'h1');
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await user.click(screen.getByRole('button', { name: 'Dry run' }));
+    await waitFor(() => expect(request).not.toBeNull());
+    expect(request).toEqual({ review_mode: 'single', decomposition: 'us' });
+  });
 });
