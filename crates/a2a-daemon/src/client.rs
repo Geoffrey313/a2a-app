@@ -751,8 +751,15 @@ pub async fn flow_launch(
 }
 
 /// List the launched flows for the Active Flows view.
+/// List the launched flows. Active Flows polls this periodically, so it carries
+/// the finite read deadline too: a daemon that accepts the connection then stops
+/// responding must not pin the list read in flight and starve the next tick.
 pub async fn list_flows(client: &Client, base: &str) -> Result<Vec<FlowRunView>, ClientError> {
-    let resp = client.get(format!("{base}/api/v1/flows")).send().await?;
+    let resp = client
+        .get(format!("{base}/api/v1/flows"))
+        .timeout(read_timeout())
+        .send()
+        .await?;
     decode_json(resp).await
 }
 
@@ -1136,5 +1143,33 @@ mod tests {
             .expect("a responding run must read successfully after a timeout");
         assert_eq!(recovered.app_run_id, "run-1");
         assert!(!recovered.attached);
+    }
+
+    #[tokio::test]
+    async fn active_flows_list_read_times_out_then_recovers() {
+        let client = Client::new();
+
+        // The Active Flows list read is periodic too: a stalled daemon must not
+        // pin it in flight past the deadline.
+        let (stalled_base, stop) = spawn_stalled_server();
+        let _guard = test_read_timeout::set(Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let stalled = list_flows(&client, &stalled_base).await;
+        assert!(
+            stalled.is_err(),
+            "a stalled list read must surface an error"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the list read must end on its own deadline, not hang"
+        );
+        let _ = stop.send(());
+
+        // The next attempt against a responding daemon reads the list.
+        let ok_base = spawn_responsive_server("[]");
+        let flows = list_flows(&client, &ok_base)
+            .await
+            .expect("a responding daemon must list flows after a timeout");
+        assert!(flows.is_empty());
     }
 }

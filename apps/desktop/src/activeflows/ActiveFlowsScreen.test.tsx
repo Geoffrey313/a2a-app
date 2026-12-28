@@ -136,4 +136,96 @@ describe('ActiveFlowsScreen', () => {
     await userEvent.click(within(inspector).getByRole('button', { name: 'Open run' }));
     expect(onOpenRun).toHaveBeenCalledWith('run-1');
   });
+
+  const attachedCycle = (runId?: string) => ({
+    app_run_id: runId,
+    flow_id: runId,
+    attached: true,
+    review_mode: 'single',
+    decomposition: 'us',
+    supported: true,
+    concluded: false,
+    conclusion_ready: false,
+    phases: [{ phase: 'plan', status: 'done' }],
+    writeback: { enabled: true, outcome: 'pending' },
+  });
+
+  it('surfaces a failed cycle read in the inspector, then recovers (C014-03)', async () => {
+    let cycleCalls = 0;
+    h.invoke.mockImplementation((cmd: string, args?: { runId?: string }) => {
+      switch (cmd) {
+        case 'list_flows':
+          return Promise.resolve([run]);
+        case 'flow_cycle':
+          cycleCalls += 1;
+          return cycleCalls === 1
+            ? Promise.reject(new Error('cycle unavailable'))
+            : Promise.resolve(attachedCycle(args?.runId));
+        case 'flow_events':
+          return Promise.resolve({ app_run_id: args?.runId, attached: true, events: [], truncated: false });
+        case 'flow_artifacts':
+          return Promise.resolve({ app_run_id: args?.runId, attached: true, items: [] });
+        case 'list_tickets':
+          return Promise.resolve([]);
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    render(
+      <ThemeProvider defaultMode="light">
+        <ActiveFlowsScreen />
+      </ThemeProvider>,
+    );
+
+    await userEvent.click(await screen.findByText('run-1'));
+    const inspector = await screen.findByRole('complementary', { name: 'Flow inspector' });
+    // The failed first cycle read shows as an error, not a perpetual "Loading…".
+    expect(await within(inspector).findByRole('alert')).toBeInTheDocument();
+    expect(within(inspector).queryByText('Loading the cycle…')).toBeNull();
+    // A later poll recovers the cycle and renders its phases.
+    expect(await within(inspector).findByText('plan', {}, { timeout: 4000 })).toBeInTheDocument();
+  });
+
+  it('keeps the last-known events and marks them stale on a later failure (C014-03)', async () => {
+    let eventCalls = 0;
+    h.invoke.mockImplementation((cmd: string, args?: { runId?: string }) => {
+      switch (cmd) {
+        case 'list_flows':
+          return Promise.resolve([run]);
+        case 'flow_cycle':
+          return Promise.resolve(attachedCycle(args?.runId));
+        case 'flow_events':
+          eventCalls += 1;
+          return eventCalls === 1
+            ? Promise.resolve({
+                app_run_id: args?.runId,
+                attached: true,
+                events: [{ event_type: 'PLAN_APPROVED', event_id: 'evt-x', timestamp: '2026-12-28T00:00:00Z' }],
+                truncated: false,
+              })
+            : Promise.reject(new Error('events gone'));
+        case 'flow_artifacts':
+          return Promise.resolve({ app_run_id: args?.runId, attached: true, items: [] });
+        case 'list_tickets':
+          return Promise.resolve([]);
+        default:
+          return Promise.reject(new Error(`unexpected command ${cmd}`));
+      }
+    });
+    render(
+      <ThemeProvider defaultMode="light">
+        <ActiveFlowsScreen />
+      </ThemeProvider>,
+    );
+
+    await userEvent.click(await screen.findByText('run-1'));
+    const inspector = await screen.findByRole('complementary', { name: 'Flow inspector' });
+    await userEvent.click(within(inspector).getByRole('tab', { name: 'Events' }));
+    expect(await within(inspector).findByText('PLAN_APPROVED')).toBeInTheDocument();
+    // A later failed poll keeps the event on screen and adds a stale note.
+    expect(
+      await within(inspector).findByText(/last-known events/, {}, { timeout: 4000 }),
+    ).toBeInTheDocument();
+    expect(within(inspector).getByText('PLAN_APPROVED')).toBeInTheDocument();
+  });
 });

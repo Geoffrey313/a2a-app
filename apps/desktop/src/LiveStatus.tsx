@@ -10,7 +10,10 @@ function livenessPresentation(l: Liveness): { status: Status; label: string } {
     return { status: 'idle', label: 'loading…' };
   }
   if (l.connection === 'reconnecting') {
-    return { status: 'waiting', label: 'reconnecting…' };
+    // Staleness stays perceptible during a disconnection: both dimensions show
+    // rather than reconnecting hiding stale (plan §6.1).
+    const label = l.freshness === 'stale' ? 'stale · reconnecting…' : 'reconnecting…';
+    return { status: 'waiting', label };
   }
   if (l.freshness === 'stale') {
     return { status: 'offline', label: 'stale' };

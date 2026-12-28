@@ -69,7 +69,7 @@ function ActiveFlowInspector({
   onOpenRun?: (runId: string) => void;
   onClose: () => void;
 }) {
-  const { cycle, events, eventsState } = useSingleReview(runId);
+  const { cycle, events, eventsState, loadError, liveness } = useSingleReview(runId);
   const [tab, setTab] = useState<InspectorTab>('timeline');
   const [tickets, setTickets] = useState<Ticket[] | null>(null);
   const [ticketsError, setTicketsError] = useState<string | null>(null);
@@ -98,6 +98,7 @@ function ActiveFlowInspector({
     <aside className={styles.inspector} aria-label="Flow inspector">
       <div className={styles.inspectorHead}>
         <span className={styles.mono}>{runId}</span>
+        <LiveStatus liveness={liveness} />
         <Button variant="ghost" onClick={onClose}>
           Close
         </Button>
@@ -119,22 +120,35 @@ function ActiveFlowInspector({
 
       {tab === 'timeline' && (
         <div className={styles.inspectorBody}>
-          {!cycle ? (
+          {!cycle && loadError ? (
+            <p role="alert" className={styles.error}>
+              {loadError}
+            </p>
+          ) : !cycle ? (
             <p className={styles.help}>Loading the cycle…</p>
           ) : !cycle.attached ? (
             <p className={styles.help}>This flow is not attached to a canonical run.</p>
           ) : (
-            <ul className={styles.phaseList}>
-              {(cycle.phases ?? []).map((phase) => {
-                const p = phaseStatusPresentation(phase.status);
-                return (
-                  <li key={phase.phase} className={styles.phaseRow}>
-                    <span className={styles.phaseName}>{phase.phase}</span>
-                    <StatusIndicator status={p.status} label={p.label} />
-                  </li>
-                );
-              })}
-            </ul>
+            <>
+              {liveness.connection === 'reconnecting' && (
+                <p className={styles.help}>
+                  {liveness.freshness === 'stale'
+                    ? 'Showing the last-known cycle; it is stale and reconnecting.'
+                    : 'Showing the last-known cycle while reconnecting.'}
+                </p>
+              )}
+              <ul className={styles.phaseList}>
+                {(cycle.phases ?? []).map((phase) => {
+                  const p = phaseStatusPresentation(phase.status);
+                  return (
+                    <li key={phase.phase} className={styles.phaseRow}>
+                      <span className={styles.phaseName}>{phase.phase}</span>
+                      <StatusIndicator status={p.status} label={p.label} />
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
           )}
         </div>
       )}
@@ -173,14 +187,22 @@ function ActiveFlowInspector({
           ) : (events.events ?? []).length === 0 ? (
             <p className={styles.help}>No events for this flow yet.</p>
           ) : (
-            <ul className={styles.eventList}>
-              {(events.events ?? []).map((e) => (
-                <li key={e.event_id ?? `${e.event_type}-${e.timestamp ?? ''}`} className={styles.eventRow}>
-                  <Badge tone="neutral">{e.event_type}</Badge>
-                  <span className={styles.mono}>{e.timestamp ?? '—'}</span>
-                </li>
-              ))}
-            </ul>
+            <>
+              {eventsState === 'stale' && (
+                <p className={styles.help}>Showing the last-known events while reconnecting.</p>
+              )}
+              <ul className={styles.eventList}>
+                {(events.events ?? []).map((e) => (
+                  <li
+                    key={e.event_id ?? `${e.event_type}-${e.timestamp ?? ''}`}
+                    className={styles.eventRow}
+                  >
+                    <Badge tone="neutral">{e.event_type}</Badge>
+                    <span className={styles.mono}>{e.timestamp ?? '—'}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </div>
       )}

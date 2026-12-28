@@ -359,7 +359,7 @@ impl CanonicalRun {
             let Some(reference) = e.artifact.as_deref() else {
                 continue;
             };
-            if !is_safe_relative(reference) || !reference.starts_with("audits/") {
+            if !is_audit_ref(reference) {
                 continue;
             }
             if items.iter().any(|i| i.artifact_ref == reference) {
@@ -1213,6 +1213,7 @@ fn xcheck(opt: Option<&str>, expected: &str) -> bool {
 /// A journal type outside the set is shown as [`UNRECOGNIZED`] rather than
 /// passed through, so a crafted free-text type cannot carry a value to display.
 const KNOWN_EVENT_TYPES: &[&str] = &[
+    "ENVIRONMENT_READY",
     "PLAN_REVIEW_REQUEST",
     "PLAN_CHANGES_REQUESTED",
     "PLAN_APPROVED",
@@ -1335,7 +1336,7 @@ fn project_event(e: &Envelope) -> RunEventView {
         artifact: e
             .artifact
             .as_deref()
-            .filter(|a| is_safe_relative(a))
+            .filter(|a| publishable_artifact_ref(a))
             .map(str::to_string),
     }
 }
@@ -1360,6 +1361,36 @@ fn is_safe_relative(reference: &str) -> bool {
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         })
+}
+
+/// The fixed run-relative references the artifact index always lists. A
+/// reference published anywhere, in the index or in an event's `artifact` field,
+/// must be one of these or a run-cited audit report, so no free-text journal
+/// path reaches a client as a reference or a label.
+const FIXED_ARTIFACT_REFS: [&str; 7] = [
+    "launcher.json",
+    "state.json",
+    "events.jsonl",
+    "requirements.md",
+    "plan.md",
+    "implementation.md",
+    "completion.md",
+];
+
+/// Whether a reference names a run-cited audit report under the workflow's
+/// audit-naming contract: `audits/<file>.md`, safe and single-level.
+fn is_audit_ref(reference: &str) -> bool {
+    is_safe_relative(reference)
+        && reference.starts_with("audits/")
+        && reference.ends_with(".md")
+        && reference.matches('/').count() == 1
+}
+
+/// Whether a projection may publish a reference: a fixed known file or a
+/// run-cited audit report. Any other value, including a safe-relative but
+/// unqualified journal path, is omitted rather than shown.
+fn publishable_artifact_ref(reference: &str) -> bool {
+    FIXED_ARTIFACT_REFS.contains(&reference) || is_audit_ref(reference)
 }
 
 fn field(label: &str, value: &str) -> ArtifactField {

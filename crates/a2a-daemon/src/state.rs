@@ -4114,6 +4114,73 @@ mod review_tests {
     }
 
     #[tokio::test]
+    async fn projections_publish_only_qualified_artifact_references() {
+        // Only a fixed known file or a run-cited audit report may be published
+        // as a reference. A safe-relative but unqualified journal path must not
+        // reach the Events projection or the index, while the nominal audit
+        // report stays. A protocol lifecycle type stays recognized.
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+
+        // A journal event citing a reference that is lexically relative but is
+        // neither a known file nor an audits/<file>.md report.
+        let crafted = serde_json::json!({
+            "event_id": "evt-ref", "type": "ENVIRONMENT_READY", "run_id": RUN_ID,
+            "from": "impl", "to": "auditor", "timestamp": "2026-12-28T00:00:00Z",
+            "artifact": "notes/secret-SYNTH-REF-LEAK.txt",
+        });
+        let mut journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        journal.push_str(&serde_json::to_string(&crafted).unwrap());
+        journal.push('\n');
+        std::fs::write(dir.join("events.jsonl"), journal).unwrap();
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+
+        // Events: the unqualified reference is dropped, the type is recognized.
+        let events = app.flow_events(&run_id).unwrap();
+        let events_json = serde_json::to_string(&events).unwrap();
+        assert!(
+            !events_json.contains("SYNTH-REF-LEAK"),
+            "an unqualified reference must not be projected"
+        );
+        let env = events
+            .events
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some("evt-ref"))
+            .expect("the lifecycle event is projected");
+        assert_eq!(env.event_type, "ENVIRONMENT_READY");
+        assert!(
+            env.artifact.is_none(),
+            "an unqualified reference is omitted"
+        );
+
+        // Index: the unqualified reference never appears; the cited audit does.
+        let artifacts = app.flow_artifacts(&run_id).unwrap();
+        let artifacts_json = serde_json::to_string(&artifacts).unwrap();
+        assert!(
+            !artifacts_json.contains("SYNTH-REF-LEAK"),
+            "an unqualified reference must not be indexed"
+        );
+        assert!(
+            artifacts
+                .items
+                .iter()
+                .any(|i| i.artifact_ref == "audits/code-i1.md"),
+            "the run-cited audit report stays indexed"
+        );
+        // Nominal: the real verdict keeps its audit reference.
+        assert_eq!(
+            events
+                .events
+                .iter()
+                .find(|e| e.event_type == "CODE_APPROVED")
+                .and_then(|e| e.artifact.as_deref()),
+            Some("audits/code-i1.md")
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
     async fn run_reads_on_an_unattached_flow_are_empty_or_unavailable() {
         let (app, run_id, _body, base, _repo) = launched().await;
         // No attachment is created.

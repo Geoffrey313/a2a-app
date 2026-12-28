@@ -91,6 +91,11 @@ function tauriStub(fixture) {
   const attachedRuns = new Set();
   const WRITEBACK_TARGET = 'doc-preview';
   const reviewCycle = (runId) => {
+    // A daemon that cannot serve the cycle read: the inspector must show the
+    // failure, not a perpetual "Loading the cycle…".
+    if (fixture.failCycle) {
+      throw new Error('cycle unavailable');
+    }
     if (!attachedRuns.has(runId)) {
       return {
         app_run_id: runId,
@@ -1237,6 +1242,44 @@ async function main() {
       await page.getByRole('tab', { name: 'Events' }).click();
       await expectText(page.getByRole('alert'), 'could not be loaded');
       await capture(page, 'single-review-events-error-light.png');
+      await context.close();
+    }
+
+    // Inspector read states (C014-03, CA-02): a failed cycle read must show as an
+    // error in the Active Flows inspector, not a perpetual "Loading the cycle…".
+    {
+      const failFixture = {
+        ...fixture,
+        failCycle: true,
+        flows: [
+          {
+            run_id: 'nocycle-run-1',
+            flow_id: 'local',
+            state: 'running',
+            project_id: 'demo',
+            review_mode: 'single',
+            decomposition: 'us',
+            host_id: 'local',
+            template_id: 'wf-review',
+            template_revision: 2,
+            launched_at_ms: 1,
+          },
+        ],
+      };
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme: 'light',
+      });
+      await context.addInitScript(tauriStub, failFixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Active flows' }).click();
+      await page.getByText('nocycle-run-1').click();
+      const inspector = page.getByRole('complementary', { name: 'Flow inspector' });
+      await inspector.waitFor();
+      await expect(inspector.getByRole('alert')).toBeVisible({ timeout: 9000 });
+      await expect(inspector.getByText('Loading the cycle…')).toHaveCount(0);
+      await capture(page, 'activeflows-inspector-error-light.png');
       await context.close();
     }
 
