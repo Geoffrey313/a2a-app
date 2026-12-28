@@ -612,6 +612,7 @@ export interface RecoveryView {
   pending_action?: ControlActionView;
   cancellation?: CancellationView;
   inventory: InventoryOutcome;
+  journal_repaired_bytes: number;
   sessions: ExecSession[];
   result: RecoveryResult;
   resume_condition?: string;

@@ -37,6 +37,7 @@ function recovery(state: FlowState, cursor: number): RecoveryView {
     pending_demand: 'none',
     inventory: 'observed',
     sessions: [],
+    journal_repaired_bytes: 0,
     result: 'complete',
   };
 }
@@ -151,7 +152,7 @@ it('surfaces a typed refusal (stale version) as a described action error', async
   expect(await screen.findByText(/stale:/)).toBeInTheDocument();
 });
 
-it('invalidates the stale context when the post-refusal refresh also fails', async () => {
+it('invalidates the stale context on a failed refresh, and a visible reload restores it', async () => {
   let recoveryCalls = 0;
   h.invoke.mockImplementation((cmd: string) => {
     switch (cmd) {
@@ -161,11 +162,11 @@ it('invalidates the stale context when the post-refusal refresh also fails', asy
         return Promise.resolve({ session_id: 's', protocol_version: 1, state: 'running', cursor: 1 });
       case 'flow_recovery':
         recoveryCalls += 1;
-        // The initial load succeeds; the refresh triggered by the refusal fails
-        // (the daemon is still unreachable after the restart).
-        return recoveryCalls === 1
-          ? Promise.resolve(recovery('running', 1))
-          : Promise.reject(new Error('daemon unreachable'));
+        // 1: initial load ok. 2: the refresh the refusal triggers fails (daemon
+        // still unreachable). 3: the operator's own reload succeeds.
+        return recoveryCalls === 2
+          ? Promise.reject(new Error('daemon unreachable'))
+          : Promise.resolve(recovery('running', 1));
       case 'flow_control':
         return Promise.resolve({ run_id: RUN, no_applicable_action: true });
       case 'flow_lifecycle':
@@ -191,6 +192,49 @@ it('invalidates the stale context when the post-refusal refresh also fails', asy
   await waitFor(() =>
     expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument(),
   );
+  expect(recoveryCalls).toBe(2);
+
+  // The visible reload in the error state restores an operable card: it issues a
+  // third recovery read (the one that now succeeds), without replaying the
+  // refused command.
+  await userEvent.click(screen.getByRole('button', { name: 'Reload lifecycle' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled());
+  expect(recoveryCalls).toBe(3);
+});
+
+it('shows a cached session as unverifiable, not kept', async () => {
+  const cachedWorking = recovery('running', 1);
+  cachedWorking.inventory = 'served_from_cache';
+  cachedWorking.sessions = [
+    {
+      id: 'h1:t1',
+      host_id: 'h1',
+      terminal_address: 't1',
+      run_id: 'canon-015',
+      state: 'working',
+      last_seen_at_ms: 1,
+      generation: 1,
+    },
+  ];
+  h.invoke.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case 'flow_cycle':
+        return Promise.resolve(unattachedCycle());
+      case 'open_session':
+        return Promise.resolve({ session_id: 's', protocol_version: 1, state: 'running', cursor: 1 });
+      case 'flow_recovery':
+        return Promise.resolve(cachedWorking);
+      case 'flow_control':
+        return Promise.resolve({ run_id: RUN, no_applicable_action: true });
+      default:
+        return Promise.reject(new Error(`unexpected ${cmd}`));
+    }
+  });
+
+  renderScreen();
+  // The working session is known only from cache, so it cannot be verified now:
+  // it counts as unverifiable, never kept.
+  expect(await screen.findByText(/0 kept, 0 absent, 1 unverifiable/)).toBeInTheDocument();
 });
 
 it('renews the daemon session after a restart before the next action, without replaying', async () => {

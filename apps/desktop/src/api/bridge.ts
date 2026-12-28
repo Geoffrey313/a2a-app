@@ -1274,6 +1274,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         attached,
         canonical_run_id: attached ? PREVIEW_CANONICAL_RUN : undefined,
         pending_demand: 'none',
+        journal_repaired_bytes: 0,
         pending_action: current.action,
         cancellation:
           current.state === 'stopped'

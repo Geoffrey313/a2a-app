@@ -259,6 +259,15 @@ pub struct ControlAckRead {
     pub from: Option<String>,
 }
 
+/// How a run's recorded pending demand correlates to its journal.
+/// See [`CanonicalRun::pending_demand`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDemandKind {
+    None,
+    Correlated,
+    Uncorrelated,
+}
+
 /// A canonical harness run opened read-only.
 pub struct CanonicalRun {
     root: PathBuf,
@@ -310,21 +319,56 @@ impl CanonicalRun {
         self.launcher.run_id.as_deref()
     }
 
-    /// Whether the run's pending demand correlates to its journal. When the run
-    /// records no `pending_event_id`, that is a legitimate "nothing pending" and
-    /// correlates. When it records one, it correlates only when the journal holds
-    /// an envelope with that event id that belongs to this run (its run id
-    /// matches, or is absent). A recorded pending id with no matching journal
-    /// envelope does not correlate, so recovery must not read it as settled
-    /// (A2A-US-015 D3).
-    pub fn pending_is_correlated(&self) -> bool {
-        match self.state.pending_event_id.as_deref() {
-            None => true,
-            Some(id) => self.events.iter().any(|e| {
-                e.event_id.as_deref() == Some(id)
-                    && e.run_id.as_deref().is_none_or(|r| Some(r) == self.run_id())
-            }),
+    /// How the run's recorded pending demand correlates to its journal
+    /// (A2A-US-015 D3). A pending demand is a *request* the run is genuinely
+    /// waiting on: a request-kind envelope (`*_REQUEST`), carrying both roles,
+    /// belonging to this run, and not yet answered by a later reply. Anything
+    /// else a `pending_event_id` might point at, in particular a historical
+    /// verdict such as `CODE_APPROVED`, is not a pending demand and does not let
+    /// recovery read the run as settled.
+    ///
+    /// - `None`: the run records no pending demand. Whether that absence is
+    ///   legitimate is a per-phase decision the recovery verdict makes, not this
+    ///   method.
+    /// - `Correlated`: the recorded id is a genuine, still-open request of this
+    ///   run.
+    /// - `Uncorrelated`: a recorded id that is missing, of the wrong kind or
+    ///   roles, for another run, or already answered.
+    pub fn pending_demand(&self) -> PendingDemandKind {
+        let Some(id) = self.state.pending_event_id.as_deref() else {
+            return PendingDemandKind::None;
+        };
+        let Some(demand) = self
+            .events
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some(id))
+        else {
+            return PendingDemandKind::Uncorrelated;
+        };
+        let belongs = demand
+            .run_id
+            .as_deref()
+            .is_none_or(|r| Some(r) == self.run_id());
+        let is_request = demand.kind.ends_with("_REQUEST");
+        let has_roles = demand.from.is_some() && demand.to.is_some();
+        // A request already answered by a later reply is no longer pending.
+        let answered = self
+            .events
+            .iter()
+            .any(|e| e.in_reply_to.as_deref() == Some(id));
+        if belongs && is_request && has_roles && !answered {
+            PendingDemandKind::Correlated
+        } else {
+            PendingDemandKind::Uncorrelated
         }
+    }
+
+    /// Whether the run's status is one that legitimately awaits a pending
+    /// request (a verdict). At these phases a `Complete` recovery requires a
+    /// correlated pending demand; at any other phase the legitimate evidence is
+    /// the absence of one (A2A-US-015 D3 `required_evidence`).
+    pub fn awaits_pending_request(&self) -> bool {
+        matches!(self.state.status.as_str(), "PLAN_REVIEW" | "REVIEWING")
     }
 
     /// The agent that drives this run, pinned from the launcher. A lifecycle

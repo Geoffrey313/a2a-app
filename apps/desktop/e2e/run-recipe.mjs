@@ -521,6 +521,7 @@ function tauriStub(fixture) {
             attached,
             canonical_run_id: attached ? 'canon-preview' : undefined,
             pending_demand: 'none',
+            journal_repaired_bytes: 0,
             pending_action: cur.action,
             cancellation:
               cur.state === 'stopped'

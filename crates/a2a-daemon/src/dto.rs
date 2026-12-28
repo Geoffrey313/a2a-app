@@ -163,6 +163,10 @@ pub struct RecoveryView {
     pub cancellation: Option<CancellationView>,
     pub inventory: InventoryOutcome,
     pub sessions: Vec<SessionView>,
+    /// Bytes the local journal repaired at the last open (D3): nonzero means a
+    /// restart truncated a partial tail, surfaced with the restored state.
+    #[serde(default)]
+    pub journal_repaired_bytes: u64,
     pub result: RecoveryResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_condition: Option<String>,

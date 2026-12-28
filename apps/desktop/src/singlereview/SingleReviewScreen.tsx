@@ -5,6 +5,7 @@ import type { SingleReview } from './useSingleReview';
 import type { RunLifecycle } from './useRunLifecycle';
 import type {
   ControlStatus,
+  ExecSession,
   FlowState,
   InventoryOutcome,
   PendingDemand,
@@ -177,6 +178,26 @@ const PENDING_DEMAND_LABEL: Record<PendingDemand, string> = {
   uncorrelated: 'not correlated',
 };
 
+// Classify sessions from the outcome of the same inventory and their observed
+// state (A2A-US-015 D3/D5). A cached or transportless inventory cannot verify
+// any session now, so all are unverifiable. On a live observation, occupied
+// sessions are kept and exited or missing ones are absent after the inventory.
+function sessionBreakdown(
+  sessions: ExecSession[],
+  inventory: InventoryOutcome,
+): { kept: number; absent: number; unverifiable: number } {
+  if (inventory !== 'observed') {
+    return { kept: 0, absent: 0, unverifiable: sessions.length };
+  }
+  let kept = 0;
+  let absent = 0;
+  for (const s of sessions) {
+    if (s.state === 'live' || s.state === 'idle' || s.state === 'working') kept += 1;
+    else absent += 1; // 'exited' or 'unavailable': gone from the live observation
+  }
+  return { kept, absent, unverifiable: 0 };
+}
+
 // How the coordinator's confirmation of a published action reads, kept distinct
 // from the daemon's own committed state: an accepted action is published but
 // not yet honored, a succeeded one has been acknowledged by the coordinator.
@@ -224,9 +245,16 @@ function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLife
       </p>
 
       {loadError && (
-        <p role="alert" className={styles.error}>
-          {loadError}
-        </p>
+        <div role="alert" className={styles.error}>
+          <p>{loadError}</p>
+          {/* Keep a reload of the lifecycle context reachable even when the
+              recovery view was invalidated (a stale-context refusal whose
+              refresh failed): the operator can retry the read without any
+              automatic replay of the refused command. */}
+          <Button variant="default" onClick={() => void reload()} loading={busy}>
+            Reload lifecycle
+          </Button>
+        </div>
       )}
 
       {recovery && (
@@ -236,23 +264,29 @@ function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLife
             return <StatusIndicator status={rp.status} label={rp.label} />;
           })()}
           {(() => {
-            // Classify the run's sessions so the card shows kept, absent and
-            // unverifiable counts, not just a total: a recovery read must show
-            // what the inventory actually knows about each session.
-            const kept = recovery.sessions.filter((s) =>
-              s.state === 'live' || s.state === 'idle' || s.state === 'working',
-            ).length;
-            const absent = recovery.sessions.filter((s) => s.state === 'exited').length;
-            const unverifiable = recovery.sessions.filter((s) => s.state === 'unavailable').length;
+            // Classify the run's sessions from the outcome of this same
+            // inventory, not the raw state alone (D3/D5). When the inventory was
+            // only served from cache or had no transport, no session can be
+            // verified now, so every one is unverifiable. On a live observation,
+            // an occupied session is kept, and an exited or missing one is
+            // absent after the inventory.
+            const b = sessionBreakdown(recovery.sessions, recovery.inventory);
             return (
               <p className={styles.help}>
-                {INVENTORY_LABEL[recovery.inventory]} · sessions: {kept} kept, {absent} absent,{' '}
-                {unverifiable} unverifiable · pending request:{' '}
+                {INVENTORY_LABEL[recovery.inventory]} · sessions: {b.kept} kept, {b.absent} absent,{' '}
+                {b.unverifiable} unverifiable · pending request:{' '}
                 {PENDING_DEMAND_LABEL[recovery.pending_demand]} · version {recovery.cursor}.
                 {recovery.resume_condition ? ` ${recovery.resume_condition}.` : ''}
               </p>
             );
           })()}
+          {recovery.journal_repaired_bytes > 0 && (
+            <p className={styles.help}>
+              Journal repaired on restart: {recovery.journal_repaired_bytes} byte
+              {recovery.journal_repaired_bytes === 1 ? '' : 's'} of a partial tail were dropped before
+              the state was restored.
+            </p>
+          )}
           {control && !control.no_applicable_action && control.action && (
             <p className={styles.help}>
               Daemon intent: <span className={styles.mono}>{control.action.command}</span> ·

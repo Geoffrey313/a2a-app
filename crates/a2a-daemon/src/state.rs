@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +38,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agents_store::AgentsStore;
-use crate::canonical_run::{CanonicalError, CanonicalRun};
+use crate::canonical_run::{CanonicalError, CanonicalRun, PendingDemandKind};
 use crate::config::DaemonConfig;
 use crate::control_store::{
     AckDecision, ControlAction, ControlCommand, ControlStatus, ControlStore,
@@ -90,6 +91,17 @@ pub enum SubmitError {
     UnknownSession,
     Rejected(CommandError),
     Persist(io::Error),
+}
+
+/// How a run's required Git evidence stands at a recovery read (A2A-US-015 D3).
+/// `Concordant`: the base pinned at attach still matches the run's current base.
+/// `Divergent`: the base moved since attachment. `Unverifiable`: a required base
+/// is missing, so the context cannot be reconciled at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitEvidence {
+    Concordant,
+    Divergent,
+    Unverifiable,
 }
 
 /// Why a run-scoped lifecycle control action (pause/resume/cancel) was refused.
@@ -157,6 +169,11 @@ struct Inner {
     flows: FlowStore,
     reviews: ReviewStore,
     control: ControlStore,
+    /// Bytes the local event journal dropped repairing a partial tail at open
+    /// (A2A-US-015 D3). Captured by the daemon bootstrap and surfaced in the
+    /// recovery view so the operator sees that a restart repaired the journal.
+    /// Zero in constructors that do not open a durable journal.
+    journal_repaired_bytes: AtomicU64,
 }
 
 impl AppState {
@@ -284,8 +301,17 @@ impl AppState {
                 flows,
                 reviews,
                 control,
+                journal_repaired_bytes: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Record the bytes the local journal repaired at open, from the daemon
+    /// bootstrap's `FileEventLog::open` outcome, so recovery can report it.
+    pub fn record_journal_repaired(&self, bytes: u64) {
+        self.inner
+            .journal_repaired_bytes
+            .store(bytes, Ordering::Relaxed);
     }
 
     /// Build state with explicit execution stores and transport, used by tests
@@ -1469,16 +1495,19 @@ impl AppState {
         }
         // Resume is opposable to the same recovery verdict the view reports
         // (D3), not a weaker predicate: for a run attached to a coordinator,
-        // refuse unless recovery is Complete for this run. A locally-driven
-        // (unattached) run has no coordinator to reconcile with, so the local
-        // engine transition alone governs it. The verdict is evaluated before
-        // the engine lock is taken, since it reads the inventory asynchronously.
+        // refuse unless recovery is Complete for this run. The verdict must also
+        // apply to the version this mutation commits: the recovery read happens
+        // before the engine lock (it reads the inventory asynchronously), so its
+        // cursor is tied to `expected_version` here, and the lock below refuses
+        // if the engine has since moved (Stale). A locally-driven (unattached)
+        // run has no coordinator to reconcile with, so the local engine
+        // transition alone governs it.
         if command == ControlCommand::Resume && self.inner.reviews.attachment(run_id).is_some() {
             let recovery = self
                 .recovery_view(run_id)
                 .await
                 .map_err(|_| LifecycleError::ReconciliationIncomplete)?;
-            if recovery.result != RecoveryResult::Complete {
+            if recovery.result != RecoveryResult::Complete || recovery.cursor != expected_version {
                 return Err(LifecycleError::ReconciliationIncomplete);
             }
         }
@@ -1653,6 +1682,7 @@ impl AppState {
     /// settled verdict with the condition a resume awaits. This observability
     /// read may consult the live inventory; the pause/resume/cancel commands
     /// never do (D2).
+    #[allow(clippy::too_many_lines)]
     pub async fn recovery_view(&self, app_run_id: &str) -> Result<RecoveryView, ReviewError> {
         let record = self
             .committed_flow(app_run_id)
@@ -1675,23 +1705,38 @@ impl AppState {
         let pending_event_id = run
             .as_ref()
             .and_then(|r| r.state().pending_event_id().map(str::to_string));
-        // Correlate the pending demand to the journal (D3): a recorded pending
-        // request with no matching envelope does not settle recovery.
-        let pending_demand = match &run {
-            Some(r) if r.state().pending_event_id().is_none() => PendingDemand::None,
-            Some(r) if r.pending_is_correlated() => PendingDemand::Correlated,
-            Some(_) => PendingDemand::Uncorrelated,
-            None => PendingDemand::None,
+        // Correlate the pending demand to the journal (D3). A recorded demand is
+        // read as settled only when it is a genuine, still-open request of this
+        // run; a missing id, a historical verdict, or a wrong-role envelope is
+        // Uncorrelated. Whether a legitimate absence (None) settles recovery is a
+        // per-phase decision below, not here.
+        let pending_kind = run
+            .as_ref()
+            .map(CanonicalRun::pending_demand)
+            .unwrap_or(PendingDemandKind::None);
+        let pending_demand = match pending_kind {
+            PendingDemandKind::None => PendingDemand::None,
+            PendingDemandKind::Correlated => PendingDemand::Correlated,
+            PendingDemandKind::Uncorrelated => PendingDemand::Uncorrelated,
         };
-        // Git concordance: the canonical base recorded at attach must still match
-        // the run's current base. A base that diverged after attachment is not
-        // concordant; a legacy attachment with no recorded base cannot detect it.
-        let git_concordant = match (
+        // A pending request is required evidence only at phases that await a
+        // verdict; elsewhere its legitimate absence is the evidence.
+        let awaits_request = run
+            .as_ref()
+            .is_some_and(CanonicalRun::awaits_pending_request);
+        // Git evidence (D3): the base pinned at attach must still match the run's
+        // current base. Required Git evidence that is missing (no base pinned at
+        // attach, including a legacy attachment, or the run's base gone) is not
+        // verifiable; a base that moved is divergent.
+        let git_evidence = match (
             attachment.as_ref().and_then(|a| a.base_sha.as_deref()),
             run.as_ref().and_then(|r| r.state().git_base_sha()),
         ) {
-            (Some(attached_base), Some(current_base)) => attached_base == current_base,
-            _ => true,
+            (Some(attached_base), Some(current_base)) if attached_base == current_base => {
+                GitEvidence::Concordant
+            }
+            (Some(_), Some(_)) => GitEvidence::Divergent,
+            _ => GitEvidence::Unverifiable,
         };
 
         let current = self.inner.control.current_for_run(app_run_id);
@@ -1727,13 +1772,20 @@ impl AppState {
 
         // The recovery verdict is the single result the Resume gate consumes
         // (D3). For an attached run it is Complete only when the identity
-        // revalidates, this call observed a live inventory, the pending demand
-        // correlates (or is legitimately absent), the control action the run
+        // revalidates, this call observed a live inventory, the per-phase
+        // pending-demand evidence holds (a correlated request where one is
+        // awaited, a legitimate absence elsewhere), the control action the run
         // published has been honored by the coordinator (or there is none), and
-        // the canonical base still matches the attachment. A cached or absent
+        // the required Git evidence is present and concordant. A cached or absent
         // inventory does not settle recovery: the call does not know the live
-        // sessions. A locally-driven run has no coordinator to reconcile with,
-        // so its lifecycle is governed by the local engine, not this verdict.
+        // sessions. Missing required Git evidence is Unverifiable, not Complete.
+        // A locally-driven run has no coordinator to reconcile with, so its
+        // lifecycle is governed by the local engine, not this verdict.
+        let phase_demand_ok = if awaits_request {
+            pending_kind == PendingDemandKind::Correlated
+        } else {
+            pending_kind != PendingDemandKind::Uncorrelated
+        };
         let (result, resume_condition) = if attachment.is_none() {
             (
                 RecoveryResult::Unverifiable,
@@ -1755,14 +1807,13 @@ impl AppState {
                 "no live session inventory is available to verify this run; retry when its host reconnects"
             };
             (RecoveryResult::Incomplete, Some(condition.into()))
-        } else if pending_demand == PendingDemand::Uncorrelated {
-            (
-                RecoveryResult::Incomplete,
-                Some(
-                    "a recorded pending request is not correlated in the run journal; reconcile before resuming"
-                        .into(),
-                ),
-            )
+        } else if !phase_demand_ok {
+            let condition = if awaits_request {
+                "this phase awaits a verdict but no correlated pending request is recorded; reconcile before resuming"
+            } else {
+                "a recorded pending request is not correlated in the run journal; reconcile before resuming"
+            };
+            (RecoveryResult::Incomplete, Some(condition.into()))
         } else if current
             .as_ref()
             .is_some_and(|a| a.status != ControlStatus::Succeeded)
@@ -1774,7 +1825,15 @@ impl AppState {
                         .into(),
                 ),
             )
-        } else if !git_concordant {
+        } else if git_evidence == GitEvidence::Unverifiable {
+            (
+                RecoveryResult::Unverifiable,
+                Some(
+                    "the run's base commit cannot be verified against the attachment; re-attach before resuming"
+                        .into(),
+                ),
+            )
+        } else if git_evidence == GitEvidence::Divergent {
             (
                 RecoveryResult::Incomplete,
                 Some(
@@ -1798,6 +1857,7 @@ impl AppState {
             cancellation,
             inventory,
             sessions,
+            journal_repaired_bytes: self.inner.journal_repaired_bytes.load(Ordering::Relaxed),
             result,
             resume_condition,
         })
@@ -2483,6 +2543,7 @@ fn control_command_of(kind: EventKind) -> Option<ControlCommand> {
 /// fails startup rather than resuming on corrupt data.
 pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let opened = FileEventLog::open(&config.data_dir)?;
+    let repaired_bytes = opened.repaired_bytes;
     let engine = Engine::replay(&opened.events)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let agents = AgentsStore::open(&config.data_dir)?;
@@ -2515,6 +2576,7 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         reviews,
         control,
     );
+    app.record_journal_repaired(repaired_bytes);
     app.reconcile_launches();
     app.reconcile_control_actions();
     Ok(app)
@@ -3542,6 +3604,34 @@ mod review_tests {
         .unwrap();
     }
 
+    /// Remove a canonical run's recorded base commit, to model required Git
+    /// evidence that disappeared after the attachment pinned it.
+    fn clear_canonical_base(dir: &Path) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"] = serde_json::json!({});
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Overwrite a canonical run's recorded status, to drive the per-phase
+    /// recovery evidence rule.
+    fn rewrite_canonical_status(dir: &Path, status: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["status"] = serde_json::Value::String(status.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn attach_binds_by_content_and_cycle_is_traceable() {
         let (app, run_id, body, base, repo) = launched().await;
@@ -4543,6 +4633,53 @@ mod review_tests {
                 .resume_condition
                 .as_deref()
                 .is_some_and(|c| c.contains("diverged")));
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // The recovery verdict applies per-phase evidence and refuses a bogus
+    // demand or a vanished Git base (C015-01, D3), on a live inventory.
+    #[tokio::test]
+    async fn recovery_refuses_a_bogus_demand_or_vanished_base() {
+        // 1) A phase that awaits a verdict (REVIEWING) with no pending demand is
+        //    not settled: the absence is not legitimate there.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_status(&dir, "REVIEWING");
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::None);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) A pending id that points at a historical verdict (CODE_APPROVED),
+        //    not a request, does not correlate: Uncorrelated, Incomplete.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-code".into()); // the journaled CODE_APPROVED
+            fixture.write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) The Git base pinned at attach then disappears: required evidence is
+        //    missing, so recovery is Unverifiable (not Complete).
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            clear_canonical_base(&dir);
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Unverifiable);
             std::fs::remove_dir_all(&base).ok();
         }
     }
