@@ -123,6 +123,36 @@ it('pauses then resumes a run, driving the version the command carries', async (
   ]);
 });
 
+it('disables Resume while the recovery is not complete', async () => {
+  // A paused run whose recovery is Unverifiable (for instance unattached after a
+  // restart): the run-scoped Resume route would refuse it, so the card must not
+  // offer Resume. This keeps the UI aligned with the daemon guard (C015-05).
+  h.invoke.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case 'flow_cycle':
+        return Promise.resolve(unattachedCycle());
+      case 'open_session':
+        return Promise.resolve({ session_id: 's', protocol_version: 1, state: 'paused', cursor: 2 });
+      case 'flow_recovery':
+        return Promise.resolve({
+          ...recovery('paused', 2),
+          attached: false,
+          canonical_run_id: undefined,
+          result: 'unverifiable',
+          resume_condition: 'the run is not attached to a coordinator; attach it before resuming',
+        });
+      case 'flow_control':
+        return Promise.resolve({ run_id: RUN, no_applicable_action: true });
+      default:
+        return Promise.reject(new Error(`unexpected ${cmd}`));
+    }
+  });
+
+  renderScreen();
+  const resume = await screen.findByRole('button', { name: 'Resume' });
+  await waitFor(() => expect(resume).toBeDisabled());
+});
+
 it('surfaces a typed refusal (stale version) as a described action error', async () => {
   h.invoke.mockImplementation((cmd: string) => {
     switch (cmd) {

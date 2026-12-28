@@ -315,7 +315,7 @@ function LifecycleCard({ runId, lifecycle }: { runId: string; lifecycle: RunLife
             </Button>
             <Button
               variant="default"
-              disabled={state !== 'paused'}
+              disabled={state !== 'paused' || recovery.result !== 'complete'}
               loading={busy}
               onClick={() => void resume()}
             >

@@ -477,6 +477,11 @@ function tauriStub(fixture) {
             throw `stale: the run has advanced; its current version is ${cur.cursor}`;
           }
           if (cur.state === 'stopped') throw 'terminal: the flow is stopped';
+          // The run-scoped Resume route consumes a Complete recovery (D1/D3):
+          // an unattached run is Unverifiable, so the route refuses it.
+          if (args.command === 'resume' && !attachedRuns.has(args.runId)) {
+            throw 'reconciliation_incomplete: recovery is not complete for this run';
+          }
           const next =
             args.command === 'pause'
               ? 'paused'
@@ -529,7 +534,10 @@ function tauriStub(fixture) {
                 : undefined,
             inventory: 'observed',
             sessions: [],
-            result: 'complete',
+            result: attached ? 'complete' : 'unverifiable',
+            resume_condition: attached
+              ? undefined
+              : 'the run is not attached to a coordinator; attach it before resuming',
           };
         }
         case 'conclude_flow': {
@@ -1031,9 +1039,12 @@ async function main() {
       await expectText(page.getByRole('heading', { name: 'Run details' }), 'Run details');
       await capture(page, `single-review-detail-${colorScheme}.png`);
 
-      // Lifecycle & recovery: pause then resume the run. Each is a durable,
+      // Lifecycle & recovery: pause the run, then resume it. Each is a durable,
       // versioned intent the card publishes and reflects from the observed
-      // state; Resume is enabled only once the run reads as paused.
+      // state. The run-scoped Resume consumes a Complete recovery (D1/D3): while
+      // the run is unattached its recovery is Unverifiable, so Resume stays
+      // disabled; it becomes available only after the run is attached and its
+      // recovery reconciles.
       await expectText(
         page.getByRole('heading', { name: 'Lifecycle & recovery' }),
         'Lifecycle & recovery',
@@ -1041,18 +1052,28 @@ async function main() {
       await page.getByRole('button', { name: 'Pause' }).click();
       const resumeBtn = page.getByRole('button', { name: 'Resume' });
       await resumeBtn.waitFor();
+      // Unattached: recovery is not complete, so the route would refuse Resume
+      // and the card disables it.
+      await expect(resumeBtn).toBeDisabled();
       await capture(page, `single-review-paused-${colorScheme}.png`);
-      await resumeBtn.click();
-      await page.getByRole('button', { name: 'Pause' }).waitFor();
-      await capture(page, `single-review-resumed-${colorScheme}.png`);
 
-      // Attach the canonical run; the five phases then render.
+      // Attach the canonical run; the five phases then render and recovery can
+      // verify, so Resume becomes available.
       await page.getByLabel('Canonical run directory').fill('/runs/preview/A2A-US-013');
       await page.getByRole('button', { name: 'Attach' }).click();
       // The phase heading, matched exactly so the "implementation" evidence badge
       // and the implementation.md reference do not make the locator ambiguous.
       await expectText(page.getByText('Implementation', { exact: true }), 'Implementation');
       await capture(page, `single-review-phases-${colorScheme}.png`);
+
+      // Refresh the lifecycle so the recovery read reflects the attachment, then
+      // resume now that recovery is Complete for this version. Scope the Refresh
+      // to the lifecycle card's button row (the shell header has its own).
+      await resumeBtn.locator('..').getByRole('button', { name: 'Refresh' }).click();
+      await expect(resumeBtn).toBeEnabled();
+      await resumeBtn.click();
+      await page.getByRole('button', { name: 'Pause' }).waitFor();
+      await capture(page, `single-review-resumed-${colorScheme}.png`);
 
       // Concluding is offered once the guard is satisfied, but the writeback is
       // still pending at the harness, so the attempt is refused.

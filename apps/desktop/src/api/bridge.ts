@@ -1211,6 +1211,16 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       if (current.state === 'stopped') {
         return Promise.reject({ kind: 'api', code: 'terminal', message: 'The flow is stopped.' });
       }
+      // The run-scoped Resume route consumes a Complete recovery (D1/D3): an
+      // unattached run has an Unverifiable recovery, so the route refuses it,
+      // matching the daemon. Pause and Cancel do not reconcile.
+      if (command === 'resume' && !attachedPreviewRuns.has(runId)) {
+        return Promise.reject({
+          kind: 'api',
+          code: 'reconciliation_incomplete',
+          message: 'Recovery is not complete for this run; reconcile before resuming.',
+        });
+      }
       const next: FlowState =
         command === 'pause' ? 'paused' : command === 'resume' ? 'running' : 'stopped';
       const allowed =
@@ -1285,7 +1295,10 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
             : undefined,
         inventory: 'observed',
         sessions: [],
-        result: 'complete',
+        result: attached ? 'complete' : 'unverifiable',
+        resume_condition: attached
+          ? undefined
+          : 'the run is not attached to a coordinator; attach it before resuming',
       };
       return Promise.resolve(view as unknown as T);
     }

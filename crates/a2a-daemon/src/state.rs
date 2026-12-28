@@ -1629,19 +1629,82 @@ impl AppState {
         if self.reopen_attached(&attachment).is_err() {
             return none(None);
         }
-        match self.inner.control.current_for_run(app_run_id) {
-            Some(action) => ControlView {
-                run_id: app_run_id.to_string(),
-                canonical_run_id: Some(attachment.canonical_run_id.clone()),
-                action: Some(ControlActionView {
-                    action_id: action.action_id,
-                    command: action.command,
-                    applicable_at_cursor: action.applicable_at_cursor.unwrap_or(0),
-                    status: action.status,
-                }),
-                no_applicable_action: false,
+        // The journal is the authority (D1, §3bis): reconcile the projection from
+        // it first, so a committed action whose projection side-write failed is
+        // rebuilt and supersedes the earlier one it replaced.
+        self.reconcile_control_actions();
+        // The run's latest committed control action, read from the journal
+        // itself. A later committed action makes an earlier one inapplicable at
+        // the next append, so the latest in the journal is the only one a
+        // consumer may see. When there is none, there is no control to publish.
+        let Some((journal_action_id, journal_command, journal_seq)) =
+            self.latest_control_in_journal(app_run_id)
+        else {
+            return none(Some(attachment.canonical_run_id));
+        };
+        // Prefer the projection row when it already reflects that latest action
+        // (it carries the full status, including any acknowledgment). Otherwise
+        // publish the journal's latest action directly, marked as needing
+        // reconciliation, so a superseded earlier action is never published and
+        // an unpublishable committed control stays distinct from no control.
+        let action = match self.inner.control.get(&journal_action_id) {
+            Some(a)
+                if a.applicable_at_cursor == Some(journal_seq)
+                    && matches!(
+                        a.status,
+                        ControlStatus::Accepted
+                            | ControlStatus::Succeeded
+                            | ControlStatus::NeedsReconciliation
+                    ) =>
+            {
+                ControlActionView {
+                    action_id: a.action_id,
+                    command: a.command,
+                    applicable_at_cursor: a.applicable_at_cursor.unwrap_or(journal_seq),
+                    status: a.status,
+                }
+            }
+            _ => ControlActionView {
+                action_id: journal_action_id,
+                command: journal_command,
+                applicable_at_cursor: journal_seq,
+                status: ControlStatus::NeedsReconciliation,
             },
-            None => none(Some(attachment.canonical_run_id)),
+        };
+        ControlView {
+            run_id: app_run_id.to_string(),
+            canonical_run_id: Some(attachment.canonical_run_id.clone()),
+            action: Some(action),
+            no_applicable_action: false,
+        }
+    }
+
+    /// The run's latest committed control action read from the journal itself
+    /// (the highest-sequence lifecycle event bound to this run), as action id,
+    /// command and committing cursor. The journal is the authority for which
+    /// action is current, independent of the projection's side writes.
+    fn latest_control_in_journal(&self, app_run_id: &str) -> Option<(String, ControlCommand, u64)> {
+        let mut cursor = 0u64;
+        let mut latest: Option<(String, ControlCommand, u64)> = None;
+        loop {
+            let events = match self.events_since(cursor, 256) {
+                Ok(events) if !events.is_empty() => events,
+                _ => return latest,
+            };
+            for event in &events {
+                let (Some(action_id), Some(run_id)) =
+                    (event.action_id.as_deref(), event.launch_id.as_deref())
+                else {
+                    continue;
+                };
+                if run_id != app_run_id {
+                    continue;
+                }
+                if let Some(command) = control_command_of(event.kind) {
+                    latest = Some((action_id.to_string(), command, event.seq));
+                }
+            }
+            cursor = events.last().map(|e| e.seq)?;
         }
     }
 
@@ -5388,6 +5451,72 @@ mod review_tests {
             .await
             .expect_err("resume refused on unverifiable recovery");
         assert!(matches!(err, LifecycleError::ReconciliationIncomplete));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // When a later control action is committed to the journal but its projection
+    // side-write did not land, the read point publishes the journal's latest
+    // action, never the superseded earlier one, and a late receipt for that
+    // superseded action confirms nothing (C015-03 i9, D1/§3bis).
+    #[tokio::test]
+    async fn current_control_publishes_the_journal_latest_not_a_superseded_action() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+        assert_eq!(paused.applicable_at_cursor, v1 + 1);
+
+        // Commit a Cancel to the journal only, bypassing the control projection:
+        // this models a projection side-write that failed after a durable append.
+        let cancel_id = "cancel-lost-projection".to_string();
+        {
+            let mut engine = app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+        }
+
+        // The read point publishes the journal's latest action (Cancel at v1+2),
+        // never the superseded Pause at v1+1.
+        let view = app.current_control(&run_id);
+        assert_eq!(view.canonical_run_id.as_deref(), Some(canonical.as_str()));
+        let action = view.action.expect("an action is published");
+        assert_eq!(action.command, ControlCommand::Cancel);
+        assert_eq!(action.action_id, cancel_id);
+        assert_eq!(action.applicable_at_cursor, v1 + 2);
+
+        // A late receipt for the superseded Pause confirms nothing.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        app.reconcile_control_receipts(&run_id);
+        assert_ne!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded
+        );
         std::fs::remove_dir_all(&base).ok();
     }
 
