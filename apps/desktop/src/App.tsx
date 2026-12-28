@@ -6,6 +6,7 @@ import {
   FileText,
   FolderGit2,
   GitPullRequestArrow,
+  LayoutDashboard,
   PlusCircle,
   Radio,
   Rocket,
@@ -28,6 +29,7 @@ import { ProjectsView } from './projects/ProjectsView';
 import { NewFlowEntry } from './projects/NewFlowEntry';
 import { NewFlowScreen } from './newflow/NewFlowScreen';
 import { ActiveFlowsScreen } from './activeflows/ActiveFlowsScreen';
+import { OverviewScreen } from './overview/OverviewScreen';
 import { SingleReviewScreen, RunContextBody } from './singlereview/SingleReviewScreen';
 import { useSingleReview } from './singlereview/useSingleReview';
 import { useFlowReviews } from './reviews/useFlowReviews';
@@ -43,6 +45,7 @@ import { useSpecSource } from './useSpecSource';
 import { openSession } from './api/ipc';
 
 type View =
+  | 'overview'
   | 'flow'
   | 'newflow'
   | 'activeflows'
@@ -61,6 +64,7 @@ const NAV: SidebarGroup[] = [
   {
     id: 'nav',
     items: [
+      { id: 'overview', label: 'Overview', icon: <LayoutDashboard size={15} /> },
       { id: 'flow', label: 'Flow', icon: <Activity size={15} /> },
       { id: 'newflow', label: 'New flow', icon: <PlusCircle size={15} /> },
       { id: 'activeflows', label: 'Active flows', icon: <Radio size={15} /> },
@@ -79,7 +83,7 @@ const NAV: SidebarGroup[] = [
 ];
 
 export default function App() {
-  const [view, setView] = useState<View>('flow');
+  const [view, setView] = useState<View>('overview');
   // The run opened in Run details, selected from Active Flows.
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
   // The single-review cycle is owned here so the shell inspector and the Run
@@ -162,6 +166,14 @@ export default function App() {
           ) : undefined
         }
       >
+        {view === 'overview' && (
+          <OverviewScreen
+            onOpenRun={(runId) => {
+              setSelectedRun(runId);
+              setView('single-review');
+            }}
+          />
+        )}
         {view === 'flow' && <FlowView />}
         {view === 'newflow' && (
           <NewFlowScreen intent={shownIntent} onLaunched={() => setView('activeflows')} />

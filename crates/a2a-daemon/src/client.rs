@@ -23,18 +23,37 @@ use reqwest::Client;
 
 use crate::agents_store::ProfileInput;
 use crate::dto::{
-    ApiError, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest, ConcludeOutcome,
-    ConcludeRequest, DiagnosticsReport, EngineProfileDto, EventsPage, FlowLaunchRequest,
-    FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome, MultiAuditView, NewVersionRequest,
-    PreflightView, ResolvedSpec, ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail,
-    SkillSummary, SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorkspaceExport,
-    WorktreeRemoveRequest,
+    ApiError, ArtifactReadView, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest,
+    ConcludeOutcome, ConcludeRequest, DiagnosticsReport, EngineProfileDto, EventsPage,
+    FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome, MultiAuditView,
+    NewVersionRequest, OverviewView, PreflightView, ResolvedSpec, ReviewCycleView,
+    RunArtifactsView, RunEventsView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
+    SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest,
+    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorkspaceExport, WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
 use crate::tickets_store::{TicketInput, TicketPatch};
 
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
+
+/// A finite ceiling for a single run or overview read. The shared async client
+/// has no default timeout; without this a daemon that accepts the connection
+/// then stops responding would leave a read in flight forever, and the live
+/// views skip a tick while a read is in flight, so no later tick or Refresh
+/// could recover. It bounds one read attempt only, not the event stream.
+const READ_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The finite deadline applied to each periodic read, so a daemon that accepts
+/// the connection but stops responding cannot pin a read in flight forever and
+/// block the next tick. Tests shorten it through an override to avoid waiting
+/// the production deadline; release builds always use the constant.
+fn read_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = test_read_timeout::get() {
+        return d;
+    }
+    READ_TIMEOUT
+}
 
 /// A desktop-channel client failure.
 #[derive(Debug)]
@@ -776,8 +795,15 @@ pub async fn flow_launch(
 }
 
 /// List the launched flows for the Active Flows view.
+/// List the launched flows. Active Flows polls this periodically, so it carries
+/// the finite read deadline too: a daemon that accepts the connection then stops
+/// responding must not pin the list read in flight and starve the next tick.
 pub async fn list_flows(client: &Client, base: &str) -> Result<Vec<FlowRunView>, ClientError> {
-    let resp = client.get(format!("{base}/api/v1/flows")).send().await?;
+    let resp = client
+        .get(format!("{base}/api/v1/flows"))
+        .timeout(read_timeout())
+        .send()
+        .await?;
     decode_json(resp).await
 }
 
@@ -804,6 +830,7 @@ pub async fn flow_cycle(
 ) -> Result<ReviewCycleView, ClientError> {
     let resp = client
         .get(format!("{base}/api/v1/flows/{run_id}/cycle"))
+        .timeout(read_timeout())
         .send()
         .await?;
     decode_json(resp).await
@@ -820,6 +847,73 @@ pub async fn flow_audits(
         .send()
         .await?;
     decode_json(resp).await
+}
+
+pub async fn overview(client: &Client, base: &str) -> Result<OverviewView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/overview"))
+        .timeout(read_timeout())
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+pub async fn flow_events(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<RunEventsView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/events"))
+        .timeout(read_timeout())
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+pub async fn flow_artifacts(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<RunArtifactsView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/artifacts"))
+        .timeout(read_timeout())
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+pub async fn read_artifact(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+    artifact_ref: &str,
+) -> Result<ArtifactReadView, ClientError> {
+    let resp = client
+        .get(format!(
+            "{base}/api/v1/flows/{run_id}/artifacts/read?ref={}",
+            encode_query(artifact_ref)
+        ))
+        .timeout(read_timeout())
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Percent-encode a query value, keeping only the unreserved set literal. Used
+/// for the artifact reference so a `/` in a report path is carried intact.
+fn encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// Conclude a run, naming the authorized writeback target.
@@ -990,5 +1084,149 @@ impl SseDecoder {
             }
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod test_read_timeout {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<Duration> {
+        OVERRIDE.with(|c| c.get())
+    }
+
+    /// Sets a shorter read deadline for the current thread and restores it on
+    /// drop, so a timeout test does not wait the production deadline and does
+    /// not leak the override into other tests.
+    pub(super) struct Guard;
+
+    pub(super) fn set(d: Duration) -> Guard {
+        OVERRIDE.with(|c| c.set(Some(d)));
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE.with(|c| c.set(None));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // Accepts one connection and holds it open without ever writing a response,
+    // modelling a daemon that accepts the socket then stops responding.
+    fn spawn_stalled_server() -> (String, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            if let Ok((stream, _)) = listener.accept() {
+                held.push(stream); // keep the connection alive, never respond
+            }
+            let _ = stop_rx.recv(); // park until the test releases the server
+            drop(held);
+        });
+        (format!("http://127.0.0.1:{port}"), stop_tx)
+    }
+
+    // Accepts one connection, reads the request headers, then returns a valid
+    // bounded events response, modelling the run becoming reachable again.
+    fn spawn_responsive_server(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                read_request_head(&mut stream);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn read_request_head(stream: &mut TcpStream) {
+        let mut buf = [0u8; 1024];
+        let mut seen = Vec::new();
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn periodic_read_times_out_then_recovers_when_the_run_responds() {
+        let client = Client::new();
+
+        // A stalled daemon must not pin the read in flight: the bounded deadline
+        // ends it as an error well before the production deadline.
+        let (stalled_base, stop) = spawn_stalled_server();
+        let _guard = test_read_timeout::set(Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let stalled = flow_events(&client, &stalled_base, "run-1").await;
+        assert!(stalled.is_err(), "a stalled read must surface an error");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the read must end on its own deadline, not hang"
+        );
+        let _ = stop.send(());
+
+        // The very next attempt against a responding run succeeds, so a timeout
+        // does not wedge the view.
+        let body = r#"{"app_run_id":"run-1","attached":false,"events":[],"truncated":false}"#;
+        let ok_base = spawn_responsive_server(body);
+        let recovered = flow_events(&client, &ok_base, "run-1")
+            .await
+            .expect("a responding run must read successfully after a timeout");
+        assert_eq!(recovered.app_run_id, "run-1");
+        assert!(!recovered.attached);
+    }
+
+    #[tokio::test]
+    async fn active_flows_list_read_times_out_then_recovers() {
+        let client = Client::new();
+
+        // The Active Flows list read is periodic too: a stalled daemon must not
+        // pin it in flight past the deadline.
+        let (stalled_base, stop) = spawn_stalled_server();
+        let _guard = test_read_timeout::set(Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let stalled = list_flows(&client, &stalled_base).await;
+        assert!(
+            stalled.is_err(),
+            "a stalled list read must surface an error"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the list read must end on its own deadline, not hang"
+        );
+        let _ = stop.send(());
+
+        // The next attempt against a responding daemon reads the list.
+        let ok_base = spawn_responsive_server("[]");
+        let flows = list_flows(&client, &ok_base)
+            .await
+            .expect("a responding daemon must list flows after a timeout");
+        assert!(flows.is_empty());
     }
 }

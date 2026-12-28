@@ -597,3 +597,165 @@ pub struct ConcludeOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
 }
+
+/// One projected entry of a run's event journal (L3).
+///
+/// Every field published here is safe by its type, format or provenance, never
+/// free text: `event_type` is a closed protocol set, `event_id`/`in_reply_to`
+/// are opaque run identifiers, `from`/`to` are terminal names, `iteration` and
+/// `plan_revision` are numbers, `commit` is a validated hexadecimal sha, and
+/// `artifact` is included only when it is a confined run-relative path. A value
+/// that does not meet its rule is omitted rather than passed through.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEventView {
+    pub event_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_revision: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+}
+
+/// The projected event list of a run, newest last, bounded to the served limit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEventsView {
+    pub app_run_id: String,
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<RunEventView>,
+    /// true when the journal had more entries than the served bound.
+    pub truncated: bool,
+}
+
+/// One entry in a run's curated artifact index (L3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRefView {
+    /// The run-relative reference used to open the artifact.
+    pub artifact_ref: String,
+    pub label: String,
+    /// structured | report | journal
+    pub category: String,
+    /// The preview class an open returns: `fields` or `unavailable`.
+    pub kind: String,
+    pub exists: bool,
+}
+
+/// The curated artifact index of a run. Only known references appear; opening
+/// any of them is governed by the per-class content rule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunArtifactsView {
+    pub app_run_id: String,
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ArtifactRefView>,
+}
+
+/// One controlled field of a structured artifact preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactField {
+    pub label: String,
+    pub value: String,
+}
+
+/// A read of one artifact, by preview class. Two classes only:
+///
+/// - `fields`: a structured projection of a known-schema artifact. `fields`
+///   carries whitelisted values, each controlled by type, format or provenance.
+///   No free-form body is ever transmitted.
+/// - `unavailable`: no body is transmitted. `reason` says why: free-form prose
+///   has no safe representation, the reference is not in the index, or the read
+///   was unsafe. The reference stays consultable in the index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactReadView {
+    pub app_run_id: String,
+    pub artifact_ref: String,
+    pub label: String,
+    /// `fields` | `unavailable`
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ArtifactField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Flow counts by engine state, for the Overview summary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlowCounts {
+    pub total: u32,
+    pub idle: u32,
+    pub running: u32,
+    pub paused: u32,
+    pub stopped: u32,
+}
+
+/// One Overview "needs attention" item, derived from a canonical actionable
+/// state of an attached run. Each item opens its run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionItem {
+    pub run_id: String,
+    pub project_id: String,
+    /// blocked | changes_requested | paused | unavailable
+    pub reason: String,
+    /// The canonical status label, for transparency (empty when unavailable).
+    #[serde(default)]
+    pub status_label: String,
+}
+
+/// A named, openable run reference for the Overview lists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRefView {
+    pub run_id: String,
+    pub project_id: String,
+    pub state: FlowState,
+    pub launched_at_ms: u64,
+}
+
+/// A compact host-health summary for the Overview.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostSummary {
+    pub total: u32,
+    pub connected: u32,
+    pub unreachable: u32,
+    pub stale: u32,
+}
+
+/// The honest local-first edition card (L1). There is no
+/// license, entitlement or deployment backend: `integrated` never means
+/// deployed (D2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditionView {
+    pub name: String,
+    pub mode: String,
+    pub integrated: bool,
+    pub note: String,
+}
+
+/// The Overview aggregate (L1). Composed server-side from flow
+/// records and cheap canonical status reads, with no Git resolution on this
+/// frequent path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewView {
+    pub flows: FlowCounts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_required: Vec<ActionItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_progress: Vec<RunRefView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<RunRefView>,
+    pub hosts: HostSummary,
+    pub sessions_working: u32,
+    pub edition: EditionView,
+}

@@ -32,6 +32,13 @@ use a2a_core::review_cycle::{
 use a2a_core::skills::content_hash;
 use serde::Deserialize;
 
+use crate::dto::{
+    ArtifactField, ArtifactReadView, ArtifactRefView, RunArtifactsView, RunEventView, RunEventsView,
+};
+
+/// The most events the projection serves for one run.
+const MAX_RUN_EVENTS: usize = 500;
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most any single run artifact may be before the reader refuses it.
 const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
@@ -237,6 +244,8 @@ struct Envelope {
     #[serde(default)]
     in_reply_to: Option<String>,
     #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
     requirements_sha256: Option<String>,
     #[serde(default)]
     plan_revision: Option<u32>,
@@ -342,6 +351,197 @@ impl CanonicalRun {
     /// The run's own canonical id, for the attachment identity check.
     pub fn run_id(&self) -> Option<&str> {
         self.launcher.run_id.as_deref()
+    }
+
+    /// Project this run's event journal into safe, display-ready entries
+    /// (L3). Only envelopes that belong to this run are projected,
+    /// and each field is published only when its type, format or provenance
+    /// makes it safe (see [`RunEventView`]); no free text is passed through. The
+    /// list keeps journal order (oldest first) and is bounded to the newest
+    /// `MAX_RUN_EVENTS`.
+    pub fn run_events(&self, app_run_id: &str) -> RunEventsView {
+        let mut events: Vec<RunEventView> = self
+            .events
+            .iter()
+            .filter(|e| self.belongs(e))
+            .map(|e| project_event(e, self.published_event_artifact(e)))
+            .collect();
+        let truncated = events.len() > MAX_RUN_EVENTS;
+        if truncated {
+            let drop = events.len() - MAX_RUN_EVENTS;
+            events.drain(0..drop);
+        }
+        RunEventsView {
+            app_run_id: app_run_id.to_string(),
+            attached: true,
+            events,
+            truncated,
+        }
+    }
+
+    /// The curated index of this run's artifacts (L3). The set is a
+    /// fixed list of known files plus the audit reports this run's own events
+    /// reference (never a directory scan). Each entry carries the preview class
+    /// an open would return: `fields` for a known-schema structured artifact,
+    /// `unavailable` for everything else. Presence is checked without reading the
+    /// body.
+    pub fn artifacts(&self, app_run_id: &str) -> RunArtifactsView {
+        // (reference, label, category, kind)
+        let fixed: [(&str, &str, &str, &str); 7] = [
+            ("launcher.json", "Launcher manifest", "structured", "fields"),
+            ("state.json", "Workflow state", "structured", "fields"),
+            ("events.jsonl", "Event journal", "journal", "unavailable"),
+            (
+                "requirements.md",
+                "Frozen requirements",
+                "report",
+                "unavailable",
+            ),
+            ("plan.md", "Plan", "report", "unavailable"),
+            (
+                "implementation.md",
+                "Implementation report",
+                "report",
+                "unavailable",
+            ),
+            (
+                "completion.md",
+                "Completion report",
+                "report",
+                "unavailable",
+            ),
+        ];
+        let mut items: Vec<ArtifactRefView> = fixed
+            .iter()
+            .map(|(r, label, category, kind)| ArtifactRefView {
+                artifact_ref: (*r).to_string(),
+                label: (*label).to_string(),
+                category: (*category).to_string(),
+                kind: (*kind).to_string(),
+                exists: self.confined_exists(Path::new(r)),
+            })
+            .collect();
+
+        // The audit reports this run cites in its own journal. Collected from
+        // verdict events whose cited report correlates to a review request of
+        // this run (see cited_audit_ref), deduplicated, in first-seen order.
+        for e in self.events.iter().filter(|e| self.belongs(e)) {
+            let Some(reference) = self.cited_audit_ref(e) else {
+                continue;
+            };
+            if items.iter().any(|i| i.artifact_ref == reference) {
+                continue;
+            }
+            let label = reference
+                .rsplit('/')
+                .next()
+                .unwrap_or(reference)
+                .to_string();
+            items.push(ArtifactRefView {
+                artifact_ref: reference.to_string(),
+                label,
+                category: "report".to_string(),
+                kind: "unavailable".to_string(),
+                exists: self.confined_exists(Path::new(reference)),
+            });
+        }
+
+        RunArtifactsView {
+            app_run_id: app_run_id.to_string(),
+            attached: true,
+            items,
+        }
+    }
+
+    /// Open one artifact under the per-class content rule. A reference
+    /// outside the curated index, a known-schema artifact that is present, or any
+    /// other reference each map to exactly one of two classes: a structured
+    /// `fields` projection whose values are controlled by type, format or
+    /// provenance, or `unavailable`, which transmits no body and states why. A
+    /// free-form prose body is never transmitted.
+    pub fn read_artifact(&self, app_run_id: &str, artifact_ref: &str) -> ArtifactReadView {
+        let index = self.artifacts(app_run_id);
+        let Some(item) = index.items.iter().find(|i| i.artifact_ref == artifact_ref) else {
+            return unavailable_read(
+                app_run_id,
+                artifact_ref,
+                artifact_ref,
+                "the reference is not in the run's artifact index",
+            );
+        };
+        if !item.exists {
+            return unavailable_read(
+                app_run_id,
+                artifact_ref,
+                &item.label,
+                "the artifact is not present",
+            );
+        }
+        // Structured artifacts are projected from the already-parsed, typed
+        // launcher and state, never from their raw bytes, so a value placed in a
+        // field outside the whitelist is never emitted.
+        let fields = match (item.category.as_str(), artifact_ref) {
+            ("structured", "launcher.json") => vec![
+                field(
+                    "User story",
+                    &safe_identifier_value(&self.launcher.user_story),
+                ),
+                field("Project", &safe_identifier_value(&self.launcher.project)),
+                field(
+                    "Review mode",
+                    &closed_set(&self.launcher.review_mode, KNOWN_REVIEW_MODES),
+                ),
+                field(
+                    "Decomposition",
+                    &closed_set(&self.launcher.decomposition, KNOWN_DECOMPOSITIONS),
+                ),
+            ],
+            ("structured", "state.json") => vec![
+                field("Status", &closed_set(&self.state.status, KNOWN_STATUSES)),
+                field("Plan revision", &self.state.plan.revision.to_string()),
+                field("Code iteration", &self.state.code.iteration.to_string()),
+            ],
+            _ => {
+                return unavailable_read(
+                    app_run_id,
+                    artifact_ref,
+                    &item.label,
+                    "free-form content has no safe preview representation; the reference is kept, the body is not transmitted",
+                );
+            }
+        };
+        ArtifactReadView {
+            app_run_id: app_run_id.to_string(),
+            artifact_ref: artifact_ref.to_string(),
+            label: item.label.clone(),
+            kind: "fields".to_string(),
+            fields,
+            reason: None,
+        }
+    }
+
+    /// Whether a run-relative path resolves to a present regular file within the
+    /// run directory, without reading its body.
+    fn confined_exists(&self, rel: &Path) -> bool {
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return false;
+        }
+        match std::fs::canonicalize(self.root.join(rel)) {
+            Ok(resolved) => {
+                resolved.starts_with(&self.root)
+                    && std::fs::metadata(&resolved)
+                        .map(|m| m.is_file())
+                        .unwrap_or(false)
+            }
+            Err(_) => false,
+        }
     }
 
     /// Whether the run's topology is single/us.
@@ -453,6 +653,54 @@ impl CanonicalRun {
                 && e.from.as_deref() == Some(implementer)
                 && self.belongs(e)
         })
+    }
+
+    /// The audit report reference a verdict event may publish: the canonical
+    /// single/us name (auditor.md) derived from the review request the verdict
+    /// replies to, correlated to this run. The verdict must be an auditor plan or
+    /// code verdict; `request_for` resolves the implementer request of this run it
+    /// replies to; that request must be the matching review-request kind carrying
+    /// the revision (plan) or iteration (code); and the verdict's cited `artifact`
+    /// must equal the name built from that family, that number and the request's
+    /// event id. A free-text name, a lifecycle or cross-run event, or a name that
+    /// does not match the derived one yields None, so no unqualified reference is
+    /// published. No Git access: the correlation is from journal metadata only.
+    fn cited_audit_ref<'a>(&self, verdict: &'a Envelope) -> Option<&'a str> {
+        let artifact = verdict.artifact.as_deref()?;
+        // The citing verdict must come from this run's pinned auditor, so a
+        // reference is attested by the role the workflow authorizes to review.
+        if verdict.from.as_deref() != Some(self.auditor()?) {
+            return None;
+        }
+        let req = self.request_for(verdict)?;
+        let req_id = req.event_id.as_deref()?;
+        // The request id is incorporated into the published name; bound its form
+        // exactly as the event-id and in_reply_to fields are bounded, so an
+        // out-of-format journal string cannot reach a client through the name.
+        if !safe_identifier(req_id) {
+            return None;
+        }
+        let expected = match verdict.kind.as_str() {
+            "PLAN_APPROVED" | "PLAN_CHANGES_REQUESTED" if req.kind == "PLAN_REVIEW_REQUEST" => {
+                format!("audits/plan-r{}-{}.md", req.plan_revision?, req_id)
+            }
+            "CODE_APPROVED" | "CODE_CHANGES_REQUESTED" if req.kind == "CODE_REVIEW_REQUEST" => {
+                format!("audits/code-i{}-{}.md", req.iteration?, req_id)
+            }
+            _ => return None,
+        };
+        (artifact == expected).then_some(artifact)
+    }
+
+    /// The reference an event may publish as its `artifact`: a fixed known file,
+    /// or the correlated audit report a verdict cites (see [`cited_audit_ref`]).
+    /// Any other value is omitted rather than shown.
+    fn published_event_artifact(&self, e: &Envelope) -> Option<String> {
+        let artifact = e.artifact.as_deref()?;
+        if FIXED_ARTIFACT_REFS.contains(&artifact) {
+            return Some(artifact.to_string());
+        }
+        self.cited_audit_ref(e).map(str::to_string)
     }
 
     /// Whether an envelope's user story and base commit, where present, name
@@ -1640,6 +1888,178 @@ fn leaf_report_path_ok(report_ref: &str, dir: &str, role: &str, engine: Option<&
                 && report_ref.ends_with(".md")
                 && !report_ref[prefix.len()..].contains('/')
         }
+    }
+}
+
+/// The closed set of workflow event types the projection publishes verbatim.
+/// A journal type outside the set is shown as [`UNRECOGNIZED`] rather than
+/// passed through, so a crafted free-text type cannot carry a value to display.
+const KNOWN_EVENT_TYPES: &[&str] = &[
+    "ENVIRONMENT_READY",
+    "PLAN_REVIEW_REQUEST",
+    "PLAN_CHANGES_REQUESTED",
+    "PLAN_APPROVED",
+    "CODE_REVIEW_REQUEST",
+    "CODE_CHANGES_REQUESTED",
+    "CODE_APPROVED",
+    "REVIEW_REQUEST",
+    "REVIEW_RESULT",
+    "ARBITRATION_RESULT",
+    "TICKET_REVIEW_REQUEST",
+    "TICKET_REVIEW_RESULT",
+    "BLOCKED",
+    "ESCALATION_REQUESTED",
+    "ESCALATION_GRANTED",
+    "RESUME",
+    "OUTLINE_UPDATING",
+    "OUTLINE_UPDATED",
+    "OUTLINE_WRITEBACK_SKIPPED",
+    "COMPLETED",
+];
+
+/// The closed sets of review topology values the structured projection publishes.
+const KNOWN_REVIEW_MODES: &[&str] = &["single", "multi"];
+const KNOWN_DECOMPOSITIONS: &[&str] = &["us", "tickets"];
+
+/// The closed set of workflow statuses the structured projection publishes.
+const KNOWN_STATUSES: &[&str] = &[
+    "INITIALIZING",
+    "PLANNING",
+    "PLAN_REVIEW",
+    "IMPLEMENTING",
+    "REVIEWING",
+    "FIXING",
+    "OUTLINE_UPDATING",
+    "COMPLETED",
+    "BLOCKED",
+];
+
+/// Shown in place of a value that is not a recognized member of its closed set.
+const UNRECOGNIZED: &str = "unrecognized";
+
+/// A value emitted only when it is a member of its closed set; otherwise the
+/// safe placeholder, so a free-text journal or state value is never surfaced.
+fn closed_set(value: &str, set: &[&str]) -> String {
+    if set.contains(&value) {
+        value.to_string()
+    } else {
+        UNRECOGNIZED.to_string()
+    }
+}
+
+/// Whether a value is a safe opaque identifier: a bounded run of characters a
+/// run id, agent name or event id uses. A value with any other byte is dropped
+/// rather than shown, since it is not a value this field is allowed to carry.
+fn safe_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Whether a value has the shape of an ISO-8601 instant: a bounded string of the
+/// digits and separators a timestamp uses, nothing else.
+fn looks_like_timestamp(s: &str) -> bool {
+    (16..=40).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+'))
+}
+
+/// An identifier value kept only when it passes [`safe_identifier`].
+fn safe_identifier_value(s: &str) -> String {
+    if safe_identifier(s) {
+        s.to_string()
+    } else {
+        UNRECOGNIZED.to_string()
+    }
+}
+
+/// Project one journal envelope into a safe display entry. Each field is
+/// published only when its value meets the field's rule: the event type and
+/// status against a closed set, identifiers and the timestamp against a format,
+/// the commit against the Git-object shape, the artifact against path
+/// confinement. A value that fails its rule is dropped or shown as a placeholder,
+/// never passed through, so a field cannot carry free text to the display.
+fn project_event(e: &Envelope, artifact: Option<String>) -> RunEventView {
+    RunEventView {
+        event_type: closed_set(&e.kind, KNOWN_EVENT_TYPES),
+        event_id: e
+            .event_id
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
+        in_reply_to: e
+            .in_reply_to
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
+        from: e
+            .from
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
+        to: e
+            .to
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
+        iteration: e.iteration,
+        plan_revision: e.plan_revision,
+        commit: e
+            .commit_sha
+            .as_deref()
+            .filter(|c| looks_like_commit(c))
+            .map(str::to_string),
+        timestamp: e
+            .timestamp
+            .as_deref()
+            .filter(|t| looks_like_timestamp(t))
+            .map(str::to_string),
+        artifact,
+    }
+}
+
+/// Whether a string is a plausible Git object name: 7 to 64 hexadecimal digits.
+/// A value that is not is omitted rather than shown as a commit.
+fn looks_like_commit(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The fixed run-relative references the artifact index always lists. A
+/// reference published anywhere, in the index or in an event's `artifact` field,
+/// must be one of these or an audit report a verdict of this run cites, so no
+/// free-text journal path reaches a client as a reference or a label.
+const FIXED_ARTIFACT_REFS: [&str; 7] = [
+    "launcher.json",
+    "state.json",
+    "events.jsonl",
+    "requirements.md",
+    "plan.md",
+    "implementation.md",
+    "completion.md",
+];
+
+fn field(label: &str, value: &str) -> ArtifactField {
+    ArtifactField {
+        label: label.to_string(),
+        value: value.to_string(),
+    }
+}
+
+/// Build an `unavailable` read: no body, a reason, the reference kept.
+fn unavailable_read(
+    app_run_id: &str,
+    artifact_ref: &str,
+    label: &str,
+    reason: &str,
+) -> ArtifactReadView {
+    ArtifactReadView {
+        app_run_id: app_run_id.to_string(),
+        artifact_ref: artifact_ref.to_string(),
+        label: label.to_string(),
+        kind: "unavailable".to_string(),
+        fields: Vec::new(),
+        reason: Some(reason.to_string()),
     }
 }
 

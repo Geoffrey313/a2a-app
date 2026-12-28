@@ -35,6 +35,20 @@ beforeEach(() => {
         return Promise.resolve([]);
       case 'host_sessions':
         return Promise.resolve([]);
+      case 'list_projects':
+        return Promise.resolve([]);
+      case 'list_flows':
+        return Promise.resolve([]);
+      case 'overview':
+        return Promise.resolve({
+          flows: { total: 0, idle: 0, running: 0, paused: 0, stopped: 0 },
+          action_required: [],
+          in_progress: [],
+          recent: [],
+          hosts: { total: 0, connected: 0, unreachable: 0, stale: 0 },
+          sessions_working: 0,
+          edition: { name: 'Local', mode: 'local-first', integrated: true, note: 'Local.' },
+        });
       default:
         return Promise.reject(new Error(`unexpected command ${cmd}`));
     }
@@ -45,11 +59,17 @@ afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
 });
 
-it('shows Flow by default and switches to the Agents screen', async () => {
+it('shows Overview by default and switches to Flow and the Agents screen', async () => {
   const user = userEvent.setup();
   render(<App />);
 
-  // Flow is the default view.
+  // Overview is the default view.
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeInTheDocument(),
+  );
+  expect(screen.queryByTestId('flow-state')).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: /Flow/ }));
   await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('idle'));
 
   await user.click(screen.getByRole('button', { name: /Agents/ }));
@@ -64,7 +84,9 @@ it('switches to the Skills screen', async () => {
   const user = userEvent.setup();
   render(<App />);
 
-  await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('idle'));
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeInTheDocument(),
+  );
 
   await user.click(screen.getByRole('button', { name: /Skills/ }));
   await waitFor(() =>
@@ -77,7 +99,9 @@ it('switches to the Execution screen', async () => {
   const user = userEvent.setup();
   render(<App />);
 
-  await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('idle'));
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeInTheDocument(),
+  );
 
   await user.click(screen.getByRole('button', { name: /Execution/ }));
   await waitFor(() =>
