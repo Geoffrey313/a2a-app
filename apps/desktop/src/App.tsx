@@ -151,7 +151,7 @@ export default function App() {
             </InspectorPanel>
           ) : view === 'single-review' && selectedRun ? (
             <InspectorPanel title="Run context">
-              <RunContextBody cycle={review.cycle} />
+              <RunContextBody cycle={review.cycle} audit={reviews.audit} />
             </InspectorPanel>
           ) : undefined
         }

@@ -2,16 +2,79 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { axe } from 'jest-axe';
-import type { ReviewCycleView } from '../api/types';
+import type { AuditRoundView, MultiAuditView, ReviewCycleView } from '../api/types';
 
 const h = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }));
 
 import { SingleReviewScreen, RunContextBody } from './SingleReviewScreen';
 import { useSingleReview } from './useSingleReview';
+import { useFlowReviews } from '../reviews/useFlowReviews';
 import { ThemeProvider } from '../theme';
 
 const RUN = 'run-013';
+
+// The single cycle a multi/us run reads as: the cycle is unsupported for a
+// multi review, but it still carries review_mode 'multi' so the screen routes
+// to the Reviews section instead of the single-cycle cards.
+function multiCycle(): ReviewCycleView {
+  return { ...unattached(), review_mode: 'multi', supported: false };
+}
+
+// A one-round multi-audit projection, attached, whose round status advances
+// from a local decision to a received one between two reads.
+function multiAudit(status: AuditRoundView['status']): MultiAuditView {
+  const processed = status === 'processed';
+  return {
+    app_run_id: RUN,
+    flow_id: RUN,
+    attached: true,
+    run_directory: '/runs/019',
+    review_mode: 'multi',
+    decomposition: 'us',
+    supported: true,
+    rounds: [
+      {
+        kind: 'code',
+        index: 1,
+        outer_request_id: 'evt-outer',
+        status,
+        comparison: 'diverged',
+        expected_roles: ['a1', 'a2'],
+        leaves: [
+          {
+            role: 'a1',
+            auditor: 'agent-a1',
+            verdict: 'approved',
+            report_ref: 'audits/code/iteration-01/evt-outer/auditor-a1-claude.md',
+            report_sha256: 'a1a1a1a1a1a1',
+            available: true,
+            body: 'Leaf a1 report',
+          },
+          {
+            role: 'a2',
+            auditor: 'agent-a2',
+            verdict: 'changes_requested',
+            report_ref: 'audits/code/iteration-01/evt-outer/auditor-a2-codex.md',
+            report_sha256: 'a2a2a2a2a2a2',
+            available: true,
+            body: 'Leaf a2 report',
+          },
+        ],
+        arbitration: {
+          arbitrator: 'arb-agent',
+          verdict: 'changes_requested',
+          report_ref: 'audits/code/iteration-01/evt-outer/arbitration.md',
+          report_sha256: 'arbarbarbarb',
+          processed,
+          covered_roles: ['a1', 'a2'],
+          available: true,
+          body: 'Arbitration decision',
+        },
+      },
+    ],
+  };
+}
 
 function unattached(): ReviewCycleView {
   return {
@@ -196,6 +259,66 @@ it('prompts to attach when the inspector has no attached run', () => {
     </ThemeProvider>,
   );
   expect(screen.getByText(/Attach a canonical run to see its context/)).toBeInTheDocument();
+});
+
+it('refreshes the multi projection and advances the verdict without changing screens', async () => {
+  // Mirror App's inspector wiring: both hooks are owned above the screen, and
+  // the inspector reads the multi projection for a multi run.
+  function MultiHarness() {
+    const review = useSingleReview(RUN);
+    const reviews = useFlowReviews(RUN);
+    return (
+      <>
+        <SingleReviewScreen runId={RUN} review={review} reviews={reviews} />
+        <div aria-label="inspector">
+          <RunContextBody cycle={review.cycle} audit={reviews.audit} />
+        </div>
+      </>
+    );
+  }
+
+  let auditReads = 0;
+  h.invoke.mockImplementation((cmd: string) => {
+    if (cmd === 'flow_cycle') return Promise.resolve(multiCycle());
+    if (cmd === 'flow_audits') {
+      auditReads += 1;
+      // A verdict arrives between the first and second read.
+      return Promise.resolve(multiAudit(auditReads === 1 ? 'decided_local' : 'processed'));
+    }
+    return Promise.reject(new Error(`unexpected command ${cmd}`));
+  });
+
+  render(
+    <ThemeProvider>
+      <MultiHarness />
+    </ThemeProvider>,
+  );
+
+  // The Reviews section is shown (not the single-cycle cards) and the round is
+  // decided locally, not yet received.
+  expect(await screen.findByText('decided · not yet received')).toBeInTheDocument();
+  // The inspector agrees with the attached centre: it shows the run context,
+  // not the attach prompt.
+  const inspector = screen.getByLabelText('inspector');
+  expect(inspector).toHaveTextContent('/runs/019');
+  expect(inspector).not.toHaveTextContent(/Attach a canonical run to see its context/);
+
+  // Refresh reloads the multi projection; the verdict becomes received.
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  expect(await screen.findByText('decision received')).toBeInTheDocument();
+  expect(auditReads).toBeGreaterThanOrEqual(2);
+});
+
+it('shows the multi run context in the inspector when attached', () => {
+  render(
+    <ThemeProvider>
+      <RunContextBody cycle={multiCycle()} audit={multiAudit('processed')} />
+    </ThemeProvider>,
+  );
+  // The multi projection drives the panel, so it shows the run directory and
+  // topology rather than contradicting the attached Reviews section.
+  expect(screen.getByText('/runs/019')).toBeInTheDocument();
+  expect(screen.getByText('multi · us')).toBeInTheDocument();
 });
 
 it('has no accessibility violations', async () => {

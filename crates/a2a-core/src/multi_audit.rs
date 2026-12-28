@@ -61,7 +61,10 @@ impl RoundKind {
 /// One independent leaf auditor's report, as validated by the reader. `body` is
 /// the full report text within the reader's size bound, or `None` when the
 /// report exceeds it and cannot be shown (the reference still lets the reader
-/// point at the canonical file).
+/// point at the canonical file). `verified` is true only when the reader read
+/// the report bytes and matched them to the recorded digest and the embedded
+/// response envelope; an identified-but-oversize report is carried with
+/// `verified = false` so it is shown yet never counts as reconciled evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafAuditReport {
     pub role: String,
@@ -71,6 +74,7 @@ pub struct LeafAuditReport {
     pub verdict: LeafVerdict,
     pub report_ref: String,
     pub report_sha256: String,
+    pub verified: bool,
     pub body: Option<String>,
 }
 
@@ -168,6 +172,8 @@ pub enum MultiAuditBlock {
     InsufficientIndependentAuditors,
     /// An expected leaf role has no reconciled report.
     MissingLeafReport,
+    /// The review journal is not in its decided final state.
+    JournalNotDecided,
     /// No arbitral decision is recorded.
     ArbitrationMissing,
     /// The arbitration does not cover every expected leaf role.
@@ -182,6 +188,7 @@ impl MultiAuditBlock {
         match self {
             MultiAuditBlock::InsufficientIndependentAuditors => "insufficient_independent_auditors",
             MultiAuditBlock::MissingLeafReport => "missing_leaf_report",
+            MultiAuditBlock::JournalNotDecided => "journal_not_decided",
             MultiAuditBlock::ArbitrationMissing => "arbitration_missing",
             MultiAuditBlock::ArbitrationNotCoveringAllLeaves => {
                 "arbitration_not_covering_all_leaves"
@@ -203,14 +210,16 @@ impl MultiAuditRound {
         self.leaves.iter().find(|l| l.role == role)
     }
 
-    /// Whether every expected role has a reconciled leaf report (a non-empty
-    /// digest proves the reader matched real report bytes).
+    /// Whether every expected role has a reconciled leaf report. A leaf counts
+    /// only when the reader verified its bytes against the recorded digest and
+    /// the embedded envelope, so an identified-but-oversize leaf, carried for
+    /// display, is not reconciled evidence.
     fn all_leaves_present(&self) -> bool {
         !self.expected_roles.is_empty()
-            && self.expected_roles.iter().all(|role| {
-                self.leaf(role)
-                    .is_some_and(|l| !l.report_sha256.trim().is_empty())
-            })
+            && self
+                .expected_roles
+                .iter()
+                .all(|role| self.leaf(role).is_some_and(|l| l.verified))
     }
 
     /// How the present leaf verdicts compare.
@@ -229,6 +238,22 @@ impl MultiAuditRound {
         }
     }
 
+    /// Whether the review journal is in its decided final state.
+    fn is_decided(&self) -> bool {
+        self.journal_status.eq_ignore_ascii_case("decided")
+    }
+
+    /// The number of distinct independent auditors with a reconciled report. Two
+    /// roles bound to the same agent are not two independent auditors.
+    fn distinct_auditors(&self) -> usize {
+        self.leaves
+            .iter()
+            .filter(|l| l.verified)
+            .map(|l| l.auditor.as_str())
+            .collect::<std::collections::BTreeSet<&str>>()
+            .len()
+    }
+
     /// The processing state of the round.
     pub fn status(&self) -> RoundStatus {
         if self.journal_status.eq_ignore_ascii_case("blocked") {
@@ -240,7 +265,7 @@ impl MultiAuditRound {
         if !self.all_leaves_present() || !self.arbitration_covers_expected(arbitration) {
             return RoundStatus::Collecting;
         }
-        if arbitration.processed && self.journal_status.eq_ignore_ascii_case("decided") {
+        if arbitration.processed && self.is_decided() {
             RoundStatus::Processed
         } else {
             RoundStatus::DecidedLocal
@@ -255,23 +280,23 @@ impl MultiAuditRound {
     }
 
     /// The consolidation guard: a round is a confirmed decision only with two or
-    /// more distinct independent leaf reports, every expected leaf reconciled, an
-    /// arbitration covering them, and an outer verdict processed by the
-    /// implementer. Returns every unmet precondition when it cannot.
+    /// more distinct independent auditors, every expected leaf reconciled, the
+    /// journal in its decided final state, an arbitration covering every leaf,
+    /// and an outer verdict processed by the implementer. These are exactly the
+    /// conditions under which `status()` returns `Processed`, so the confirmed
+    /// status and the consolidation never disagree. Returns every unmet
+    /// precondition when it cannot.
     pub fn consolidation(&self) -> Result<Consolidated, Vec<MultiAuditBlock>> {
         let mut blocks = Vec::new();
 
-        let distinct: std::collections::BTreeSet<&str> = self
-            .leaves
-            .iter()
-            .filter(|l| !l.report_sha256.trim().is_empty())
-            .map(|l| l.role.as_str())
-            .collect();
-        if distinct.len() < 2 {
+        if self.distinct_auditors() < 2 {
             blocks.push(MultiAuditBlock::InsufficientIndependentAuditors);
         }
         if !self.all_leaves_present() {
             blocks.push(MultiAuditBlock::MissingLeafReport);
+        }
+        if !self.is_decided() {
+            blocks.push(MultiAuditBlock::JournalNotDecided);
         }
         match self.arbitration.as_ref() {
             None => blocks.push(MultiAuditBlock::ArbitrationMissing),
@@ -337,6 +362,7 @@ mod tests {
             verdict,
             report_ref: format!("audits/code/iteration-01/outer/auditor-{role}-claude.md"),
             report_sha256: format!("sha-{role}"),
+            verified: true,
             body: Some("report body".into()),
         }
     }
@@ -466,6 +492,59 @@ mod tests {
             "BLOCKED",
         );
         assert_eq!(r.status(), RoundStatus::Blocked);
+    }
+
+    #[test]
+    fn two_roles_bound_to_the_same_agent_are_not_independent() {
+        // Both leaf roles map to the same auditor name: not two independent
+        // auditors, so the round cannot consolidate however else it is complete.
+        let mut a1 = leaf("a1", LeafVerdict::Approved);
+        let mut a2 = leaf("a2", LeafVerdict::Approved);
+        a1.auditor = "same-agent".into();
+        a2.auditor = "same-agent".into();
+        let r = round(
+            vec![a1, a2],
+            Some(arbitration(LeafVerdict::Approved, true, &["a1", "a2"])),
+            "DECIDED",
+        );
+        let err = r.consolidation().unwrap_err();
+        assert!(err.contains(&MultiAuditBlock::InsufficientIndependentAuditors));
+    }
+
+    #[test]
+    fn an_identified_but_oversize_leaf_is_not_reconciled_evidence() {
+        // A leaf carried only for display (verified = false, body dropped)
+        // keeps its reference but never counts toward the leaves present or the
+        // independent-auditor count, so the round cannot consolidate on it.
+        let mut a2 = leaf("a2", LeafVerdict::Approved);
+        a2.verified = false;
+        a2.body = None;
+        let r = round(
+            vec![leaf("a1", LeafVerdict::Approved), a2],
+            Some(arbitration(LeafVerdict::Approved, true, &["a1", "a2"])),
+            "DECIDED",
+        );
+        assert_eq!(r.comparison(), Comparison::Incomplete);
+        let err = r.consolidation().unwrap_err();
+        assert!(err.contains(&MultiAuditBlock::MissingLeafReport));
+        assert!(err.contains(&MultiAuditBlock::InsufficientIndependentAuditors));
+    }
+
+    #[test]
+    fn a_journal_not_in_its_decided_state_does_not_consolidate() {
+        // Every leaf and a processed arbitration are present, but the journal is
+        // still collecting: the round is decided-local at most, never confirmed.
+        let r = round(
+            vec![
+                leaf("a1", LeafVerdict::Approved),
+                leaf("a2", LeafVerdict::Approved),
+            ],
+            Some(arbitration(LeafVerdict::Approved, true, &["a1", "a2"])),
+            "COLLECTING",
+        );
+        assert_eq!(r.status(), RoundStatus::DecidedLocal);
+        let err = r.consolidation().unwrap_err();
+        assert!(err.contains(&MultiAuditBlock::JournalNotDecided));
     }
 
     #[test]

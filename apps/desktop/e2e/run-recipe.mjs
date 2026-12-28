@@ -252,6 +252,65 @@ function tauriStub(fixture) {
           },
           commit: undefined,
         },
+        // CA-02: a code round where both auditors request changes (same verdict
+        // type) on different findings. The comparison converges by type, both
+        // reports are kept, and the arbitral report motivates a decision that
+        // consolidates the two distinct findings rather than picking a winner.
+        {
+          kind: 'code',
+          index: 1,
+          outer_request_id: 'evt-outer-code',
+          status: 'processed',
+          comparison: 'converged',
+          commit: commit,
+          expected_roles: ['a1', 'a2'],
+          leaves: [
+            {
+              role: 'a1',
+              auditor: 'a2a-us-019-a1-claude',
+              engine: 'claude',
+              focus: 'functional_correctness_and_testing',
+              verdict: 'changes_requested',
+              report_ref: 'audits/code/iteration-01/evt-outer-code/auditor-a1-claude.md',
+              report_sha256: 'd4e5f6a7b8c90d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6',
+              available: true,
+              body:
+                '# Functional review\n\nChanges requested. The oversize report path ' +
+                'drops the leaf instead of keeping its reference.\n',
+            },
+            {
+              role: 'a2',
+              auditor: 'a2a-us-019-a2-codex',
+              engine: 'codex',
+              focus: 'architecture_robustness_and_simplicity',
+              verdict: 'changes_requested',
+              report_ref: 'audits/code/iteration-01/evt-outer-code/auditor-a2-codex.md',
+              report_sha256: 'e5f6a7b8c9d00e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6',
+              available: true,
+              body:
+                '# Architecture review\n\nChanges requested, on a different finding: ' +
+                'the correlation is not centralized across the chain.\n',
+            },
+          ],
+          arbitration: {
+            arbitrator: 'a2a-us-019-arb-codex',
+            verdict: 'changes_requested',
+            report_ref: 'audits/code/iteration-01/evt-outer-code/arbitration.md',
+            report_sha256: 'f6a7b8c9d0e10f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7',
+            processed: true,
+            covered_roles: ['a1', 'a2'],
+            available: true,
+            body:
+              '# Arbitration\n\n' +
+              'Both auditors request changes on different findings. Neither is ' +
+              'dropped: the decision carries both the oversize-report reference ' +
+              'and the correlation centralization as required changes.\n\n' +
+              '| Finding | a1 | a2 | Decision |\n' +
+              '| --- | --- | --- | --- |\n' +
+              '| Oversize report reference | changes requested | not raised | adopt a1 |\n' +
+              '| Correlation centralization | not raised | changes requested | adopt a2 |\n',
+          },
+        },
       ],
     };
   };
@@ -1127,14 +1186,26 @@ async function main() {
       await reviews.waitFor();
       await expectText(reviews.getByText('Plan revision 1'), 'Plan revision 1');
       await expectText(reviews.getByText('diverged', { exact: true }), 'diverged');
-      await expectText(reviews.getByText('Arbitration', { exact: true }), 'Arbitration');
+      await expectText(reviews.getByText('Arbitration', { exact: true }).first(), 'Arbitration');
       await capture(page, `reviews-rounds-${colorScheme}.png`);
 
       // Expanding the a2 report shows its late decisive finding in full.
-      const a2 = reviews.getByRole('listitem').filter({ hasText: 'a2a-us-019-a2-codex' });
+      const a2 = reviews.getByRole('listitem').filter({ hasText: 'a2a-us-019-a2-codex' }).first();
       await a2.getByText('Full report').click();
       await expectText(a2, 'must be fixed before approval');
       await capture(page, `reviews-report-body-${colorScheme}.png`);
+
+      // CA-02: the code round shows two same-type verdicts (both changes
+      // requested) on different findings, converged, and its arbitral report
+      // motivates a decision that keeps both findings. Open that report.
+      const codeRound = reviews
+        .locator('section')
+        .filter({ hasText: 'Code iteration 1' });
+      await expectText(codeRound.getByText('converged', { exact: true }), 'converged');
+      const codeArbitration = codeRound.locator('details').last();
+      await codeArbitration.getByText('Full report').click();
+      await expectText(codeArbitration, 'Neither is dropped');
+      await capture(page, `reviews-ca02-arbitration-${colorScheme}.png`);
       await context.close();
     }
 
