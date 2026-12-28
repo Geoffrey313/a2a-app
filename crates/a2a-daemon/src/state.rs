@@ -1505,22 +1505,29 @@ impl AppState {
         // run has no coordinator to reconcile with, so the local engine
         // transition alone governs it.
         if command == ControlCommand::Resume && self.inner.reviews.attachment(run_id).is_some() {
+            // D1 validates the version BEFORE the reconciliation precondition: a
+            // command carrying a stale version surfaces as `stale` with the
+            // current version (which makes the card refresh its context) in every
+            // case, never masked as `reconciliation_incomplete` by an incomplete
+            // recovery. The engine lock below stays the final authority.
+            let current_cursor = {
+                let engine = self.inner.engine.lock().expect("engine mutex poisoned");
+                engine.cursor()
+            };
+            if expected_version != current_cursor {
+                return Err(LifecycleError::Stale {
+                    expected: current_cursor,
+                });
+            }
+            // Only once the version is current: Resume is opposable to the same
+            // recovery verdict the view reports (D3), so refuse unless recovery
+            // is Complete for this run.
             let recovery = self
                 .recovery_view(run_id)
                 .await
                 .map_err(|_| LifecycleError::ReconciliationIncomplete)?;
             if recovery.result != RecoveryResult::Complete {
                 return Err(LifecycleError::ReconciliationIncomplete);
-            }
-            // The verdict is tied to the version it was computed at: a command
-            // carrying a different version must not consume it. This is a stale
-            // version, not a failed reconciliation, so it surfaces as `stale`
-            // with the current version, which is what makes the card refresh its
-            // context before the next action (D1/D4).
-            if recovery.cursor != expected_version {
-                return Err(LifecycleError::Stale {
-                    expected: recovery.cursor,
-                });
             }
         }
         let core_command = match command {
@@ -1733,10 +1740,28 @@ impl AppState {
         }
         // The base must still descend into the branch (not diverged away).
         match is_ancestor(repo, base, &source.base_branch, timeout) {
-            Ok(true) => GitEvidence::Concordant,
-            Ok(false) => GitEvidence::Divergent,
-            Err(_) => GitEvidence::Unverifiable,
+            Ok(true) => {}
+            Ok(false) => return GitEvidence::Divergent,
+            Err(_) => return GitEvidence::Unverifiable,
         }
+        // The run's OWN working references, recorded in its canonical state, must
+        // reconcile too (D3/T3): the recorded worktree is still a Git work tree,
+        // and the recorded branch still exists. These are the branch and worktree
+        // of the attached run, checked in addition to the source repository, so a
+        // run whose own worktree vanished or whose branch moved does not settle.
+        if let Some(run) = run {
+            if let Some(worktree) = run.state().git_worktree() {
+                if !is_git_repository(Path::new(worktree), timeout) {
+                    return GitEvidence::Divergent;
+                }
+            }
+            if let Some(branch) = run.state().git_branch() {
+                if !branch_exists(repo, branch, timeout) {
+                    return GitEvidence::Divergent;
+                }
+            }
+        }
+        GitEvidence::Concordant
     }
 
     /// A read-only recovery view of a run: the business state restored from the
@@ -1756,6 +1781,13 @@ impl AppState {
         };
         let attachment = self.inner.reviews.attachment(app_run_id);
         let canonical = attachment.as_ref().map(|a| a.canonical_run_id.clone());
+
+        // Re-observe any durable receipt from the canonical journal before
+        // reading the control projection, so a coordinator acknowledgment
+        // written while the daemon was down is honored at recovery without a
+        // prior GET /control (D1/D3). The reconciliation is read-only on the
+        // journal and no-ops when there is no attachment or no applicable action.
+        self.reconcile_control_receipts(app_run_id);
 
         let current = self.inner.control.current_for_run(app_run_id);
         let pending_action = current.as_ref().map(|a| ControlActionView {
@@ -3417,7 +3449,7 @@ mod review_tests {
                     "snapshot": "requirements.md",
                     "document_id": self.requirements_doc,
                 },
-                "git": { "base_sha": self.commit_rev, "submitted_sha": self.commit_rev },
+                "git": { "base_sha": self.commit_rev, "submitted_sha": self.commit_rev, "branch": "main", "worktree": repo.to_string_lossy() },
                 "plan": {
                     "revision": 5,
                     "sha256": plan_sha,
@@ -3672,6 +3704,57 @@ mod review_tests {
             .open(dir.join("events.jsonl"))
             .unwrap();
         writeln!(f, "{line}").unwrap();
+    }
+
+    /// Append a review request that carries no run id, to model a demand from the
+    /// right roles that names no run (which must not correlate).
+    fn append_review_request_without_run(
+        dir: &Path,
+        event_id: &str,
+        kind: &str,
+        from: &str,
+        to: &str,
+    ) {
+        use std::io::Write;
+        let line = serde_json::json!({
+            "event_id": event_id,
+            "type": kind,
+            "from": from,
+            "to": to,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    /// Rewrite a canonical run's recorded working branch, to model a branch that
+    /// no longer matches the repository.
+    fn rewrite_canonical_branch(dir: &Path, branch: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"]["branch"] = serde_json::Value::String(branch.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Rewrite a canonical run's recorded worktree, to model a worktree that
+    /// points at an absent or non-Git directory.
+    fn rewrite_canonical_worktree(dir: &Path, worktree: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"]["worktree"] = serde_json::Value::String(worktree.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
     }
 
     /// Rewrite a canonical run's recorded base commit, to model a base that
@@ -4889,6 +4972,133 @@ mod review_tests {
         app.reconcile_control_receipts(&run_id);
         // Recovery is Complete, but the command carries the pre-pause version: a
         // stale version, surfaced as Stale (not ReconciliationIncomplete).
+        let err = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, cursor, None)
+            .await
+            .expect_err("stale resume refused");
+        assert!(matches!(err, LifecycleError::Stale { .. }));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The verdict also reconciles the run's OWN branch and worktree, and refuses
+    // a demand that names no run (C015-01 i6). The Git-divergence cases use the
+    // canonical run's recorded working references, not only the source repo.
+    #[tokio::test]
+    async fn recovery_checks_run_worktree_branch_and_demand_identity() {
+        // 1) The run's recorded branch no longer exists in the repository.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_branch(&dir, "feature/vanished");
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) The run's recorded worktree points at an absent directory.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_worktree(&dir, &base.join("absent-worktree").to_string_lossy());
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) A demand from the right roles that names no run must not correlate.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-norun".into());
+            fixture.write(&dir, &repo);
+            rewrite_canonical_status(&dir, "REVIEWING");
+            append_review_request_without_run(
+                &dir,
+                "evt-norun",
+                "CODE_REVIEW_REQUEST",
+                IMPL,
+                "aud-agent",
+            );
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // After a restart, recovery re-observes a durable coordinator receipt from
+    // the canonical journal on its own, without a prior GET /control, so the
+    // action reads Succeeded and Resume is accepted (C015-01 i6, D1/D3).
+    #[tokio::test]
+    async fn recovery_reobserves_a_durable_receipt_after_restart() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        // The coordinator writes a valid held receipt to the canonical journal.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        drop(app);
+
+        // Restart the daemon over the same durable state, reachable inventory,
+        // and read recovery WITHOUT any prior GET /control.
+        let s2 = super::test_support::build_over_reachable(&base.join("state"), &repo);
+        let view = s2.app.recovery_view(&run_id).await.unwrap();
+        assert_eq!(view.result, RecoveryResult::Complete);
+        assert_eq!(
+            s2.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded
+        );
+        // Resume is accepted at the restored version (no ReconciliationIncomplete).
+        let session2 = session_of(&s2.app);
+        let cursor2 = s2.app.state_view().cursor;
+        s2.app
+            .apply_lifecycle(session2, &run_id, ControlCommand::Resume, cursor2, None)
+            .await
+            .expect("resume after restart");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A stale version is refused as `stale` even when the recovery verdict is
+    // itself Incomplete, so the client always refreshes its context rather than
+    // reading reconciliation_incomplete (C015-04 i6).
+    #[tokio::test]
+    async fn a_stale_resume_is_stale_even_when_recovery_is_incomplete() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        // Pause with no coordinator receipt: recovery stays Incomplete (the
+        // published action still awaits acknowledgment).
+        app.apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        // Resume with the pre-pause (stale) version → Stale, not
+        // ReconciliationIncomplete, despite the incomplete recovery.
         let err = app
             .apply_lifecycle(session, &run_id, ControlCommand::Resume, cursor, None)
             .await

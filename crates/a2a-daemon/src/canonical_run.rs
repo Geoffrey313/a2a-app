@@ -99,6 +99,12 @@ struct StateGit {
     base_sha: Option<String>,
     #[serde(default)]
     submitted_sha: Option<String>,
+    /// The run's own working branch, recorded in its canonical state.
+    #[serde(default)]
+    branch: Option<String>,
+    /// The run's own worktree path, recorded in its canonical state.
+    #[serde(default)]
+    worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -189,6 +195,16 @@ impl RunState {
     /// The base commit the run recorded, for the attach identifier check.
     pub fn git_base_sha(&self) -> Option<&str> {
         self.git.base_sha.as_deref()
+    }
+
+    /// The run's own working branch, recorded in its canonical state.
+    pub fn git_branch(&self) -> Option<&str> {
+        self.git.branch.as_deref()
+    }
+
+    /// The run's own worktree path, recorded in its canonical state.
+    pub fn git_worktree(&self) -> Option<&str> {
+        self.git.worktree.as_deref()
     }
 
     /// The event id of the request the run is currently waiting on, if any.
@@ -352,10 +368,13 @@ impl CanonicalRun {
         let Some(expected_kind) = self.expected_request_kind() else {
             return PendingDemandKind::Uncorrelated;
         };
+        // The demand must name this run: a demand that carries no run id, or a
+        // different one, is not the pending demand of this run even from the
+        // right roles (D3, envelope §5), so it leaves the verdict pending.
         let belongs = demand
             .run_id
             .as_deref()
-            .is_none_or(|r| Some(r) == self.run_id());
+            .is_some_and(|r| Some(r) == self.run_id());
         let kind_ok = demand.kind == expected_kind;
         // Roles must run from the implementer to the auditor; reversed or absent
         // roles are not the pending demand this phase awaits.
