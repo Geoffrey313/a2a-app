@@ -22,11 +22,13 @@ use a2a_core::onboarding::{
     self, AuthorizedWorkspace, CreateOutcome, ImportOutcome, ImportPreview, OnboardingError,
     WorkspaceDraft, WorkspaceSettings,
 };
+use a2a_core::preferences::{Preferences, PreferencesPatch};
 use a2a_core::projects::{
     LaunchIntent, Project, ProjectInput, ProjectPatch, Worktree, WorktreeInput, WorktreeOwner,
 };
 use a2a_core::sessions::Session as ExecSession;
 use a2a_core::skills::SkillValidation;
+use a2a_core::storage::StorageUsage;
 use a2a_core::tickets::Ticket;
 use a2a_core::workflow::{Command, Event};
 use a2a_daemon::agents_store::ProfileInput;
@@ -34,10 +36,11 @@ use a2a_daemon::client::{self, ClientError};
 use a2a_daemon::config::{DaemonConfig, EnvInputs};
 use a2a_daemon::dto::{
     AttachRequest, AttachedSpec, AttachedSpecView, ConcludeOutcome, ConcludeRequest,
-    EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest,
-    LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec, ReviewCycleView,
-    SessionHandshake, SessionLogView, SkillDetail, SkillSummary, StateView, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    DiagnosticsReport, EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView,
+    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
+    ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary, StateView,
+    ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    WorkspaceExport,
 };
 use a2a_daemon::skills_store::SkillInput;
 use a2a_daemon::tickets_store::{TicketInput, TicketPatch};
@@ -281,7 +284,10 @@ fn select_workspace_target(
     }
     let (config_path, data_dir, approved_state_dir) = match mode {
         SelectionMode::Create => {
-            let config_path = root.join(".a2a").join("config.yaml");
+            // Confine the derived configuration path to the root at this step,
+            // like the import branch, so a later native access resolves a path
+            // already checked against the workspace rather than a bare join.
+            let config_path = auth.authorize_path(&root.join(".a2a").join("config.yaml"))?;
             (config_path, onboarding::derived_data_dir(&root), None)
         }
         SelectionMode::Import => {
@@ -375,6 +381,70 @@ fn read_workspace_settings(
     onboarding::read_settings(&auth, &selection.config_path).map_err(OnboardingIpcError::from)
 }
 
+/// How many migration backups to keep as rollback points when reclaiming space.
+/// The most recent backup is the pre-state of the last migration, so one is
+/// enough to roll the current configuration back.
+const BACKUP_RETENTION: usize = 1;
+
+/// The outcome of a storage reclaim, reported by count and bytes. Backup paths
+/// are not sent to the WebView: it needs the freed space and the counts, not the
+/// filesystem locations.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StorageReclaim {
+    removed: usize,
+    kept: usize,
+    skipped: usize,
+    freed_bytes: u64,
+}
+
+/// Measure workspace storage for the confirmed selection.
+///
+/// Like the other onboarding commands, this acts only on the natively confirmed
+/// selection, never on a path the WebView supplies, and only while that folder
+/// is still the authorized workspace. It is read-only.
+#[tauri::command]
+fn get_storage_overview(
+    state: State<'_, DesktopState>,
+) -> Result<StorageUsage, OnboardingIpcError> {
+    let selection = current_selection(&state)?;
+    let auth = authorize(&selection)?;
+    // Resolve and confine the paths actually read, at the access boundary, like
+    // the onboarding commands. A config or state path that resolves outside the
+    // authorized workspace is refused here rather than measured.
+    let config_path = auth.authorize_path(&selection.config_path)?;
+    let data_dir = auth.authorize_path(&selection.data_dir)?;
+    Ok(a2a_core::storage::usage(
+        &config_path,
+        &data_dir,
+        BACKUP_RETENTION,
+    ))
+}
+
+/// Reclaim old migration backups of the confirmed selection's configuration.
+///
+/// The target is the selection's own configuration path, confined at selection
+/// time; the prune keeps the most recent backup as a rollback point and runs
+/// under the configuration writer lock, so it cannot race a migration. The
+/// WebView supplies no path and cannot widen the scope.
+#[tauri::command]
+fn reclaim_storage(state: State<'_, DesktopState>) -> Result<StorageReclaim, OnboardingIpcError> {
+    let selection = current_selection(&state)?;
+    let auth = authorize(&selection)?;
+    // Confine the configuration path at the access boundary before the prune
+    // opens it; a path outside the authorized workspace is refused here.
+    let config_path = auth.authorize_path(&selection.config_path)?;
+    let report = a2a_core::config::prune_migration_backups(&config_path, BACKUP_RETENTION)
+        .map_err(|e| OnboardingIpcError::Config {
+            message: e.to_string(),
+        })?;
+    Ok(StorageReclaim {
+        removed: report.removed.len(),
+        kept: report.kept.len(),
+        skipped: report.skipped.len(),
+        freed_bytes: report.freed_bytes,
+    })
+}
+
 /// An HTTP client pinned to the local daemon: it follows no redirects and uses
 /// no ambient proxy, so a redirect to another origin cannot divert a request
 /// away from the validated loopback base.
@@ -450,6 +520,40 @@ impl From<ClientError> for CommandError {
             ClientError::Timeout => CommandError::Timeout,
         }
     }
+}
+
+#[tauri::command]
+async fn get_preferences(state: State<'_, DesktopState>) -> Result<Preferences, CommandError> {
+    client::get_preferences(&state.client, &state.base)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn update_preferences(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    patch: PreferencesPatch,
+) -> Result<Preferences, CommandError> {
+    client::update_preferences(&state.client, &state.base, &session_id, &patch)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn get_diagnostics(
+    state: State<'_, DesktopState>,
+) -> Result<DiagnosticsReport, CommandError> {
+    client::get_diagnostics(&state.client, &state.base)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn export_workspace(state: State<'_, DesktopState>) -> Result<WorkspaceExport, CommandError> {
+    client::export_workspace(&state.client, &state.base)
+        .await
+        .map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -1004,6 +1108,10 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .invoke_handler(tauri::generate_handler![
             open_session,
             get_state,
+            get_preferences,
+            update_preferences,
+            get_diagnostics,
+            export_workspace,
             send_command,
             events_since,
             resolve_spec,
@@ -1063,7 +1171,9 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             preview_workspace_import,
             import_workspace,
             create_workspace,
-            read_workspace_settings
+            read_workspace_settings,
+            get_storage_overview,
+            reclaim_storage
         ])
 }
 
@@ -2507,5 +2617,235 @@ states:
         );
 
         std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_ipc_reads_and_updates_preferences_and_reads_diagnostics() {
+        let base = spawn_daemon().await;
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: base.clone(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        // The default preferences follow the system appearance.
+        let prefs: Preferences = serde_json::from_value(body_json(
+            invoke(&webview, "get_preferences", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(prefs.appearance, a2a_core::preferences::Appearance::System);
+
+        // A write needs a session; with one, the appearance persists.
+        let handshake: SessionHandshake = serde_json::from_value(body_json(
+            invoke(&webview, "open_session", json!({})).unwrap(),
+        ))
+        .unwrap();
+        let updated: Preferences = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "update_preferences",
+                json!({ "sessionId": handshake.session_id, "patch": { "appearance": "dark" } }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(updated.appearance, a2a_core::preferences::Appearance::Dark);
+
+        // The diagnostic reports a reachable daemon with its build identity.
+        let report: DiagnosticsReport = serde_json::from_value(body_json(
+            invoke(&webview, "get_diagnostics", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert!(report.reachable);
+        assert_eq!(report.app, a2a_core::APP_NAME);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn storage_ipc_acts_only_on_the_confirmed_selection() {
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: DEFAULT_BASE.to_string(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        // Without a confirmed selection, both storage commands are refused and
+        // nothing on disk is touched.
+        assert_eq!(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap_err()["kind"],
+            "no_selection"
+        );
+        assert_eq!(
+            invoke(&webview, "reclaim_storage", json!({})).unwrap_err()["kind"],
+            "no_selection"
+        );
+
+        // Confirm and select a fresh workspace, then create it on disk.
+        let root = std::env::temp_dir().join(format!("a2a-stg-ipc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        init_repo(&root.join("repo"));
+        let repo = root.join("repo").to_string_lossy().to_string();
+        invoke(
+            &webview,
+            "confirm_workspace_folder",
+            json!({ "path": root.to_string_lossy() }),
+        )
+        .unwrap();
+        invoke(
+            &webview,
+            "select_workspace_target",
+            json!({ "path": root.to_string_lossy(), "mode": "create" }),
+        )
+        .unwrap();
+        let draft = json!({ "draft": {
+            "name": "Workspace",
+            "execution": { "kind": "local" },
+            "spec_provider": "Local Markdown",
+            "tracker": "None",
+            "implementer": "Claude Code",
+            "auditor": "Codex",
+            "first_project": {
+                "name": "Project",
+                "repository": repo,
+                "base_branch": "main",
+                "story_prefix": "APP-US"
+            }
+        }});
+        let outcome: CreateOutcome = serde_json::from_value(body_json(
+            invoke(&webview, "create_workspace", draft).unwrap(),
+        ))
+        .unwrap();
+        let config_path = outcome.config_path;
+
+        // A sibling that only shares the backup prefix is not a family member:
+        // it must never be counted or removed.
+        let neighbour = config_path.with_file_name("config.yaml.before-migration-manual");
+        std::fs::write(&neighbour, b"manual-copy").unwrap();
+
+        // Plant a single genuine migration backup (a real identifier). As the
+        // sole rollback point it is retained, so the overview announces nothing
+        // reclaimable, matching what a reclaim would free.
+        let backup_name = |bytes: &[u8]| {
+            let p = config_path.with_file_name(format!(
+                "config.yaml.before-migration-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let older = backup_name(b"old-backup");
+        let one: StorageUsage = serde_json::from_value(body_json(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            one.reclaimable_count, 0,
+            "a lone backup is the rollback point"
+        );
+        assert_eq!(one.reclaimable_bytes, 0);
+
+        // A second, newer backup makes the older one reclaimable.
+        std::thread::sleep(Duration::from_millis(10));
+        let newer = backup_name(b"new");
+
+        // The overview now sees exactly the one reclaimable backup.
+        let usage: StorageUsage = serde_json::from_value(body_json(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(usage.reclaimable_count, 1);
+        assert_eq!(usage.reclaimable_bytes, b"old-backup".len() as u64);
+
+        // Reclaim keeps the newest rollback point and removes the older backup,
+        // and leaves the neighbour untouched.
+        let reclaim: StorageReclaim = serde_json::from_value(body_json(
+            invoke(&webview, "reclaim_storage", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(reclaim.removed, 1);
+        assert_eq!(reclaim.kept, 1);
+        assert_eq!(reclaim.freed_bytes, b"old-backup".len() as u64);
+        assert!(neighbour.exists(), "a neighbour-named file was removed");
+        assert!(!older.exists());
+
+        // After the prune only the rollback point remains, so a reload announces
+        // nothing further reclaimable.
+        let after: StorageUsage = serde_json::from_value(body_json(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(after.reclaimable_count, 0);
+        assert!(newer.exists(), "the rollback point is kept");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn storage_ipc_refuses_a_selection_resolving_outside_the_workspace() {
+        let app = configure(mock_builder())
+            .manage(DesktopState {
+                client: local_client(),
+                base: DEFAULT_BASE.to_string(),
+                selection: Mutex::new(None),
+                confirmed: Mutex::new(None),
+                confirmer: Mutex::new(Confirmer::Fixed(true)),
+            })
+            .build(mock_context(noop_assets()))
+            .expect("failed to build mock app");
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("failed to build webview");
+
+        // A confirmed workspace root, with a selection whose configuration path
+        // resolves outside it. This is the state a later tampering would leave;
+        // the storage commands must refuse it at the access boundary rather than
+        // measure or prune a path beyond the workspace.
+        let root = std::env::temp_dir().join(format!("a2a-stg-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let outside =
+            std::env::temp_dir().join(format!("a2a-stg-out-elsewhere-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = outside.canonicalize().unwrap();
+        std::fs::write(outside.join("config.yaml"), b"version: 1\n").unwrap();
+
+        let state = app.state::<DesktopState>();
+        *state.confirmed.lock().unwrap() = Some(root.clone());
+        *state.selection.lock().unwrap() = Some(WorkspaceSelection {
+            root: root.clone(),
+            config_path: outside.join("config.yaml"),
+            data_dir: outside.clone(),
+            approved_state_dir: None,
+        });
+
+        assert_eq!(
+            invoke(&webview, "get_storage_overview", json!({})).unwrap_err()["kind"],
+            "outside_workspace"
+        );
+        assert_eq!(
+            invoke(&webview, "reclaim_storage", json!({})).unwrap_err()["kind"],
+            "outside_workspace"
+        );
+        // Nothing outside the workspace was touched.
+        assert!(outside.join("config.yaml").exists());
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
     }
 }

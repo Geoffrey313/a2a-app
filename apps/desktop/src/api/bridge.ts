@@ -6,18 +6,22 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type { Project } from '../projects/types';
 import type {
+  DiagnosticsReport,
   EngineProfileDto,
   EngineType,
   ExecSession,
   Failure,
   FlowLaunchRequest,
   FlowRunView,
+  HostDiagnostic,
   HostInput,
   HostView,
   ImportWorkflowRequest,
   LaunchOutcome,
   NewVersionRequest,
   PipelineStage,
+  Preferences,
+  PreferencesPatch,
   PreflightView,
   ProfileInput,
   ProfileTestStatus,
@@ -31,6 +35,8 @@ import type {
   SkillSummary,
   SkillValidation,
   StateView,
+  StorageReclaim,
+  StorageUsage,
   Ticket,
   TicketInput,
   TicketPatch,
@@ -40,6 +46,7 @@ import type {
   WorkflowManifest,
   WorkflowSummary,
   WorkflowVersionMeta,
+  WorkspaceExport,
 } from './types';
 
 export function hasTauriRuntime(): boolean {
@@ -89,6 +96,17 @@ let fixtureProfiles: EngineProfileDto[] = [
 
 let fixtureRoles: RoleAssignments = { implementer: 'preview-codex' };
 
+function freshPreferences(): Preferences {
+  return {
+    appearance: 'system',
+    default_review_mode: 'single',
+    default_decomposition: 'us',
+    notifications: { stopped_flow: true, review_requested: true },
+  };
+}
+
+let fixturePreferences: Preferences = freshPreferences();
+
 function freshFlowProjectFixtures(): Project[] {
   return [
     {
@@ -136,6 +154,7 @@ export function resetDevFixtures(): void {
     },
   ];
   fixtureRoles = { implementer: 'preview-codex' };
+  fixturePreferences = freshPreferences();
   fixtureWorkflows = freshWorkflowFixtures();
   fixtureTickets = freshTicketFixtures();
   fixtureHosts = freshHostFixtures();
@@ -1021,6 +1040,99 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         cursor: 0,
         flow_id: PREVIEW_FLOW_ID,
       } as StateView as unknown as T);
+    case 'get_preferences':
+      return Promise.resolve({ ...fixturePreferences } as unknown as T);
+    case 'update_preferences': {
+      const patch = (args?.patch ?? {}) as PreferencesPatch;
+      fixturePreferences = {
+        ...fixturePreferences,
+        ...patch,
+        notifications: patch.notifications ?? fixturePreferences.notifications,
+      };
+      return Promise.resolve({ ...fixturePreferences } as unknown as T);
+    }
+    case 'get_diagnostics': {
+      const hosts: HostDiagnostic[] = fixtureHosts.map((h) => ({
+        id: h.id,
+        kind: h.kind,
+        executor: h.executor,
+        health: h.health,
+        concurrency_limit: h.concurrency_limit,
+        used_slots: previewWithCapacity(h).used_slots,
+        stale: h.stale,
+        health_checked_at_ms: h.health_checked_at_ms ?? null,
+        observed_at_ms: h.observed_at_ms ?? null,
+      }));
+      const report: DiagnosticsReport = {
+        reachable: true,
+        app: 'A2A Studio',
+        daemon_version: '0.1.0',
+        protocol_version: 1,
+        flow_state: 'idle',
+        cursor: 0,
+        host_count: hosts.length,
+        hosts,
+        generated_at_ms: Date.now(),
+      };
+      return Promise.resolve(report as unknown as T);
+    }
+    case 'export_workspace': {
+      const report: WorkspaceExport = {
+        schema_version: 1,
+        generated_at_ms: Date.now(),
+        app: 'A2A Studio',
+        daemon_version: '0.1.0',
+        preferences: { ...fixturePreferences },
+        project_ids: fixtureFlowProjects.map((p) => p.id),
+        skill_ids: fixtureSkills.map((s) => s.id),
+        hosts: fixtureHosts.map((h) => ({
+          id: h.id,
+          kind: h.kind,
+          executor: h.executor,
+          health: h.health,
+          concurrency_limit: h.concurrency_limit,
+          used_slots: previewWithCapacity(h).used_slots,
+          stale: h.stale,
+          health_checked_at_ms: h.health_checked_at_ms ?? null,
+          observed_at_ms: h.observed_at_ms ?? null,
+        })),
+        agents: fixtureProfiles.map((p) => ({
+          id: p.id,
+          engine: p.engine,
+          secret_present: p.secret_present,
+        })),
+        templates: fixtureWorkflows.map((t) => ({
+          id: t.id,
+          revision: t.versions[t.versions.length - 1].revision,
+          version_count: t.versions.length,
+        })),
+        flows: fixtureFlows.map((f) => ({
+          run_id: f.run_id,
+          flow_id: f.flow_id,
+          state: f.state,
+          review_mode: f.review_mode,
+          decomposition: f.decomposition,
+        })),
+      };
+      return Promise.resolve(report as unknown as T);
+    }
+    case 'get_storage_overview': {
+      const usage: StorageUsage = {
+        active_bytes: 48_128,
+        reclaimable_bytes: 2_048,
+        reclaimable_count: 2,
+      };
+      return Promise.resolve(usage as unknown as T);
+    }
+    case 'reclaim_storage': {
+      const reclaim: StorageReclaim = {
+        removed: 1,
+        kept: 1,
+        skipped: 0,
+        freed_bytes: 1_024,
+      };
+      return Promise.resolve(reclaim as unknown as T);
+    }
     case 'list_tickets': {
       const runId = (args?.runId as string | null) ?? null;
       const rows = runId ? fixtureTickets.filter((t) => t.run_id === runId) : fixtureTickets;

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Card, Input, Select, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
 import { getRoleAssignments, listEngines } from '../api/agents';
 import { listHosts } from '../api/execution';
+import { getPreferences } from '../api/settings';
 import { getWorkflow, listWorkflows } from '../api/workflows';
 import {
   flowDryRun,
@@ -16,6 +17,7 @@ import type {
   FlowLaunchRequest,
   HostView,
   LaunchOutcome,
+  Preferences,
   PreflightView,
   ReviewMode,
   WorkflowDetail,
@@ -38,6 +40,46 @@ function effectiveRoles(mode: ReviewMode): string[] {
   return mode === 'multi'
     ? ['implementer', 'a1', 'a2', 'arbitrator']
     : ['implementer', 'auditor'];
+}
+
+/**
+ * The values a workflow permits for a topology axis, or null when it declares no
+ * closed set. The daemon admits a value that equals the default or appears in
+ * the declared set; a parameter with no set admits only its default. This mirror
+ * lets the launch wizard keep a compatible preference instead of forcing the
+ * workflow default on every pick.
+ */
+function allowedValues(detail: WorkflowDetail, key: 'review_mode' | 'decomposition'): string[] | null {
+  const allowed = detail.manifest.parameters?.[key]?.allowed;
+  if (!Array.isArray(allowed)) {
+    return null;
+  }
+  return allowed.filter((v): v is string => typeof v === 'string');
+}
+
+/** Whether the workflow permits `value`: it is the default, or in the set. */
+function permits<T extends string>(value: T, wfDefault: T, allowed: string[] | null): boolean {
+  return value === wfDefault || (allowed !== null && allowed.includes(value));
+}
+
+/**
+ * Resolve one topology axis after a workflow is chosen: an explicit operator
+ * choice wins when permitted, else a compatible preference, else the workflow's
+ * own default. The result is always a value the workflow permits.
+ */
+function resolveTopology<T extends string>(
+  choice: T | null,
+  preference: T | null,
+  wfDefault: T,
+  allowed: string[] | null,
+): T {
+  if (choice !== null && permits(choice, wfDefault, allowed)) {
+    return choice;
+  }
+  if (preference !== null && permits(preference, wfDefault, allowed)) {
+    return preference;
+  }
+  return wfDefault;
 }
 
 function messageOf(reason: unknown, fallback: string): string {
@@ -71,6 +113,14 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
   const [revision, setRevision] = useState(0);
   const [reviewMode, setReviewMode] = useState<ReviewMode>('single');
   const [decomposition, setDecomposition] = useState<Decomposition>('us');
+  // The loaded preference defaults, once read, as state so a late read
+  // re-resolves the topology. Preferences are optional: a read failure leaves
+  // this null and the existing defaults stand.
+  const [prefs, setPrefs] = useState<Preferences | null>(null);
+  // An explicit operator choice on each axis, which outranks the preference and
+  // is preserved across a workflow choice whenever the workflow permits it.
+  const reviewChoice = useRef<ReviewMode | null>(null);
+  const decompChoice = useRef<Decomposition | null>(null);
 
   // Step 3: roles, host, tracker, writeback.
   const [roles, setRoles] = useState<Record<string, string>>({});
@@ -86,6 +136,8 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
 
   useEffect(() => {
     let live = true;
+    // The catalogs are what a launch depends on; they load on their own so a
+    // failure to read the optional preferences never blocks them.
     Promise.all([listFlowProjects(), listWorkflows(), listHosts(), listEngines(), getRoleAssignments()])
       .then(([p, w, h, e, assigned]) => {
         if (!live) {
@@ -102,13 +154,25 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
           setError(messageOf(reason, 'The launch catalogs could not be loaded.'));
         }
       });
+    // Preferences are a separate, non-blocking read. They feed the topology
+    // resolution below; a failure leaves the existing defaults.
+    getPreferences()
+      .then((loaded) => {
+        if (live) {
+          setPrefs(loaded);
+        }
+      })
+      .catch(() => {
+        // Preferences are optional; the existing defaults stand.
+      });
     return () => {
       live = false;
     };
   }, []);
 
-  // When a workflow is picked, load its detail to pin the revision and digest
-  // and to adopt its default topology.
+  // When a workflow is picked, load its detail to pin the revision and digest.
+  // The topology itself is resolved reactively below, so the resolution tracks
+  // the preference and the selected revision whatever the order they settle in.
   useEffect(() => {
     if (!workflowId) {
       setDetail(null);
@@ -122,8 +186,6 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
         }
         setDetail(d);
         setRevision(d.revision);
-        setReviewMode(d.review_mode === 'multi' ? 'multi' : 'single');
-        setDecomposition(d.decomposition === 'tickets' ? 'tickets' : 'us');
       })
       .catch((reason) => {
         if (live) {
@@ -134,6 +196,44 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
       live = false;
     };
   }, [workflowId]);
+
+  // Resolve the topology from the preference, the explicit choice and the
+  // constraints of the revision actually in use. Reactive, so it settles
+  // correctly whether the preference arrives before or after the workflow, and
+  // re-runs when the operator changes the revision.
+  useEffect(() => {
+    if (!detail) {
+      // No workflow chosen yet: seed each axis from the preference unless the
+      // operator has already chosen it.
+      if (prefs) {
+        if (reviewChoice.current === null) {
+          setReviewMode(prefs.default_review_mode);
+        }
+        if (decompChoice.current === null) {
+          setDecomposition(prefs.default_decomposition);
+        }
+      }
+      return;
+    }
+    const wfReview: ReviewMode = detail.review_mode === 'multi' ? 'multi' : 'single';
+    const wfDecomp: Decomposition = detail.decomposition === 'tickets' ? 'tickets' : 'us';
+    // The detail carries only the current revision's manifest, so its allowed
+    // sets bind only when that revision is the one in use. For any other
+    // revision the manifest is unknown here, so a compatible preference is not
+    // auto-applied: the explicit choice stands if made, else the workflow
+    // default, which the engine then validates against the chosen revision.
+    if (revision === detail.revision) {
+      setReviewMode(
+        resolveTopology(reviewChoice.current, prefs?.default_review_mode ?? null, wfReview, allowedValues(detail, 'review_mode')),
+      );
+      setDecomposition(
+        resolveTopology(decompChoice.current, prefs?.default_decomposition ?? null, wfDecomp, allowedValues(detail, 'decomposition')),
+      );
+    } else {
+      setReviewMode(reviewChoice.current ?? wfReview);
+      setDecomposition(decompChoice.current ?? wfDecomp);
+    }
+  }, [detail, revision, prefs]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === projectId) ?? null,
@@ -350,7 +450,11 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                   { value: 'multi', label: 'Multiple reviewers' },
                 ]}
                 value={reviewMode}
-                onChange={(e) => setReviewMode(e.target.value as ReviewMode)}
+                onChange={(e) => {
+                  const next = e.target.value as ReviewMode;
+                  reviewChoice.current = next;
+                  setReviewMode(next);
+                }}
               />
               <Select
                 label="Decomposition"
@@ -359,7 +463,11 @@ export function NewFlowScreen({ intent, onLaunched }: NewFlowScreenProps) {
                   { value: 'tickets', label: 'Tickets' },
                 ]}
                 value={decomposition}
-                onChange={(e) => setDecomposition(e.target.value as Decomposition)}
+                onChange={(e) => {
+                  const next = e.target.value as Decomposition;
+                  decompChoice.current = next;
+                  setDecomposition(next);
+                }}
               />
             </div>
           )}

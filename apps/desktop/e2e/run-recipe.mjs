@@ -90,6 +90,14 @@ function tauriStub(fixture) {
   // Runs attached to a canonical review directory, read by flow_cycle.
   const attachedRuns = new Set();
   const WRITEBACK_TARGET = 'doc-preview';
+  // Application preferences, mutated by update_preferences so a change persists
+  // within the parcours.
+  const prefs = {
+    appearance: 'system',
+    default_review_mode: 'single',
+    default_decomposition: 'us',
+    notifications: { stopped_flow: true, review_requested: true },
+  };
   const reviewCycle = (runId) => {
     if (!attachedRuns.has(runId)) {
       return {
@@ -474,6 +482,68 @@ function tauriStub(fixture) {
           // conclude: the app reflects the wait rather than inventing a result.
           throw 'writeback_pending: the harness has not published the writeback yet';
         }
+        case 'get_preferences':
+          return { ...prefs };
+        case 'update_preferences': {
+          Object.assign(prefs, args.patch ?? {});
+          return { ...prefs };
+        }
+        case 'get_diagnostics':
+          if (fixture.diagnosticsUnreachable) {
+            throw 'daemon_unreachable: the local daemon did not answer';
+          }
+          return {
+            reachable: true,
+            app: 'A2A Studio',
+            daemon_version: '0.1.0',
+            protocol_version: 1,
+            flow_state: 'idle',
+            cursor: 0,
+            host_count: 2,
+            hosts: [
+              {
+                id: 'host-local',
+                kind: 'local',
+                executor: 'herdr',
+                health: 'connected',
+                concurrency_limit: 4,
+                used_slots: 1,
+                stale: false,
+                health_checked_at_ms: 1,
+                observed_at_ms: 1,
+              },
+              {
+                id: 'host-remote',
+                kind: 'remote',
+                executor: 'remote_daemon',
+                health: 'offline',
+                concurrency_limit: 8,
+                used_slots: 0,
+                stale: true,
+                health_checked_at_ms: null,
+                observed_at_ms: null,
+              },
+            ],
+            generated_at_ms: 0,
+          };
+        case 'export_workspace':
+          return {
+            schema_version: 1,
+            generated_at_ms: 0,
+            app: 'A2A Studio',
+            daemon_version: '0.1.0',
+            preferences: { ...prefs },
+            project_ids: ['proj-1'],
+            skill_ids: [],
+            hosts: [],
+            agents: [],
+            templates: [],
+            flows: [],
+          };
+        case 'get_storage_overview':
+          return { active_bytes: 48128, reclaimable_bytes: 2048, reclaimable_count: 2 };
+        case 'reclaim_storage':
+          return { removed: 1, kept: 1, skipped: 0, freed_bytes: 1024 };
         default:
           return null;
       }
@@ -978,6 +1048,83 @@ async function main() {
       await page.getByRole('button', { name: 'Conclude' }).click();
       await expectText(page.getByRole('alert'), 'writeback_pending');
       await capture(page, `single-review-writeback-pending-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // Settings parcours: each theme is captured at the context's own resolved
+    // theme (the stored appearance is "system", so startup follows the OS
+    // scheme), so the light and dark captures genuinely differ. The Privacy tab
+    // reports the daemon as reachable and shows host health and staleness as two
+    // distinct facts (CA-02); the Storage tab reports usage and reclaims space.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Settings' }).click();
+      await expectText(page.getByRole('heading', { name: 'Settings', level: 2 }), 'Settings');
+
+      // The capture must show the context's own theme, not a forced one: assert
+      // the rendered theme matches the scheme before the General capture.
+      await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+      const theme = page.getByLabel('Theme', { exact: true });
+      await expect(theme).toBeEnabled();
+      await capture(page, `settings-general-${colorScheme}.png`);
+
+      // Privacy: the daemon is reachable; the connected host and the offline,
+      // last-known host are both shown.
+      await page.getByRole('button', { name: 'Privacy' }).click();
+      await expectText(page.getByText('Daemon reachable'), 'Daemon reachable');
+      await expectText(page.getByText('host-local'), 'host-local');
+      await expectText(page.getByText('host-remote'), 'host-remote');
+      await expectText(page.getByText('last known').first(), 'last known');
+      await capture(page, `settings-privacy-${colorScheme}.png`);
+
+      // Storage: usage is reported and space is reclaimed.
+      await page.getByRole('button', { name: 'Storage' }).click();
+      await page.getByRole('button', { name: 'Reclaim space' }).click();
+      await expectText(page.getByRole('status'), 'Reclaimed');
+      await capture(page, `settings-storage-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // Appearance change applies live: in a light context, selecting dark turns
+    // the rendered theme dark without a reload.
+    {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme: 'light',
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Settings' }).click();
+      const theme = page.getByLabel('Theme', { exact: true });
+      await expect(theme).toBeEnabled();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+      await theme.selectOption('dark');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await capture(page, 'settings-appearance-applied.png');
+      await context.close();
+    }
+
+    // Daemon-unreachable case from the plan: the Privacy tab reports the
+    // unreachable state distinctly, in both themes.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, { ...fixture, diagnosticsUnreachable: true });
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Settings' }).click();
+      await page.getByRole('button', { name: 'Privacy' }).click();
+      await expectText(page.getByText('Daemon unreachable'), 'Daemon unreachable');
+      await capture(page, `settings-diagnostic-unreachable-${colorScheme}.png`);
       await context.close();
     }
 

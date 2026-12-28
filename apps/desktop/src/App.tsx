@@ -10,6 +10,7 @@ import {
   Radio,
   Rocket,
   Server,
+  Settings,
   TicketCheck,
   Workflow,
 } from 'lucide-react';
@@ -34,6 +35,8 @@ import { ipcGateway } from './projects/gateway';
 import type { LaunchIntent } from './projects/types';
 import { OnboardingView } from './onboarding/OnboardingView';
 import { ipcGateway as onboardingGateway } from './onboarding/gateway';
+import { SettingsScreen } from './settings/SettingsScreen';
+import { AppearanceSync } from './settings/AppearanceSync';
 import { SpecSourcePanel, SpecInspectorBody } from './Providers';
 import { useSpecSource } from './useSpecSource';
 import { openSession } from './api/ipc';
@@ -50,6 +53,7 @@ type View =
   | 'workflows'
   | 'tickets'
   | 'execution'
+  | 'settings'
   | 'onboarding';
 
 const NAV: SidebarGroup[] = [
@@ -67,6 +71,7 @@ const NAV: SidebarGroup[] = [
       { id: 'projects', label: 'Projects', icon: <FolderGit2 size={15} /> },
       { id: 'execution', label: 'Execution', icon: <Server size={15} /> },
       { id: 'providers', label: 'Providers', icon: <FileText size={15} /> },
+      { id: 'settings', label: 'Settings', icon: <Settings size={15} /> },
       { id: 'onboarding', label: 'Setup', icon: <Rocket size={15} /> },
     ],
   },
@@ -132,6 +137,7 @@ export default function App() {
 
   return (
     <ThemeProvider>
+      <AppearanceSync />
       <AppShell
         sidebar={
           <Sidebar
@@ -187,6 +193,7 @@ export default function App() {
         {view === 'workflows' && <WorkflowsScreen />}
         {view === 'tickets' && <TicketsScreen />}
         {view === 'execution' && <ExecutionScreen />}
+        {view === 'settings' && <SettingsScreen onOpenSetup={() => setView('onboarding')} />}
         {view === 'projects' && (
           <>
             <ProjectsView

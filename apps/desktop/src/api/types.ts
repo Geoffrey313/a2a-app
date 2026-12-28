@@ -539,3 +539,108 @@ export interface ConcludeOutcome {
   blocks?: string[];
   refusal?: string;
 }
+
+// --- Settings, preferences and observability ---
+
+// The appearance the theme provider applies. Mirrors the daemon enum and the
+// ThemeMode union, so a preference maps straight to the theme mode.
+export type Appearance = 'system' | 'light' | 'dark';
+
+export interface NotificationPreferences {
+  stopped_flow: boolean;
+  review_requested: boolean;
+}
+
+// The effective preferences, each with a named consumer in the app.
+export interface Preferences {
+  appearance: Appearance;
+  default_review_mode: ReviewMode;
+  default_decomposition: Decomposition;
+  notifications: NotificationPreferences;
+}
+
+// A partial preferences update; an omitted field is unchanged.
+export interface PreferencesPatch {
+  appearance?: Appearance;
+  default_review_mode?: ReviewMode;
+  default_decomposition?: Decomposition;
+  notifications?: NotificationPreferences;
+}
+
+// A diagnostic view of one host, by stable id and typed facts only.
+export interface HostDiagnostic {
+  id: string;
+  kind: HostKind;
+  executor: Executor;
+  health: HostHealth;
+  concurrency_limit: number;
+  used_slots: number;
+  stale: boolean;
+  health_checked_at_ms?: number | null;
+  observed_at_ms?: number | null;
+}
+
+// The daemon diagnostic report. reachable is false only in the report the UI
+// synthesizes when the daemon does not answer.
+export interface DiagnosticsReport {
+  reachable: boolean;
+  app: string;
+  daemon_version: string;
+  protocol_version: number;
+  flow_state: FlowState;
+  cursor: number;
+  host_count: number;
+  hosts: HostDiagnostic[];
+  generated_at_ms: number;
+}
+
+export interface AgentExport {
+  id: string;
+  engine: EngineKind;
+  secret_present: boolean;
+}
+
+export interface TemplateExport {
+  id: string;
+  revision: number;
+  version_count: number;
+}
+
+export interface FlowExport {
+  run_id: string;
+  flow_id: string;
+  state: FlowState;
+  review_mode: ReviewMode;
+  decomposition: Decomposition;
+}
+
+// A portable workspace snapshot, by stable id and typed facts; carries no
+// free-text display field.
+export interface WorkspaceExport {
+  schema_version: number;
+  generated_at_ms: number;
+  app: string;
+  daemon_version: string;
+  preferences: Preferences;
+  project_ids: string[];
+  skill_ids: string[];
+  hosts: HostDiagnostic[];
+  agents: AgentExport[];
+  templates: TemplateExport[];
+  flows: FlowExport[];
+}
+
+// A read-only measurement of workspace storage.
+export interface StorageUsage {
+  active_bytes: number;
+  reclaimable_bytes: number;
+  reclaimable_count: number;
+}
+
+// The outcome of a storage reclaim, by count and bytes.
+export interface StorageReclaim {
+  removed: number;
+  kept: number;
+  skipped: number;
+  freed_bytes: number;
+}

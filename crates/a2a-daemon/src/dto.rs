@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use a2a_core::agents::{EngineKind, EngineProfile, Role};
 use a2a_core::flow_launch::{Decomposition, Failure, ResolvedSource, ReviewMode};
-use a2a_core::hosts::Host;
+use a2a_core::hosts::{Executor, Host, HostHealth, HostKind};
+use a2a_core::preferences::Preferences;
 use a2a_core::projects::WorktreeOwner;
 use a2a_core::skills::{Skill, SkillProvenance, ValidationStatus};
 use a2a_core::spec::SpecPreview;
@@ -242,6 +243,111 @@ pub struct HostView {
     pub host: Host,
     pub used_slots: u32,
     pub stale: bool,
+}
+
+// --- Diagnostics and export (by stable identity, never free text) ---
+
+/// A diagnostic view of one host, by stable identity only.
+///
+/// No free-text field (name, address, scope or reported version) is included:
+/// only the generated id, typed enums and the capacity and freshness
+/// measurements. This keeps the report and the export free of sensitive or
+/// user-entered text, so they satisfy the no-secret export rule by construction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostDiagnostic {
+    pub id: String,
+    pub kind: HostKind,
+    pub executor: Executor,
+    pub health: HostHealth,
+    pub concurrency_limit: u32,
+    pub used_slots: u32,
+    pub stale: bool,
+    pub health_checked_at_ms: Option<u64>,
+    pub observed_at_ms: Option<u64>,
+}
+
+impl From<&HostView> for HostDiagnostic {
+    fn from(view: &HostView) -> Self {
+        HostDiagnostic {
+            id: view.host.id.clone(),
+            kind: view.host.kind,
+            executor: view.host.executor,
+            health: view.host.health,
+            concurrency_limit: view.host.concurrency_limit,
+            used_slots: view.used_slots,
+            stale: view.stale,
+            health_checked_at_ms: view.host.health_checked_at_ms,
+            observed_at_ms: view.host.observed_at_ms,
+        }
+    }
+}
+
+/// The daemon diagnostic report.
+///
+/// `app` and `daemon_version` are build metadata; `protocol_version` is the API
+/// contract version. The flow state and cursor are the current typed state, and
+/// `hosts` is the by-id availability of every registered host. `reachable` is
+/// always true in a served report; the client synthesizes an unreachable report
+/// when the daemon does not answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub reachable: bool,
+    pub app: String,
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub flow_state: FlowState,
+    pub cursor: u64,
+    pub host_count: usize,
+    pub hosts: Vec<HostDiagnostic>,
+    pub generated_at_ms: u64,
+}
+
+/// One agent profile in the export: identity, engine and whether a credential
+/// variable is set, never its name or value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentExport {
+    pub id: String,
+    pub engine: EngineKind,
+    pub secret_present: bool,
+}
+
+/// One workflow template in the export: identity and current revision only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TemplateExport {
+    pub id: String,
+    pub revision: u32,
+    pub version_count: u32,
+}
+
+/// One launched flow in the export: generated identities and typed topology.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowExport {
+    pub run_id: String,
+    pub flow_id: String,
+    pub state: FlowState,
+    pub review_mode: ReviewMode,
+    pub decomposition: Decomposition,
+}
+
+/// A portable snapshot of the workspace, by stable identity and typed facts.
+///
+/// Entities are reduced to their generated ids, enums, booleans, counts and
+/// timestamps. Free-text display fields (names, labels, models, descriptions,
+/// addresses, paths) are omitted because they carry no safe value domain, so the
+/// export cannot leak a secret a user placed in one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceExport {
+    pub schema_version: u32,
+    pub generated_at_ms: u64,
+    pub app: String,
+    pub daemon_version: String,
+    pub preferences: Preferences,
+    pub project_ids: Vec<String>,
+    pub skill_ids: Vec<String>,
+    pub hosts: Vec<HostDiagnostic>,
+    pub agents: Vec<AgentExport>,
+    pub templates: Vec<TemplateExport>,
+    pub flows: Vec<FlowExport>,
 }
 
 /// A bounded, redacted read of a session's terminal output.
