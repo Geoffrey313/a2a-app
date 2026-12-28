@@ -1526,6 +1526,21 @@ impl AppState {
                 .recovery_view(run_id)
                 .await
                 .map_err(|_| LifecycleError::ReconciliationIncomplete)?;
+            // The recovery read awaits the inventory; a concurrent command (for
+            // instance a Cancel) can commit and move the version during that
+            // await. Re-validate the version under the lock BEFORE any
+            // reconciliation refusal, so a version that went stale mid-read
+            // surfaces as `stale` with the current version (D1/D4), never masked
+            // as reconciliation_incomplete.
+            let current_after = {
+                let engine = self.inner.engine.lock().expect("engine mutex poisoned");
+                engine.cursor()
+            };
+            if expected_version != current_after {
+                return Err(LifecycleError::Stale {
+                    expected: current_after,
+                });
+            }
             if recovery.result != RecoveryResult::Complete {
                 return Err(LifecycleError::ReconciliationIncomplete);
             }
@@ -1709,7 +1724,10 @@ impl AppState {
         run: Option<&CanonicalRun>,
         source: &ResolvedSource,
     ) -> GitEvidence {
-        use a2a_core::projects::{branch_exists, is_ancestor, is_git_repository, resolve_commit};
+        use a2a_core::projects::{
+            branch_exists, current_branch, is_ancestor, is_git_repository, resolve_commit,
+            worktree_registered,
+        };
         // The base pinned at attach versus the run's re-read base: a missing pin
         // or re-read base is unverifiable; a changed base is divergent (this also
         // catches a base that moved during the inventory await).
@@ -1744,21 +1762,32 @@ impl AppState {
             Ok(false) => return GitEvidence::Divergent,
             Err(_) => return GitEvidence::Unverifiable,
         }
-        // The run's OWN working references, recorded in its canonical state, must
-        // reconcile too (D3/T3): the recorded worktree is still a Git work tree,
-        // and the recorded branch still exists. These are the branch and worktree
-        // of the attached run, checked in addition to the source repository, so a
-        // run whose own worktree vanished or whose branch moved does not settle.
+        // The run's OWN working references, recorded in its canonical state, are
+        // required evidence at an applicable phase and must be concordant (D3/T3):
+        // both the branch and the worktree must be recorded, the worktree must be
+        // a Git work tree registered in the expected repository (not merely some
+        // Git repository), and that worktree's active branch must be the recorded
+        // one (so a detached HEAD or a different checkout does not settle). A
+        // missing required reference is Unverifiable; a reference that does not
+        // reconcile is Divergent.
         if let Some(run) = run {
-            if let Some(worktree) = run.state().git_worktree() {
-                if !is_git_repository(Path::new(worktree), timeout) {
-                    return GitEvidence::Divergent;
-                }
+            let (Some(worktree), Some(branch)) =
+                (run.state().git_worktree(), run.state().git_branch())
+            else {
+                return GitEvidence::Unverifiable;
+            };
+            let worktree_path = Path::new(worktree);
+            if !is_git_repository(worktree_path, timeout) {
+                return GitEvidence::Divergent;
             }
-            if let Some(branch) = run.state().git_branch() {
-                if !branch_exists(repo, branch, timeout) {
-                    return GitEvidence::Divergent;
-                }
+            match worktree_registered(repo, worktree_path, timeout) {
+                Ok(true) => {}
+                Ok(false) => return GitEvidence::Divergent,
+                Err(_) => return GitEvidence::Unverifiable,
+            }
+            match current_branch(worktree_path, timeout) {
+                Some(active) if active == branch => {}
+                _ => return GitEvidence::Divergent,
             }
         }
         GitEvidence::Concordant
@@ -3098,6 +3127,27 @@ pub mod test_support {
         )
     }
 
+    /// As `build_over`, but with a caller-supplied Herdr, so a test can observe
+    /// or delay the inventory call the recovery read makes.
+    pub fn build_over_with_herdr(
+        dir: &Path,
+        repo: &Path,
+        herdr: Arc<dyn HerdrControl>,
+    ) -> SeededLaunch {
+        build_over_seeded(dir, repo, |log| Arc::new(log), herdr)
+    }
+
+    /// A fresh seeded daemon whose host Herdr is the supplied one.
+    pub fn seeded_with_herdr(herdr: Arc<dyn HerdrControl>) -> SeededLaunch {
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        build_over_with_herdr(&dir, &repo, herdr)
+    }
+
     fn build_over_seeded(
         dir: &Path,
         repo: &Path,
@@ -3750,6 +3800,23 @@ mod review_tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
                 .unwrap();
         state["git"]["worktree"] = serde_json::Value::String(worktree.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Remove a canonical run's recorded working references, to model a run with
+    /// no branch or worktree recorded.
+    fn clear_canonical_worktree_branch(dir: &Path) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        if let Some(git) = state.get_mut("git").and_then(|g| g.as_object_mut()) {
+            git.remove("branch");
+            git.remove("worktree");
+        }
         std::fs::write(
             dir.join("state.json"),
             serde_json::to_vec_pretty(&state).unwrap(),
@@ -5103,6 +5170,157 @@ mod review_tests {
             .apply_lifecycle(session, &run_id, ControlCommand::Resume, cursor, None)
             .await
             .expect_err("stale resume refused");
+        assert!(matches!(err, LifecycleError::Stale { .. }));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The run's recorded references must be present and demonstrably the run's
+    // own: a run in a work phase with no references is Unverifiable, a worktree
+    // in a different repository or on a detached head is Divergent (C015-01 i7).
+    #[tokio::test]
+    async fn recovery_requires_concordant_run_references() {
+        // 1) A work-phase run with no branch/worktree recorded is not settled.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_status(&dir, "IMPLEMENTING");
+            clear_canonical_worktree_branch(&dir);
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Unverifiable);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) The recorded worktree is a Git repository, but not one registered in
+        //    the run's own repository.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let other = base.join("other-repo");
+            super::test_support::init_repo(&other);
+            rewrite_canonical_worktree(&dir, &other.to_string_lossy());
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) The worktree is the run's own, but its head is detached: it is not
+        //    on the recorded branch.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            std::process::Command::new("git")
+                .args(["-C", &repo.to_string_lossy(), "checkout", "--detach"])
+                .output()
+                .unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // A Resume whose version is current when the gate opens but goes stale during
+    // the recovery read's inventory await (a concurrent Cancel commits) is
+    // refused as `stale` with the current version, not masked as
+    // reconciliation_incomplete (C015-04 i7). A barrier Herdr holds the inventory
+    // open until the concurrent Cancel has committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_going_stale_during_recovery_is_stale() {
+        use std::sync::mpsc;
+        use std::sync::Mutex as StdMutex;
+
+        struct BarrierHerdr {
+            inner: crate::herdr::MemoryHerdr,
+            started: mpsc::SyncSender<()>,
+            proceed: StdMutex<mpsc::Receiver<()>>,
+        }
+        impl crate::herdr::HerdrControl for BarrierHerdr {
+            fn hello(&self) -> Result<crate::herdr::HerdrInfo, crate::herdr::HerdrError> {
+                self.inner.hello()
+            }
+            fn list(
+                &self,
+            ) -> Result<Vec<a2a_core::sessions::TerminalObservation>, crate::herdr::HerdrError>
+            {
+                let _ = self.started.send(());
+                let _ = self.proceed.lock().unwrap().recv();
+                self.inner.list()
+            }
+            fn get(
+                &self,
+                addr: &str,
+            ) -> Result<a2a_core::sessions::TerminalObservation, crate::herdr::HerdrError>
+            {
+                self.inner.get(addr)
+            }
+            fn read(&self, addr: &str) -> Result<String, crate::herdr::HerdrError> {
+                self.inner.read(addr)
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let herdr = Arc::new(BarrierHerdr {
+            inner: crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new()),
+            started: started_tx,
+            proceed: StdMutex::new(proceed_rx),
+        });
+        let s = super::test_support::seeded_with_herdr(herdr);
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let base = s.dir.parent().unwrap().to_path_buf();
+        let dir = canon_dir(&base);
+        Fixture::complete(&s.repo, &body).write(&dir, &s.repo);
+        s.app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&s.app);
+        let cursor0 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor0, None)
+            .await
+            .expect("pause accepted");
+        let current = paused.applicable_at_cursor;
+
+        // Resume at the current version; its recovery read blocks in the barrier.
+        let app_resume = s.app.clone();
+        let run_resume = run_id.clone();
+        let resume = tokio::spawn(async move {
+            app_resume
+                .apply_lifecycle(session, &run_resume, ControlCommand::Resume, current, None)
+                .await
+        });
+        // Once the inventory call has begun, commit a Cancel so the version moves
+        // while Resume is parked in the await, then let the inventory return.
+        started_rx.recv().unwrap();
+        s.app
+            .apply_lifecycle(session, &run_id, ControlCommand::Cancel, current, None)
+            .await
+            .expect("cancel accepted");
+        proceed_tx.send(()).unwrap();
+
+        let err = resume.await.unwrap().expect_err("stale resume refused");
         assert!(matches!(err, LifecycleError::Stale { .. }));
         std::fs::remove_dir_all(&base).ok();
     }

@@ -54,3 +54,21 @@ pub fn is_ancestor(
 ) -> Result<bool, ProjectError> {
     git::is_ancestor(cwd, ancestor, descendant, timeout)
 }
+
+/// The checked-out branch of the work tree at `repo`, or `None` when the head is
+/// detached. Exposes the internal helper so the review subsystem can confirm a
+/// run's worktree is on the branch it recorded.
+pub fn current_branch(repo: &Path, timeout: Duration) -> Option<String> {
+    git::current_branch(repo, timeout)
+}
+
+/// Whether `path` is a worktree registered in `repo`. Exposes the internal
+/// helper so the review subsystem can confirm a run's recorded worktree belongs
+/// to the expected repository.
+pub fn worktree_registered(
+    repo: &Path,
+    path: &Path,
+    timeout: Duration,
+) -> Result<bool, ProjectError> {
+    git::worktree_registered(repo, path, timeout)
+}
