@@ -1444,27 +1444,30 @@ impl CanonicalRun {
                     return Ok(None);
                 }
 
-                // A leaf is covered only when the arbitration body cites both the
-                // leaf's report file and its recorded digest, so a citation binds
-                // the reference to its evidence (not a bare digest, and not the
-                // journal keys). The file is matched by the role report's name as
-                // the arbiter actually writes it, a reference relative to the
-                // round directory.
+                // A leaf is covered only when one citation entry of the
+                // arbitration body pairs the leaf's report file with its recorded
+                // digest. The arbiter writes one entry per leaf (one line: the
+                // role report name, relative to the round directory, beside its
+                // digest), so the pair is read within a single line. Both present
+                // but in separate entries (crossed citations, a file beside the
+                // wrong digest) does not cover the role: a digest found under
+                // another file never counts.
                 let covered_roles = journal
                     .children
                     .iter()
                     .filter(|(_, c)| {
-                        let digest_cited = c
-                            .report_sha256
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty() && body.contains(s));
-                        let file_cited = c
+                        let digest = c.report_sha256.as_deref().map(str::trim).unwrap_or("");
+                        let name = c
                             .response
                             .as_ref()
                             .and_then(|r| r.artifact.as_deref())
                             .map(report_file_name)
-                            .is_some_and(|name| !name.is_empty() && body.contains(name));
-                        digest_cited && file_cited
+                            .unwrap_or("");
+                        !digest.is_empty()
+                            && !name.is_empty()
+                            && body
+                                .lines()
+                                .any(|line| line.contains(name) && line.contains(digest))
                     })
                     .map(|(role, _)| role.clone())
                     .collect();
@@ -1916,6 +1919,7 @@ mod tests {
         a1_divergent_scope: bool,
         omit_final_event: bool,
         arb_skip_a2_citation: bool,
+        arb_cross_citations: bool,
     }
 
     impl MultiFixture {
@@ -1932,6 +1936,7 @@ mod tests {
                 a1_divergent_scope: false,
                 omit_final_event: false,
                 arb_skip_a2_citation: false,
+                arb_cross_citations: false,
             }
         }
 
@@ -2074,16 +2079,24 @@ mod tests {
                 US,
             );
 
-            // Arbitration. The body cites each leaf's report file and its recorded
-            // digest, so a citation binds the reference to its evidence. A knob
-            // omits the a2 citation to prove an uncited leaf is uncovered.
+            // Arbitration. Each citation entry (one line) pairs a leaf's report
+            // file with its recorded digest. A knob omits the a2 citation to
+            // prove an uncited leaf is uncovered. Another knob crosses the
+            // digests between the two files: both file and both digest strings
+            // are present in the body, but no entry pairs a file with its own
+            // digest, which must not cover either role.
+            let (a1_digest, a2_digest) = if self.arb_cross_citations {
+                (a2_sha.clone(), a1_stored.clone())
+            } else {
+                (a1_stored.clone(), a2_sha.clone())
+            };
             let a2_citation = if self.arb_skip_a2_citation {
                 String::new()
             } else {
-                format!("Leaf a2 report auditor-a2-codex.md sha256 {a2_sha}\n")
+                format!("Leaf a2 report auditor-a2-codex.md sha256 {a2_digest}\n")
             };
             let arb_body = format!(
-                "# Arbitration\n\nLeaf a1 report auditor-a1-claude.md sha256 {a1_stored}\n{a2_citation}\n```json\n{}\n```\n",
+                "# Arbitration\n\nLeaf a1 report auditor-a1-claude.md sha256 {a1_digest}\n{a2_citation}\n```json\n{}\n```\n",
                 serde_json::to_string_pretty(&final_env).unwrap()
             );
             std::fs::write(dir.join(round_dir).join("arbitration.md"), &arb_body).unwrap();
@@ -2306,6 +2319,28 @@ mod tests {
         assert!(arb.covered_roles.contains(&"a1".to_string()));
         assert!(!arb.covered_roles.contains(&"a2".to_string()));
         assert_ne!(round.status().code(), "processed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn crossed_citations_pairing_a_file_with_the_wrong_digest_cover_no_role() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        // Both file names and both digests appear in the body, but each entry
+        // pairs a file with the other leaf's digest. No entry binds a report to
+        // its own digest, so neither role is covered and the round is unconfirmed.
+        fx.arb_cross_citations = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        let arb = round.arbitration.as_ref().unwrap();
+        assert!(arb.covered_roles.is_empty());
+        assert_ne!(round.status().code(), "processed");
+        assert!(round
+            .consolidation()
+            .unwrap_err()
+            .contains(&a2a_core::multi_audit::MultiAuditBlock::ArbitrationNotCoveringAllLeaves));
         std::fs::remove_dir_all(&dir).ok();
     }
 
