@@ -19,7 +19,7 @@
 }
 
 .subheading {
-  font-size: var(--font-size-md);
+  font-size: var(--font-size);
   font-weight: 600;
   margin: 0 0 var(--space-2);
   color: var(--text);
@@ -35,11 +35,55 @@
   margin: 0;
 }
 
-.grid {
+/* Stats read as a banner across the top, matching the reference layout. */
+.statsBanner {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-3);
+}
+
+.statTile {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.statLabel {
+  color: var(--secondary);
+  font-size: var(--font-size-sm);
+}
+
+.statValue {
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* The run lists in the main column, the hosts/projects/edition in a secondary
+   column, as the reference composes them. */
+.columns {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
   gap: var(--space-4);
   align-items: start;
+}
+
+@media (max-width: 900px) {
+  .columns {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mainCol,
+.secondaryCol {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
 }
 
 .stats {

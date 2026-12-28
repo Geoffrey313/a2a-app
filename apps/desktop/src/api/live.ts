@@ -1,4 +1,4 @@
-// Shared liveness model for the real-time views (A2A-US-014, CA-01/CA-02).
+// Shared liveness model for the real-time views (CA-01/CA-02).
 //
 // A live view distinguishes three orthogonal things, never collapsed into one
 // value:

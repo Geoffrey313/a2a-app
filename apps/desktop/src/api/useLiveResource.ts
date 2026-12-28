@@ -1,4 +1,4 @@
-// A single-resource live reader (A2A-US-014). It loads one resource, keeps the
+// A single-resource live reader. It loads one resource, keeps the
 // last-known value on failure, and exposes the shared liveness model. One read
 // is in flight at a time: a tick during a read is skipped, and a late reply for
 // a superseded key is dropped by a monotonic token. The periodic re-read catches

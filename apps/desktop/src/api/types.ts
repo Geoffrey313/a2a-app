@@ -540,7 +540,7 @@ export interface ConcludeOutcome {
   refusal?: string;
 }
 
-// --- A2A-US-014: Overview, run events and artifact reads ---
+// --- Overview, run events and artifact reads ---
 
 // One projected event-journal entry. Every field is safe by type, format or
 // provenance; a value that is not safe is omitted by the daemon, never shown.

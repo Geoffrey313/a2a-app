@@ -180,10 +180,16 @@ it('attaches and shows the five phases with a satisfied conclusion guard', async
   await userEvent.type(field, '/runs/013');
   await userEvent.click(screen.getByRole('button', { name: 'Attach' }));
 
+  // The Overview tab lists every cycle phase and offers the conclusion guard.
   expect(await screen.findByText('Implementation')).toBeInTheDocument();
-  expect(screen.getByRole('heading', { name: 'Writeback' })).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: 'Conclusion' })).toBeInTheDocument();
   const conclude = screen.getByRole('button', { name: 'Conclude' });
   expect(conclude).toBeEnabled();
+
+  // The Reviews tab keeps the review, audit and writeback evidence accessible.
+  await userEvent.click(screen.getByRole('tab', { name: 'Reviews' }));
+  expect(await screen.findByRole('heading', { name: 'Reviews and writeback' })).toBeInTheDocument();
+  expect(screen.getByText('code_approved')).toBeInTheDocument();
 });
 
 it('keeps Conclude disabled and lists the blocks when the guard is not satisfied', async () => {
@@ -292,6 +298,67 @@ it('opens a structured artifact and refuses a prose body (CA-03)', async () => {
   // A prose report opens as unavailable; its body is never transmitted.
   await userEvent.click(screen.getByRole('button', { name: /Implementation report/ }));
   expect(await screen.findByText(/the body is not transmitted/)).toBeInTheDocument();
+});
+
+it('shows a failed events read as an error, not an empty tab', async () => {
+  // The cycle stays available while the events read fails. The Events tab must
+  // show the failure, not substitute an empty "no events" result.
+  let eventsOk = false;
+  install({
+    flow_cycle: () => attached(true),
+    flow_events: () => {
+      if (!eventsOk) {
+        throw { code: 'transport', message: 'events read failed' };
+      }
+      return {
+        app_run_id: RUN,
+        attached: true,
+        events: [
+          { event_type: 'PLAN_APPROVED', event_id: 'e1', from: 'auditor', to: 'impl', timestamp: 't' },
+        ],
+        truncated: false,
+      };
+    },
+  });
+  renderScreen();
+  await screen.findByText('Implementation');
+  await userEvent.click(screen.getByRole('tab', { name: 'Events' }));
+  expect(await screen.findByText(/could not be loaded/)).toBeInTheDocument();
+  // The header reflects the partial failure rather than showing a clean "live".
+  expect(screen.queryByText('live')).toBeNull();
+
+  // Once the events read recovers, a later tick surfaces the data.
+  eventsOk = true;
+  expect(await screen.findByText('PLAN_APPROVED', {}, { timeout: 4000 })).toBeInTheDocument();
+});
+
+it('surfaces an artifact open failure with a retry', async () => {
+  let openOk = false;
+  install({
+    flow_cycle: () => attached(true),
+    flow_artifacts: () => ({
+      app_run_id: RUN,
+      attached: true,
+      items: [
+        { artifact_ref: 'state.json', label: 'Workflow state', category: 'structured', kind: 'fields', exists: true },
+      ],
+    }),
+    read_artifact: (_r, ref) => {
+      if (!openOk) {
+        throw { code: 'transport', message: 'read failed' };
+      }
+      return { app_run_id: RUN, artifact_ref: ref, label: 'Workflow state', kind: 'fields', fields: [{ label: 'Status', value: 'REVIEWING' }] };
+    },
+  });
+  renderScreen();
+  await screen.findByText('Implementation');
+  await userEvent.click(screen.getByRole('tab', { name: 'Artifacts' }));
+  await userEvent.click(await screen.findByRole('button', { name: /Workflow state/ }));
+  // The failed open is visible and replayable, not a silent rejection.
+  expect(await screen.findByText(/could not be opened/)).toBeInTheDocument();
+  openOk = true;
+  await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('REVIEWING')).toBeInTheDocument();
 });
 
 it('does not leak the previous run when the next run fails to load', async () => {

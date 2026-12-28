@@ -689,7 +689,7 @@ async fn get_flow_cycle(State(app): State<AppState>, Path(run_id): Path<String>)
 
 async fn get_overview(State(app): State<AppState>) -> Response {
     // Reads attached runs' canonical status off the async workers; it never
-    // resolves Git on this frequent path (A014-06).
+    // resolves Git on this frequent path.
     match blocking(move || app.overview()).await {
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
         Err(resp) => resp,

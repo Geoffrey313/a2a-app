@@ -1,4 +1,4 @@
-// The live source of truth for one run's view (A2A-US-014, CA-01/CA-02).
+// The live source of truth for one run's view (CA-01/CA-02).
 //
 // It re-reads the run's derived cycle, its projected events and its artifact
 // index TOGETHER, on a bounded cadence and on each flow-event, so a silent
@@ -29,10 +29,17 @@ import type {
   RunEventsView,
 } from '../api/types';
 
+// The read state of one section, so a partial failure is visible rather than
+// shown as an empty result. `stale` means the last attempt failed but a prior
+// value is kept on screen; `error` means it never loaded.
+export type SectionState = 'loading' | 'ready' | 'empty' | 'error' | 'stale';
+
 export interface SingleReview {
   cycle: ReviewCycleView | null;
   events: RunEventsView | null;
   artifacts: RunArtifactsView | null;
+  eventsState: SectionState;
+  artifactsState: SectionState;
   liveness: Liveness;
   loadError: string | null;
   actionError: string | null;
@@ -50,6 +57,8 @@ export function useSingleReview(runId: string): SingleReview {
   const [cycle, setCycle] = useState<ReviewCycleView | null>(null);
   const [events, setEvents] = useState<RunEventsView | null>(null);
   const [artifacts, setArtifacts] = useState<RunArtifactsView | null>(null);
+  const [eventsState, setEventsState] = useState<SectionState>('loading');
+  const [artifactsState, setArtifactsState] = useState<SectionState>('loading');
   const [liveness, setLiveness] = useState<Liveness>(initialLiveness);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -64,6 +73,10 @@ export function useSingleReview(runId: string): SingleReview {
   // Whether a cycle has ever loaded for this run, so a first failure is an error
   // while a later one keeps the last-known cycle on screen.
   const hasCycle = useRef(false);
+  // The same, per section, so a failed events or index read shows as stale (last
+  // data kept) rather than reverting to an empty result.
+  const hasEvents = useRef(false);
+  const hasArtifacts = useRef(false);
 
   const refresh = useCallback(async () => {
     if (runId === '' || inFlight.current) {
@@ -88,14 +101,26 @@ export function useSingleReview(runId: string): SingleReview {
         setLoadError(describeError(c.reason));
       }
       // Events and the index update independently; a transient failure of one
-      // keeps its last value rather than blanking the tab.
+      // keeps its last value and marks the section stale rather than blanking it.
       if (e.status === 'fulfilled') {
         setEvents(e.value);
+        hasEvents.current = true;
+        setEventsState((e.value.events ?? []).length > 0 ? 'ready' : 'empty');
+      } else {
+        setEventsState(hasEvents.current ? 'stale' : 'error');
       }
       if (a.status === 'fulfilled') {
         setArtifacts(a.value);
+        hasArtifacts.current = true;
+        setArtifactsState((a.value.items ?? []).length > 0 ? 'ready' : 'empty');
+      } else {
+        setArtifactsState(hasArtifacts.current ? 'stale' : 'error');
       }
-      setLiveness((prev) => afterRead(prev, c.status === 'fulfilled', hasCycle.current, Date.now()));
+      // The connection is reconnecting unless every read of the view succeeded,
+      // so a partial failure is reflected in the header, not hidden.
+      const allOk =
+        c.status === 'fulfilled' && e.status === 'fulfilled' && a.status === 'fulfilled';
+      setLiveness((prev) => afterRead(prev, allOk, hasCycle.current, Date.now()));
     } finally {
       inFlight.current = false;
     }
@@ -104,9 +129,13 @@ export function useSingleReview(runId: string): SingleReview {
   useEffect(() => {
     token.current += 1;
     hasCycle.current = false;
+    hasEvents.current = false;
+    hasArtifacts.current = false;
     setCycle(null);
     setEvents(null);
     setArtifacts(null);
+    setEventsState('loading');
+    setArtifactsState('loading');
     setLoadError(null);
     setActionError(null);
     setLiveness(initialLiveness());
@@ -210,6 +239,8 @@ export function useSingleReview(runId: string): SingleReview {
     cycle,
     events,
     artifacts,
+    eventsState,
+    artifactsState,
     liveness,
     loadError,
     actionError,

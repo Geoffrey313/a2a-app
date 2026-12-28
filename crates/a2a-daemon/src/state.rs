@@ -1179,7 +1179,7 @@ impl AppState {
         Ok(cycle_view)
     }
 
-    /// The projected event journal of an attached run (A2A-US-014, L3). An
+    /// The projected event journal of an attached run (L3). An
     /// unattached or unsupported flow returns an empty, `attached: false` view
     /// rather than an error, so the UI can say so. A directory moved out of
     /// scope, reused by another run, or re-pointed at another target is refused
@@ -1203,7 +1203,7 @@ impl AppState {
         Ok(run.run_events(app_run_id))
     }
 
-    /// The curated artifact index of an attached run (A2A-US-014, L3). Behaves
+    /// The curated artifact index of an attached run (L3). Behaves
     /// like [`Self::flow_events`] for an unattached or unsupported flow.
     pub fn flow_artifacts(&self, app_run_id: &str) -> Result<RunArtifactsView, ReviewError> {
         let record = self
@@ -1224,7 +1224,7 @@ impl AppState {
     }
 
     /// Open one artifact of an attached run under the per-class content rule
-    /// (A014-03). A flow that is unattached, unsupported, or whose reopen fails
+    ///. A flow that is unattached, unsupported, or whose reopen fails
     /// safely returns an `unavailable` read: no body is ever transmitted.
     pub fn read_artifact(
         &self,
@@ -1257,13 +1257,13 @@ impl AppState {
         }
     }
 
-    /// The Overview aggregate (A2A-US-014, L1). Composed from flow records and
+    /// The Overview aggregate (L1). Composed from flow records and
     /// cheap per-run canonical status reads. This frequent path never resolves
     /// Git: the action-required signal comes from the attached run's canonical
     /// `status` read through [`Self::reopen_attached`] (attachment, confinement
     /// and bounds reused, but no `cycle_inputs`), so an Overview refresh is
     /// bounded to the attached runs and a handful of bounded file reads each
-    /// (A014-06).
+    ///.
     pub fn overview(&self) -> OverviewView {
         let engine_state = self
             .inner
@@ -1351,8 +1351,11 @@ impl AppState {
             .collect();
         let mut recent_src = views.clone();
         recent_src.sort_by_key(|a| std::cmp::Reverse(a.launched_at_ms));
-        let recent: Vec<RunRefView> =
-            recent_src.iter().take(OVERVIEW_RECENT).map(run_ref).collect();
+        let recent: Vec<RunRefView> = recent_src
+            .iter()
+            .take(OVERVIEW_RECENT)
+            .map(run_ref)
+            .collect();
 
         let host_views = self.list_host_views();
         let mut hosts = HostSummary {
@@ -1389,7 +1392,7 @@ impl AppState {
                 name: "Local".to_string(),
                 mode: "local-first".to_string(),
                 integrated: true,
-                note: "Exécution locale. « Integrated » n'implique aucun déploiement.".to_string(),
+                note: "Local execution. Integrated does not mean deployed.".to_string(),
             },
         }
     }
@@ -3866,7 +3869,7 @@ mod review_tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    // A2A-US-014 L1/L3 — Overview aggregate, run event projection and artifact
+    // L1/L3: Overview aggregate, run event projection and artifact
     // reads (CA-01/02/03).
 
     #[tokio::test]
@@ -3875,7 +3878,7 @@ mod review_tests {
         let dir = canon_dir(&base);
         let mut fx = Fixture::complete(&repo, &body);
         // An auditor-requested correction leaves the run in FIXING: a canonical
-        // actionable state that must surface in Overview (A014-04).
+        // actionable state that must surface in Overview.
         fx.status = "FIXING".into();
         fx.write(&dir, &repo);
         app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
@@ -3907,7 +3910,7 @@ mod review_tests {
 
         // Remove the repository: any Git resolution now fails. The cycle fails,
         // proving it needs Git; the Overview still succeeds and still lists the
-        // run, proving the frequent aggregate path resolves no commit (A014-06).
+        // run, proving the frequent aggregate path resolves no commit.
         std::fs::remove_dir_all(&repo).unwrap();
         assert!(app.flow_cycle(&run_id).is_err());
         let ov = app.overview();
@@ -3922,7 +3925,7 @@ mod review_tests {
         let dir = canon_dir(&base);
         Fixture::complete(&repo, &body).write(&dir, &repo);
         // A confidential datum written as an ordinary sentence in a known prose
-        // report. It has no credential-looking form (A014-03).
+        // report. It has no credential-looking form.
         let secret = "the staging passphrase is correct-horse-battery-SYNTH";
         std::fs::write(
             dir.join("implementation.md"),
@@ -3996,8 +3999,10 @@ mod review_tests {
         let note = view
             .events
             .iter()
-            .find(|e| e.event_type == "NOTE")
+            .find(|e| e.event_id.as_deref() == Some("evt-bad"))
             .expect("the note event is projected");
+        // A journal type outside the closed set is shown as a placeholder.
+        assert_eq!(note.event_type, "unrecognized");
         assert!(note.commit.is_none(), "a non-hex commit is omitted");
         assert!(note.artifact.is_none(), "an unsafe path is omitted");
         // A real verdict keeps its confined report reference and hex commit.
@@ -4008,6 +4013,73 @@ mod review_tests {
             .expect("the code verdict is projected");
         assert_eq!(code.artifact.as_deref(), Some("audits/code-i1.md"));
         assert!(code.commit.is_some());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn projections_constrain_selected_values_by_closed_set_and_format() {
+        // an authorized field whose value is free text or out of its
+        // closed set must not carry that value into a projection. Craft invalid
+        // values in selected fields and verify the daemon response drops or
+        // replaces them, while a valid run keeps its nominal values.
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+
+        // A confidential datum smuggled into the status string and into an event
+        // type, and an identifier/timestamp field with invalid content.
+        let status_secret = "RUNNING; token=SYNTH-STATUS-LEAK";
+        let raw = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        let mut st: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        st["status"] = serde_json::json!(status_secret);
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&st).unwrap(),
+        )
+        .unwrap();
+
+        let crafted = serde_json::json!({
+            "event_id": "evt crafted SYNTH-ID-LEAK",
+            "type": "LEAK token=SYNTH-TYPE-LEAK",
+            "run_id": RUN_ID,
+            "from": "impl secret=SYNTH-FROM-LEAK",
+            "to": "auditor",
+            "timestamp": "not-a-timestamp SYNTH-TS-LEAK",
+        });
+        let mut journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        journal.push_str(&serde_json::to_string(&crafted).unwrap());
+        journal.push('\n');
+        std::fs::write(dir.join("events.jsonl"), journal).unwrap();
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+
+        // The status projection replaces the free value with the placeholder.
+        let state_view = app.read_artifact(&run_id, "state.json").unwrap();
+        let state_json = serde_json::to_string(&state_view).unwrap();
+        assert!(!state_json.contains("SYNTH-STATUS-LEAK"));
+        let status = state_view
+            .fields
+            .iter()
+            .find(|f| f.label == "Status")
+            .unwrap();
+        assert_eq!(status.value, "unrecognized");
+
+        // The event projection drops or replaces every crafted field; no leak
+        // survives in the raw daemon response.
+        let events = app.flow_events(&run_id).unwrap();
+        let events_json = serde_json::to_string(&events).unwrap();
+        for leak in [
+            "SYNTH-TYPE-LEAK",
+            "SYNTH-ID-LEAK",
+            "SYNTH-FROM-LEAK",
+            "SYNTH-TS-LEAK",
+        ] {
+            assert!(!events_json.contains(leak), "{leak} must not be projected");
+        }
+        // A valid run keeps its nominal values.
+        assert!(events
+            .events
+            .iter()
+            .any(|e| e.event_type == "CODE_APPROVED"));
         std::fs::remove_dir_all(&base).ok();
     }
 

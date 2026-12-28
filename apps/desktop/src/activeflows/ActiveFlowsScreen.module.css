@@ -38,3 +38,106 @@
 .filters > :last-child {
   flex: 1 1 240px;
 }
+
+.help {
+  color: var(--secondary);
+  margin: 0;
+}
+
+.body {
+  display: flex;
+  gap: var(--space-4);
+  align-items: flex-start;
+}
+
+.listCol {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.inspector {
+  flex: 0 0 322px;
+  width: 322px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.inspectorHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.tabs {
+  display: flex;
+  gap: var(--space-2);
+  border-bottom: 1px solid var(--edge);
+}
+
+.tab,
+.tabActive {
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: var(--space-2);
+  font: inherit;
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+.tabActive {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.inspectorBody {
+  min-height: 80px;
+}
+
+.inspectorFoot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.phaseList,
+.ticketList,
+.eventList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.phaseRow,
+.ticketRow,
+.eventRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.phaseName {
+  color: var(--text);
+  text-transform: capitalize;
+}
+
+@media (max-width: 900px) {
+  .body {
+    flex-direction: column;
+  }
+  .inspector {
+    flex-basis: auto;
+    width: 100%;
+  }
+}

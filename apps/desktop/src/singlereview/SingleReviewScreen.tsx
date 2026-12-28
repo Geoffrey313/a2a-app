@@ -3,7 +3,7 @@ import { Badge, Button, Card, DataTable, Dialog, Input, StatusIndicator } from '
 import type { DataTableColumn, Status } from '../primitives';
 import { LiveStatus } from '../LiveStatus';
 import { listSessions } from '../api/execution';
-import type { SingleReview } from './useSingleReview';
+import type { SectionState, SingleReview } from './useSingleReview';
 import type {
   ArtifactReadView,
   ArtifactRefView,
@@ -25,13 +25,15 @@ const PHASE_LABEL: Record<ReviewPhase, string> = {
   writeback: 'Writeback',
 };
 
-type Tab = 'timeline' | 'events' | 'artifacts' | 'agents';
+type Tab = 'overview' | 'plan' | 'reviews' | 'agents' | 'artifacts' | 'events';
 
 const TABS: Array<{ id: Tab; label: string }> = [
-  { id: 'timeline', label: 'Timeline' },
-  { id: 'events', label: 'Events' },
-  { id: 'artifacts', label: 'Artifacts' },
+  { id: 'overview', label: 'Overview' },
+  { id: 'plan', label: 'Plan' },
+  { id: 'reviews', label: 'Reviews' },
   { id: 'agents', label: 'Agents' },
+  { id: 'artifacts', label: 'Artifacts' },
+  { id: 'events', label: 'Events' },
 ];
 
 function phasePresentation(status: PhaseStatus): { status: Status; label: string } {
@@ -73,6 +75,10 @@ function shortCommit(commit: string): string {
   return commit.length > 12 ? commit.slice(0, 12) : commit;
 }
 
+function phaseOf(cycle: ReviewCycleView, phase: ReviewPhase): ReviewPhaseView | undefined {
+  return (cycle.phases ?? []).find((p) => p.phase === phase);
+}
+
 function PhaseRow({ phase }: { phase: ReviewPhaseView }) {
   const p = phasePresentation(phase.status);
   return (
@@ -102,15 +108,11 @@ function PhaseRow({ phase }: { phase: ReviewPhaseView }) {
   );
 }
 
-/// The attached run's context, shown in the shell inspector beside the
-/// timeline (DD9): where the canonical run lives and its authorized target.
+// The attached run's context: where the canonical run lives and its authorized
+// target. Shown in the shell inspector beside the run and in the Overview tab.
 export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
   if (!cycle || !cycle.attached) {
-    return (
-      <p className={styles.help}>
-        Attach a canonical run to see its context here.
-      </p>
-    );
+    return <p className={styles.help}>Attach a canonical run to see its context here.</p>;
   }
   const w = writebackPresentation(cycle.writeback);
   return (
@@ -148,7 +150,37 @@ export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
   );
 }
 
-function EventsTab({ events, truncated }: { events: RunEventView[]; truncated: boolean }) {
+// A section whose last read failed shows its reason or its retained data; an
+// empty success and a first failure read differently (CA-02).
+function SectionNotice({ state, noun }: { state: SectionState; noun: string }) {
+  if (state === 'loading') {
+    return <p className={styles.help}>Loading {noun}…</p>;
+  }
+  if (state === 'error') {
+    return (
+      <p role="alert" className={styles.error}>
+        The {noun} could not be loaded. The view keeps retrying.
+      </p>
+    );
+  }
+  if (state === 'empty') {
+    return <p className={styles.help}>No {noun} for this run yet.</p>;
+  }
+  return null;
+}
+
+function EventsTab({
+  events,
+  truncated,
+  state,
+}: {
+  events: RunEventView[];
+  truncated: boolean;
+  state: SectionState;
+}) {
+  if (state === 'loading' || state === 'error' || (state === 'empty' && events.length === 0)) {
+    return <SectionNotice state={state} noun="events" />;
+  }
   const columns: Array<DataTableColumn<RunEventView>> = [
     { key: 'event_type', header: 'Event', render: (e) => <Badge tone="neutral">{e.event_type}</Badge> },
     {
@@ -167,6 +199,9 @@ function EventsTab({ events, truncated }: { events: RunEventView[]; truncated: b
   ];
   return (
     <>
+      {state === 'stale' && (
+        <p className={styles.help}>Showing the last-known events while reconnecting.</p>
+      )}
       <DataTable
         caption="Run events"
         columns={columns}
@@ -213,32 +248,47 @@ function ArtifactDialog({ read, onClose }: { read: ArtifactReadView | null; onCl
 
 function ArtifactsTab({
   items,
+  state,
+  openError,
   onOpen,
+  onRetry,
 }: {
   items: ArtifactRefView[];
+  state: SectionState;
+  openError: string | null;
   onOpen: (ref: string) => void;
+  onRetry: () => void;
 }) {
-  if (items.length === 0) {
-    return <p className={styles.help}>No artifact index for this run yet.</p>;
+  if (state === 'loading' || state === 'error' || (state === 'empty' && items.length === 0)) {
+    return <SectionNotice state={state} noun="artifacts" />;
   }
   return (
-    <ul className={styles.artifactList}>
-      {items.map((item) => (
-        <li key={item.artifact_ref} className={styles.artifactRow}>
-          <Button
-            variant="ghost"
-            onClick={() => onOpen(item.artifact_ref)}
-            disabled={!item.exists}
-          >
-            <span className={styles.mono}>{item.label}</span>
+    <>
+      {state === 'stale' && (
+        <p className={styles.help}>Showing the last-known artifact index while reconnecting.</p>
+      )}
+      {openError && (
+        <p role="alert" className={styles.error}>
+          {openError}{' '}
+          <Button variant="ghost" onClick={onRetry}>
+            Retry
           </Button>
-          <Badge tone={item.kind === 'fields' ? 'green' : 'neutral'}>
-            {item.kind === 'fields' ? 'structured' : 'reference'}
-          </Badge>
-          {!item.exists && <span className={styles.help}>missing</span>}
-        </li>
-      ))}
-    </ul>
+        </p>
+      )}
+      <ul className={styles.artifactList}>
+        {items.map((item) => (
+          <li key={item.artifact_ref} className={styles.artifactRow}>
+            <Button variant="ghost" onClick={() => onOpen(item.artifact_ref)} disabled={!item.exists}>
+              <span className={styles.mono}>{item.label}</span>
+            </Button>
+            <Badge tone={item.kind === 'fields' ? 'green' : 'neutral'}>
+              {item.kind === 'fields' ? 'structured' : 'reference'}
+            </Badge>
+            {!item.exists && <span className={styles.help}>missing</span>}
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 
@@ -301,14 +351,34 @@ export interface SingleReviewScreenProps {
 }
 
 export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScreenProps) {
-  const { cycle, events, artifacts, liveness, loadError, actionError, busy, refresh, attach, conclude, openArtifact } =
-    review;
+  const {
+    cycle,
+    events,
+    artifacts,
+    eventsState,
+    artifactsState,
+    liveness,
+    loadError,
+    actionError,
+    busy,
+    refresh,
+    attach,
+    conclude,
+    openArtifact,
+  } = review;
   const [directory, setDirectory] = useState('');
-  const [tab, setTab] = useState<Tab>('timeline');
+  const [tab, setTab] = useState<Tab>('overview');
   const [openedArtifact, setOpenedArtifact] = useState<ArtifactReadView | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [lastRef, setLastRef] = useState<string | null>(null);
 
   const open = (ref: string) => {
-    void openArtifact(ref).then(setOpenedArtifact);
+    setLastRef(ref);
+    setOpenError(null);
+    void openArtifact(ref).then(
+      setOpenedArtifact,
+      () => setOpenError('The artifact could not be opened.'),
+    );
   };
 
   return (
@@ -331,10 +401,6 @@ export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScree
         The workflow state is derived from the run’s correlated plan and audit
         evidence, not from terminal activity. This view does not record a verdict.
       </p>
-
-      {liveness.connection === 'reconnecting' && cycle && (
-        <p className={styles.help}>Showing the last-known data while reconnecting.</p>
-      )}
 
       {loadError && (
         <p role="alert" className={styles.error}>
@@ -401,29 +467,26 @@ export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScree
             ))}
           </div>
 
-          {tab === 'timeline' && (
-            <div role="tabpanel" id="panel-timeline" aria-labelledby="tab-timeline" className={styles.panel}>
+          {tab === 'overview' && (
+            <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" className={styles.panel}>
+              <Card>
+                <h3 className={styles.subheading}>Context</h3>
+                <RunContextBody cycle={cycle} />
+              </Card>
+
               <Card>
                 <h3 className={styles.subheading}>Cycle</h3>
                 <ul className={styles.phases}>
                   {(cycle.phases ?? []).map((phase) => (
-                    <PhaseRow key={phase.phase} phase={phase} />
+                    <li key={phase.phase} className={styles.phaseHead}>
+                      <span className={styles.phaseName}>{PHASE_LABEL[phase.phase]}</span>
+                      {(() => {
+                        const p = phasePresentation(phase.status);
+                        return <StatusIndicator status={p.status} label={p.label} />;
+                      })()}
+                    </li>
                   ))}
                 </ul>
-              </Card>
-
-              <Card>
-                <h3 className={styles.subheading}>Writeback</h3>
-                {(() => {
-                  const w = writebackPresentation(cycle.writeback);
-                  return <StatusIndicator status={w.status} label={w.label} />;
-                })()}
-                {cycle.writeback.authorized_target && (
-                  <p className={styles.help}>
-                    Authorized target: <span className={styles.mono}>{cycle.writeback.authorized_target}</span>.
-                    The harness is the sole executor; the app verifies the result.
-                  </p>
-                )}
               </Card>
 
               <Card>
@@ -458,10 +521,44 @@ export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScree
             </div>
           )}
 
-          {tab === 'events' && (
-            <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" className={styles.panel}>
+          {tab === 'plan' && (
+            <div role="tabpanel" id="panel-plan" aria-labelledby="tab-plan" className={styles.panel}>
               <Card>
-                <EventsTab events={events?.events ?? []} truncated={events?.truncated ?? false} />
+                <h3 className={styles.subheading}>Plan</h3>
+                {(() => {
+                  const plan = phaseOf(cycle, 'plan');
+                  return plan ? (
+                    <ul className={styles.phases}>
+                      <PhaseRow phase={plan} />
+                    </ul>
+                  ) : (
+                    <p className={styles.help}>No plan phase recorded for this run.</p>
+                  );
+                })()}
+              </Card>
+            </div>
+          )}
+
+          {tab === 'reviews' && (
+            <div role="tabpanel" id="panel-reviews" aria-labelledby="tab-reviews" className={styles.panel}>
+              <Card>
+                <h3 className={styles.subheading}>Reviews and writeback</h3>
+                <ul className={styles.phases}>
+                  {(['review', 'implementation', 'audit', 'writeback'] as ReviewPhase[])
+                    .map((name) => phaseOf(cycle, name))
+                    .filter((p): p is ReviewPhaseView => !!p)
+                    .map((phase) => (
+                      <PhaseRow key={phase.phase} phase={phase} />
+                    ))}
+                </ul>
+              </Card>
+            </div>
+          )}
+
+          {tab === 'agents' && (
+            <div role="tabpanel" id="panel-agents" aria-labelledby="tab-agents" className={styles.panel}>
+              <Card>
+                <AgentsTab runId={runId} />
               </Card>
             </div>
           )}
@@ -473,15 +570,25 @@ export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScree
                   Structured artifacts open on controlled fields. A report without a
                   safe preview stays a kept reference: its body is not transmitted.
                 </p>
-                <ArtifactsTab items={artifacts?.items ?? []} onOpen={open} />
+                <ArtifactsTab
+                  items={artifacts?.items ?? []}
+                  state={artifactsState}
+                  openError={openError}
+                  onOpen={open}
+                  onRetry={() => lastRef && open(lastRef)}
+                />
               </Card>
             </div>
           )}
 
-          {tab === 'agents' && (
-            <div role="tabpanel" id="panel-agents" aria-labelledby="tab-agents" className={styles.panel}>
+          {tab === 'events' && (
+            <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" className={styles.panel}>
               <Card>
-                <AgentsTab runId={runId} />
+                <EventsTab
+                  events={events?.events ?? []}
+                  truncated={events?.truncated ?? false}
+                  state={eventsState}
+                />
               </Card>
             </div>
           )}

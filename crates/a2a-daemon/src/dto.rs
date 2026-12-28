@@ -413,7 +413,7 @@ pub struct ConcludeOutcome {
     pub refusal: Option<String>,
 }
 
-/// One projected entry of a run's event journal (A2A-US-014, L3).
+/// One projected entry of a run's event journal (L3).
 ///
 /// Every field published here is safe by its type, format or provenance, never
 /// free text: `event_type` is a closed protocol set, `event_id`/`in_reply_to`
@@ -455,7 +455,7 @@ pub struct RunEventsView {
     pub truncated: bool,
 }
 
-/// One entry in a run's curated artifact index (A2A-US-014, L3).
+/// One entry in a run's curated artifact index (L3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactRefView {
     /// The run-relative reference used to open the artifact.
@@ -469,7 +469,7 @@ pub struct ArtifactRefView {
 }
 
 /// The curated artifact index of a run. Only known references appear; opening
-/// any of them is governed by the per-class content rule (A014-03).
+/// any of them is governed by the per-class content rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunArtifactsView {
     pub app_run_id: String,
@@ -485,7 +485,7 @@ pub struct ArtifactField {
     pub value: String,
 }
 
-/// A read of one artifact, by preview class (A014-03). Two classes only:
+/// A read of one artifact, by preview class. Two classes only:
 ///
 /// - `fields`: a structured projection of a known-schema artifact. `fields`
 ///   carries whitelisted values, each controlled by type, format or provenance.
@@ -547,7 +547,7 @@ pub struct HostSummary {
     pub stale: u32,
 }
 
-/// The honest local-first edition card (A2A-US-014, L1, P014-07). There is no
+/// The honest local-first edition card (L1). There is no
 /// license, entitlement or deployment backend: `integrated` never means
 /// deployed (D2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,9 +558,9 @@ pub struct EditionView {
     pub note: String,
 }
 
-/// The Overview aggregate (A2A-US-014, L1). Composed server-side from flow
+/// The Overview aggregate (L1). Composed server-side from flow
 /// records and cheap canonical status reads, with no Git resolution on this
-/// frequent path (A014-06).
+/// frequent path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverviewView {
     pub flows: FlowCounts,

@@ -29,8 +29,7 @@ use a2a_core::skills::content_hash;
 use serde::Deserialize;
 
 use crate::dto::{
-    ArtifactField, ArtifactRefView, ArtifactReadView, RunArtifactsView, RunEventView,
-    RunEventsView,
+    ArtifactField, ArtifactReadView, ArtifactRefView, RunArtifactsView, RunEventView, RunEventsView,
 };
 
 /// The most events the projection serves for one run.
@@ -286,7 +285,7 @@ impl CanonicalRun {
     }
 
     /// Project this run's event journal into safe, display-ready entries
-    /// (A2A-US-014, L3). Only envelopes that belong to this run are projected,
+    /// (L3). Only envelopes that belong to this run are projected,
     /// and each field is published only when its type, format or provenance
     /// makes it safe (see [`RunEventView`]); no free text is passed through. The
     /// list keeps journal order (oldest first) and is bounded to the newest
@@ -311,7 +310,7 @@ impl CanonicalRun {
         }
     }
 
-    /// The curated index of this run's artifacts (A2A-US-014, L3). The set is a
+    /// The curated index of this run's artifacts (L3). The set is a
     /// fixed list of known files plus the audit reports this run's own events
     /// reference (never a directory scan). Each entry carries the preview class
     /// an open would return: `fields` for a known-schema structured artifact,
@@ -336,7 +335,12 @@ impl CanonicalRun {
                 "report",
                 "unavailable",
             ),
-            ("completion.md", "Completion report", "report", "unavailable"),
+            (
+                "completion.md",
+                "Completion report",
+                "report",
+                "unavailable",
+            ),
         ];
         let mut items: Vec<ArtifactRefView> = fixed
             .iter()
@@ -382,7 +386,7 @@ impl CanonicalRun {
         }
     }
 
-    /// Open one artifact under the per-class content rule (A014-03). A reference
+    /// Open one artifact under the per-class content rule. A reference
     /// outside the curated index, a known-schema artifact that is present, or any
     /// other reference each map to exactly one of two classes: a structured
     /// `fields` projection whose values are controlled by type, format or
@@ -390,11 +394,7 @@ impl CanonicalRun {
     /// free-form prose body is never transmitted.
     pub fn read_artifact(&self, app_run_id: &str, artifact_ref: &str) -> ArtifactReadView {
         let index = self.artifacts(app_run_id);
-        let Some(item) = index
-            .items
-            .iter()
-            .find(|i| i.artifact_ref == artifact_ref)
-        else {
+        let Some(item) = index.items.iter().find(|i| i.artifact_ref == artifact_ref) else {
             return unavailable_read(
                 app_run_id,
                 artifact_ref,
@@ -403,20 +403,34 @@ impl CanonicalRun {
             );
         };
         if !item.exists {
-            return unavailable_read(app_run_id, artifact_ref, &item.label, "the artifact is not present");
+            return unavailable_read(
+                app_run_id,
+                artifact_ref,
+                &item.label,
+                "the artifact is not present",
+            );
         }
         // Structured artifacts are projected from the already-parsed, typed
         // launcher and state, never from their raw bytes, so a value placed in a
         // field outside the whitelist is never emitted.
         let fields = match (item.category.as_str(), artifact_ref) {
             ("structured", "launcher.json") => vec![
-                field("User story", &self.launcher.user_story),
-                field("Project", &self.launcher.project),
-                field("Review mode", &self.launcher.review_mode),
-                field("Decomposition", &self.launcher.decomposition),
+                field(
+                    "User story",
+                    &safe_identifier_value(&self.launcher.user_story),
+                ),
+                field("Project", &safe_identifier_value(&self.launcher.project)),
+                field(
+                    "Review mode",
+                    &closed_set(&self.launcher.review_mode, KNOWN_REVIEW_MODES),
+                ),
+                field(
+                    "Decomposition",
+                    &closed_set(&self.launcher.decomposition, KNOWN_DECOMPOSITIONS),
+                ),
             ],
             ("structured", "state.json") => vec![
-                field("Status", &self.state.status),
+                field("Status", &closed_set(&self.state.status, KNOWN_STATUSES)),
                 field("Plan revision", &self.state.plan.revision.to_string()),
                 field("Code iteration", &self.state.code.iteration.to_string()),
             ],
@@ -1195,15 +1209,117 @@ fn xcheck(opt: Option<&str>, expected: &str) -> bool {
     opt.is_none_or(|v| v == expected)
 }
 
-/// Project one journal envelope into a safe display entry, dropping any field
-/// whose value does not meet its publication rule.
+/// The closed set of workflow event types the projection publishes verbatim.
+/// A journal type outside the set is shown as [`UNRECOGNIZED`] rather than
+/// passed through, so a crafted free-text type cannot carry a value to display.
+const KNOWN_EVENT_TYPES: &[&str] = &[
+    "PLAN_REVIEW_REQUEST",
+    "PLAN_CHANGES_REQUESTED",
+    "PLAN_APPROVED",
+    "CODE_REVIEW_REQUEST",
+    "CODE_CHANGES_REQUESTED",
+    "CODE_APPROVED",
+    "REVIEW_REQUEST",
+    "REVIEW_RESULT",
+    "ARBITRATION_RESULT",
+    "TICKET_REVIEW_REQUEST",
+    "TICKET_REVIEW_RESULT",
+    "BLOCKED",
+    "ESCALATION_REQUESTED",
+    "ESCALATION_GRANTED",
+    "RESUME",
+    "OUTLINE_UPDATING",
+    "OUTLINE_UPDATED",
+    "OUTLINE_WRITEBACK_SKIPPED",
+    "COMPLETED",
+];
+
+/// The closed sets of review topology values the structured projection publishes.
+const KNOWN_REVIEW_MODES: &[&str] = &["single", "multi"];
+const KNOWN_DECOMPOSITIONS: &[&str] = &["us", "tickets"];
+
+/// The closed set of workflow statuses the structured projection publishes.
+const KNOWN_STATUSES: &[&str] = &[
+    "INITIALIZING",
+    "PLANNING",
+    "PLAN_REVIEW",
+    "IMPLEMENTING",
+    "REVIEWING",
+    "FIXING",
+    "OUTLINE_UPDATING",
+    "COMPLETED",
+    "BLOCKED",
+];
+
+/// Shown in place of a value that is not a recognized member of its closed set.
+const UNRECOGNIZED: &str = "unrecognized";
+
+/// A value emitted only when it is a member of its closed set; otherwise the
+/// safe placeholder, so a free-text journal or state value is never surfaced.
+fn closed_set(value: &str, set: &[&str]) -> String {
+    if set.contains(&value) {
+        value.to_string()
+    } else {
+        UNRECOGNIZED.to_string()
+    }
+}
+
+/// Whether a value is a safe opaque identifier: a bounded run of characters a
+/// run id, agent name or event id uses. A value with any other byte is dropped
+/// rather than shown, since it is not a value this field is allowed to carry.
+fn safe_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Whether a value has the shape of an ISO-8601 instant: a bounded string of the
+/// digits and separators a timestamp uses, nothing else.
+fn looks_like_timestamp(s: &str) -> bool {
+    (16..=40).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+'))
+}
+
+/// An identifier value kept only when it passes [`safe_identifier`].
+fn safe_identifier_value(s: &str) -> String {
+    if safe_identifier(s) {
+        s.to_string()
+    } else {
+        UNRECOGNIZED.to_string()
+    }
+}
+
+/// Project one journal envelope into a safe display entry. Each field is
+/// published only when its value meets the field's rule: the event type and
+/// status against a closed set, identifiers and the timestamp against a format,
+/// the commit against the Git-object shape, the artifact against path
+/// confinement. A value that fails its rule is dropped or shown as a placeholder,
+/// never passed through, so a field cannot carry free text to the display.
 fn project_event(e: &Envelope) -> RunEventView {
     RunEventView {
-        event_type: e.kind.clone(),
-        event_id: e.event_id.clone(),
-        in_reply_to: e.in_reply_to.clone(),
-        from: e.from.clone(),
-        to: e.to.clone(),
+        event_type: closed_set(&e.kind, KNOWN_EVENT_TYPES),
+        event_id: e
+            .event_id
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
+        in_reply_to: e
+            .in_reply_to
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
+        from: e
+            .from
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
+        to: e
+            .to
+            .as_deref()
+            .filter(|v| safe_identifier(v))
+            .map(str::to_string),
         iteration: e.iteration,
         plan_revision: e.plan_revision,
         commit: e
@@ -1211,7 +1327,11 @@ fn project_event(e: &Envelope) -> RunEventView {
             .as_deref()
             .filter(|c| looks_like_commit(c))
             .map(str::to_string),
-        timestamp: e.timestamp.clone(),
+        timestamp: e
+            .timestamp
+            .as_deref()
+            .filter(|t| looks_like_timestamp(t))
+            .map(str::to_string),
         artifact: e
             .artifact
             .as_deref()

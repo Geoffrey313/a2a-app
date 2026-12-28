@@ -1,4 +1,4 @@
-// Overview and run-read data layer (A2A-US-014). The Overview aggregate is
+// Overview and run-read data layer. The Overview aggregate is
 // composed by the daemon without Git resolution on this frequent path; the run
 // reads project events and open artifacts under a per-class content rule. Every
 // call goes over the shared invoke bridge, read only.

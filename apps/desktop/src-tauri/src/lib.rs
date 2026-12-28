@@ -1447,10 +1447,9 @@ mod tests {
         // A2A-US-014: the Overview and run-read commands cross the IPC boundary.
         // The launched run is openable from the Overview; before attachment the
         // run reads are empty or unavailable, never a panic (CA-02/CA-03).
-        let overview: OverviewView = serde_json::from_value(body_json(
-            invoke(&webview, "overview", json!({})).unwrap(),
-        ))
-        .unwrap();
+        let overview: OverviewView =
+            serde_json::from_value(body_json(invoke(&webview, "overview", json!({})).unwrap()))
+                .unwrap();
         assert!(overview.recent.iter().any(|r| r.run_id == run_id));
         assert_eq!(overview.edition.name, "Local");
 

@@ -15,6 +15,8 @@ const REASON_LABEL: Record<ActionReason, { tone: BadgeTone; text: string }> = {
   unavailable: { tone: 'neutral', text: 'unavailable' },
 };
 
+type ProjectsState = 'loading' | 'ready' | 'empty' | 'error';
+
 function flowStatePresentation(state: FlowState): { status: Status; label: string } {
   switch (state) {
     case 'running':
@@ -63,17 +65,26 @@ export interface OverviewScreenProps {
 export function OverviewScreen({ onOpenRun }: OverviewScreenProps = {}) {
   const { data, error, liveness, refresh } = useOverviewLive();
   const [projects, setProjects] = useState<Project[]>([]);
+  const [projectsState, setProjectsState] = useState<ProjectsState>('loading');
 
   useEffect(() => {
     let cancelled = false;
+    setProjectsState('loading');
     listFlowProjects()
       .then((list) => {
-        if (!cancelled) {
-          setProjects(list);
+        if (cancelled) {
+          return;
         }
+        // Show the most recently updated projects, not the registry's insertion
+        // order, so a recently touched project is never dropped past the cap.
+        const sorted = [...list].sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+        setProjects(sorted);
+        setProjectsState(sorted.length > 0 ? 'ready' : 'empty');
       })
       .catch(() => {
-        // The projects card is best effort; a failure leaves it empty.
+        if (!cancelled) {
+          setProjectsState('error');
+        }
       });
     return () => {
       cancelled = true;
@@ -103,119 +114,127 @@ export function OverviewScreen({ onOpenRun }: OverviewScreenProps = {}) {
       {liveness.phase === 'loading' && !data && <p className={styles.help}>Loading the overview…</p>}
 
       {data && (
-        <div className={styles.grid}>
-          <Card>
-            <h3 className={styles.subheading}>Flows</h3>
-            <dl className={styles.stats}>
-              <div>
-                <dt>Total</dt>
-                <dd>{data.flows.total}</dd>
-              </div>
-              <div>
-                <dt>Running</dt>
-                <dd>{data.flows.running}</dd>
-              </div>
-              <div>
-                <dt>Paused</dt>
-                <dd>{data.flows.paused}</dd>
-              </div>
-              <div>
-                <dt>Stopped</dt>
-                <dd>{data.flows.stopped}</dd>
-              </div>
-              <div>
-                <dt>Working sessions</dt>
-                <dd>{data.sessions_working}</dd>
-              </div>
-            </dl>
-          </Card>
+        <>
+          <section className={styles.statsBanner} aria-label="Flow statistics">
+            <div className={styles.statTile}>
+              <span className={styles.statLabel}>Total</span>
+              <span className={styles.statValue}>{data.flows.total}</span>
+            </div>
+            <div className={styles.statTile}>
+              <span className={styles.statLabel}>Running</span>
+              <span className={styles.statValue}>{data.flows.running}</span>
+            </div>
+            <div className={styles.statTile}>
+              <span className={styles.statLabel}>Paused</span>
+              <span className={styles.statValue}>{data.flows.paused}</span>
+            </div>
+            <div className={styles.statTile}>
+              <span className={styles.statLabel}>Stopped</span>
+              <span className={styles.statValue}>{data.flows.stopped}</span>
+            </div>
+            <div className={styles.statTile}>
+              <span className={styles.statLabel}>Working sessions</span>
+              <span className={styles.statValue}>{data.sessions_working}</span>
+            </div>
+          </section>
 
-          <Card>
-            <h3 className={styles.subheading}>Needs attention</h3>
-            {action.length === 0 ? (
-              <p className={styles.help}>Nothing needs attention.</p>
-            ) : (
-              <ul className={styles.runList}>
-                {action.map((item) => (
-                  <ActionRow key={item.run_id} item={item} onOpen={onOpenRun} />
-                ))}
-              </ul>
-            )}
-          </Card>
+          <div className={styles.columns}>
+            <div className={styles.mainCol}>
+              <Card>
+                <h3 className={styles.subheading}>Needs attention</h3>
+                {action.length === 0 ? (
+                  <p className={styles.help}>Nothing needs attention.</p>
+                ) : (
+                  <ul className={styles.runList}>
+                    {action.map((item) => (
+                      <ActionRow key={item.run_id} item={item} onOpen={onOpenRun} />
+                    ))}
+                  </ul>
+                )}
+              </Card>
 
-          <Card>
-            <h3 className={styles.subheading}>In progress</h3>
-            {inProgress.length === 0 ? (
-              <p className={styles.help}>No run is in progress.</p>
-            ) : (
-              <ul className={styles.runList}>
-                {inProgress.map((run) => (
-                  <RunRow key={run.run_id} run={run} onOpen={onOpenRun} />
-                ))}
-              </ul>
-            )}
-          </Card>
+              <Card>
+                <h3 className={styles.subheading}>In progress</h3>
+                {inProgress.length === 0 ? (
+                  <p className={styles.help}>No run is in progress.</p>
+                ) : (
+                  <ul className={styles.runList}>
+                    {inProgress.map((run) => (
+                      <RunRow key={run.run_id} run={run} onOpen={onOpenRun} />
+                    ))}
+                  </ul>
+                )}
+              </Card>
 
-          <Card>
-            <h3 className={styles.subheading}>Recent</h3>
-            {recent.length === 0 ? (
-              <p className={styles.help}>No recent run.</p>
-            ) : (
-              <ul className={styles.runList}>
-                {recent.map((run) => (
-                  <RunRow key={run.run_id} run={run} onOpen={onOpenRun} />
-                ))}
-              </ul>
-            )}
-          </Card>
+              <Card>
+                <h3 className={styles.subheading}>Recent</h3>
+                {recent.length === 0 ? (
+                  <p className={styles.help}>No recent run.</p>
+                ) : (
+                  <ul className={styles.runList}>
+                    {recent.map((run) => (
+                      <RunRow key={run.run_id} run={run} onOpen={onOpenRun} />
+                    ))}
+                  </ul>
+                )}
+              </Card>
+            </div>
 
-          <Card>
-            <h3 className={styles.subheading}>Execution hosts</h3>
-            <dl className={styles.stats}>
-              <div>
-                <dt>Total</dt>
-                <dd>{data.hosts.total}</dd>
-              </div>
-              <div>
-                <dt>Connected</dt>
-                <dd>{data.hosts.connected}</dd>
-              </div>
-              <div>
-                <dt>Unreachable</dt>
-                <dd>{data.hosts.unreachable}</dd>
-              </div>
-              <div>
-                <dt>Stale</dt>
-                <dd>{data.hosts.stale}</dd>
-              </div>
-            </dl>
-          </Card>
+            <div className={styles.secondaryCol}>
+              <Card>
+                <h3 className={styles.subheading}>Execution hosts</h3>
+                <dl className={styles.stats}>
+                  <div>
+                    <dt>Total</dt>
+                    <dd>{data.hosts.total}</dd>
+                  </div>
+                  <div>
+                    <dt>Connected</dt>
+                    <dd>{data.hosts.connected}</dd>
+                  </div>
+                  <div>
+                    <dt>Unreachable</dt>
+                    <dd>{data.hosts.unreachable}</dd>
+                  </div>
+                  <div>
+                    <dt>Stale</dt>
+                    <dd>{data.hosts.stale}</dd>
+                  </div>
+                </dl>
+              </Card>
 
-          <Card>
-            <h3 className={styles.subheading}>Recent projects</h3>
-            {projects.length === 0 ? (
-              <p className={styles.help}>No project yet.</p>
-            ) : (
-              <ul className={styles.runList}>
-                {projects.slice(0, 5).map((p) => (
-                  <li key={p.id} className={styles.runRow}>
-                    <span>{p.name}</span>
-                    <span className={styles.mono}>{p.base_branch}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Card>
+              <Card>
+                <h3 className={styles.subheading}>Recent projects</h3>
+                {projectsState === 'loading' && <p className={styles.help}>Loading projects…</p>}
+                {projectsState === 'error' && (
+                  <p role="alert" className={styles.error}>
+                    The projects could not be loaded.
+                  </p>
+                )}
+                {projectsState === 'empty' && <p className={styles.help}>No project yet.</p>}
+                {projectsState === 'ready' && (
+                  <ul className={styles.runList}>
+                    {projects.slice(0, 5).map((p) => (
+                      <li key={p.id} className={styles.runRow}>
+                        <span>{p.name}</span>
+                        <span className={styles.mono}>{p.base_branch}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Card>
 
-          <Card>
-            <h3 className={styles.subheading}>Edition</h3>
-            <p className={styles.edition}>
-              <Badge tone="violet">{data.edition.name}</Badge>{' '}
-              <span className={styles.project}>{data.edition.mode}</span>
-            </p>
-            <p className={styles.help}>{data.edition.note}</p>
-          </Card>
-        </div>
+              <Card>
+                <h3 className={styles.subheading}>Edition</h3>
+                <p className={styles.edition}>
+                  <Badge tone="violet">{data.edition.name}</Badge>{' '}
+                  <span className={styles.project}>{data.edition.mode}</span>
+                </p>
+                <p className={styles.help}>{data.edition.note}</p>
+              </Card>
+            </div>
+          </div>
+        </>
       )}
     </div>
   );

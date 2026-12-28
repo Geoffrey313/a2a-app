@@ -250,6 +250,12 @@ function tauriStub(fixture) {
     };
   };
   const runEvents = (runId) => {
+    // A daemon that cannot serve the events read, while the cycle stays
+    // available: every events read fails, so the first read has no prior value
+    // and the Events tab must show the failure rather than an empty result.
+    if (fixture.failEvents) {
+      throw new Error('events unavailable');
+    }
     if (!attachedRuns.has(runId)) {
       return { app_run_id: runId, attached: false, events: [], truncated: false };
     }
@@ -1138,9 +1144,16 @@ async function main() {
       await page.getByRole('button', { name: 'Start' }).click();
       await expectText(page.getByRole('heading', { name: 'Active flows', level: 2 }), 'Active flows');
 
-      // Activate the run row to open Run details. The click lands on the run id
-      // cell and bubbles to the row's activation handler.
+      // Selecting the run row opens the in-list inspector (C014-01): its tabs
+      // read the flow without navigating. Opening the run is a separate action.
       await page.getByText('preview-run-1').click();
+      const inspector = page.getByRole('complementary', { name: 'Flow inspector' });
+      await inspector.waitFor();
+      await expectText(inspector, 'not attached');
+      await inspector.getByRole('tab', { name: 'Tickets' }).click();
+      await expectText(inspector, 'No ticket is attached to this flow.');
+      await capture(page, `activeflows-inspector-${colorScheme}.png`);
+      await inspector.getByRole('button', { name: 'Open run' }).click();
       await expectText(page.getByRole('heading', { name: 'Run details' }), 'Run details');
       await capture(page, `single-review-detail-${colorScheme}.png`);
 
@@ -1181,6 +1194,49 @@ async function main() {
 
       // A newly available artifact is surfaced by the live re-read, no click.
       await expect(page.getByRole('button', { name: /code-i1\.md/ })).toBeVisible({ timeout: 9000 });
+      await context.close();
+    }
+
+    // Partial-failure states (C014-03, CA-02): the cycle stays available while
+    // the events read fails. The Events tab shows the failure, not an empty
+    // "no events" result, and the header stops reading as a clean "live".
+    {
+      const failFixture = {
+        ...fixture,
+        failEvents: true,
+        flows: [
+          {
+            run_id: 'fail-run-1',
+            flow_id: 'local',
+            state: 'running',
+            project_id: 'demo',
+            review_mode: 'single',
+            decomposition: 'us',
+            host_id: 'local',
+            template_id: 'wf-review',
+            template_revision: 2,
+            launched_at_ms: 1,
+          },
+        ],
+      };
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme: 'light',
+      });
+      await context.addInitScript(tauriStub, failFixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      await page.getByRole('button', { name: 'Active flows' }).click();
+      await page.getByText('fail-run-1').click();
+      const inspector = page.getByRole('complementary', { name: 'Flow inspector' });
+      await inspector.waitFor();
+      await inspector.getByRole('button', { name: 'Open run' }).click();
+      await page.getByLabel('Canonical run directory').fill('/runs/preview/A2A-US-013');
+      await page.getByRole('button', { name: 'Attach' }).click();
+      await expectText(page.getByText('Implementation', { exact: true }), 'Implementation');
+      await page.getByRole('tab', { name: 'Events' }).click();
+      await expectText(page.getByRole('alert'), 'could not be loaded');
+      await capture(page, 'single-review-events-error-light.png');
       await context.close();
     }
 
