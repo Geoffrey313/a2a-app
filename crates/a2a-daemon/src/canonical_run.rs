@@ -345,18 +345,30 @@ impl CanonicalRun {
         else {
             return PendingDemandKind::Uncorrelated;
         };
+        // The request the current phase expects: its exact type, and the roles it
+        // must run between. A phase that expects no request has no expected type,
+        // so any recorded demand there is Uncorrelated (its legitimate evidence
+        // is absence, which the verdict checks separately).
+        let Some(expected_kind) = self.expected_request_kind() else {
+            return PendingDemandKind::Uncorrelated;
+        };
         let belongs = demand
             .run_id
             .as_deref()
             .is_none_or(|r| Some(r) == self.run_id());
-        let is_request = demand.kind.ends_with("_REQUEST");
-        let has_roles = demand.from.is_some() && demand.to.is_some();
+        let kind_ok = demand.kind == expected_kind;
+        // Roles must run from the implementer to the auditor; reversed or absent
+        // roles are not the pending demand this phase awaits.
+        let roles_ok = self.coordinator().is_some()
+            && self.auditor().is_some()
+            && demand.from.as_deref() == self.coordinator()
+            && demand.to.as_deref() == self.auditor();
         // A request already answered by a later reply is no longer pending.
         let answered = self
             .events
             .iter()
             .any(|e| e.in_reply_to.as_deref() == Some(id));
-        if belongs && is_request && has_roles && !answered {
+        if belongs && kind_ok && roles_ok && !answered {
             PendingDemandKind::Correlated
         } else {
             PendingDemandKind::Uncorrelated
@@ -368,7 +380,18 @@ impl CanonicalRun {
     /// correlated pending demand; at any other phase the legitimate evidence is
     /// the absence of one (A2A-US-015 D3 `required_evidence`).
     pub fn awaits_pending_request(&self) -> bool {
-        matches!(self.state.status.as_str(), "PLAN_REVIEW" | "REVIEWING")
+        self.expected_request_kind().is_some()
+    }
+
+    /// The exact request type the current phase awaits, or `None` when the phase
+    /// legitimately awaits no request. Plan review awaits a plan-review request;
+    /// code review awaits a code-review request.
+    fn expected_request_kind(&self) -> Option<&'static str> {
+        match self.state.status.as_str() {
+            "PLAN_REVIEW" => Some("PLAN_REVIEW_REQUEST"),
+            "REVIEWING" => Some("CODE_REVIEW_REQUEST"),
+            _ => None,
+        }
     }
 
     /// The agent that drives this run, pinned from the launcher. A lifecycle

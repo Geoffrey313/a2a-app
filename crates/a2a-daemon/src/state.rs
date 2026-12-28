@@ -78,6 +78,8 @@ const MAX_LOG_BYTES: usize = 256 * 1024;
 
 /// How long a remote TCP reachability probe may take.
 const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Budget for the read-only Git reconciliation a recovery read runs (D3).
+const GIT_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An opened UI session.
 #[derive(Debug, Clone)]
@@ -1507,8 +1509,18 @@ impl AppState {
                 .recovery_view(run_id)
                 .await
                 .map_err(|_| LifecycleError::ReconciliationIncomplete)?;
-            if recovery.result != RecoveryResult::Complete || recovery.cursor != expected_version {
+            if recovery.result != RecoveryResult::Complete {
                 return Err(LifecycleError::ReconciliationIncomplete);
+            }
+            // The verdict is tied to the version it was computed at: a command
+            // carrying a different version must not consume it. This is a stale
+            // version, not a failed reconciliation, so it surfaces as `stale`
+            // with the current version, which is what makes the card refresh its
+            // context before the next action (D1/D4).
+            if recovery.cursor != expected_version {
+                return Err(LifecycleError::Stale {
+                    expected: recovery.cursor,
+                });
             }
         }
         let core_command = match command {
@@ -1676,6 +1688,57 @@ impl AppState {
         }
     }
 
+    /// Reconcile a run's Git evidence for recovery (D3): the base pinned at
+    /// attach, and the manifest's repository, branch and base, read-only under
+    /// Git. `Unverifiable` when a required piece is missing or cannot be read (no
+    /// pinned base, the run's base gone, the repository unreadable, the base no
+    /// longer resolvable); `Divergent` when a piece moved (the re-read base no
+    /// longer matches the pin, the branch no longer exists, or the base is no
+    /// longer an ancestor of the branch); `Concordant` only when all three hold.
+    /// No write ever touches the repository.
+    fn reconcile_git_evidence(
+        &self,
+        pinned_base: Option<&str>,
+        run: Option<&CanonicalRun>,
+        source: &ResolvedSource,
+    ) -> GitEvidence {
+        use a2a_core::projects::{branch_exists, is_ancestor, is_git_repository, resolve_commit};
+        // The base pinned at attach versus the run's re-read base: a missing pin
+        // or re-read base is unverifiable; a changed base is divergent (this also
+        // catches a base that moved during the inventory await).
+        match (pinned_base, run.and_then(|r| r.state().git_base_sha())) {
+            (Some(pinned), Some(current)) if pinned == current => {}
+            (Some(_), Some(_)) => return GitEvidence::Divergent,
+            _ => return GitEvidence::Unverifiable,
+        }
+        let base = match pinned_base {
+            Some(base) => base,
+            None => return GitEvidence::Unverifiable,
+        };
+        let repo = Path::new(&source.repository);
+        let timeout = GIT_RECONCILE_TIMEOUT;
+        // The worktree: the manifest's repository must still be a Git work tree.
+        if !is_git_repository(repo, timeout) {
+            return GitEvidence::Unverifiable;
+        }
+        // The base must still resolve in the repository.
+        match resolve_commit(repo, base, timeout) {
+            Ok(Some(_)) => {}
+            Ok(None) => return GitEvidence::Divergent,
+            Err(_) => return GitEvidence::Unverifiable,
+        }
+        // The branch: the manifest's base branch must still exist.
+        if !branch_exists(repo, &source.base_branch, timeout) {
+            return GitEvidence::Divergent;
+        }
+        // The base must still descend into the branch (not diverged away).
+        match is_ancestor(repo, base, &source.base_branch, timeout) {
+            Ok(true) => GitEvidence::Concordant,
+            Ok(false) => GitEvidence::Divergent,
+            Err(_) => GitEvidence::Unverifiable,
+        }
+    }
+
     /// A read-only recovery view of a run: the business state restored from the
     /// journal, the current control action if any, the run-scoped session
     /// inventory with the freshness of this read's own inventory call, and a
@@ -1692,24 +1755,38 @@ impl AppState {
             (engine.state(), engine.cursor())
         };
         let attachment = self.inner.reviews.attachment(app_run_id);
-        // Reopen the canonical run once: a successful reopen revalidates the
-        // UUID-to-canonical identity without a live call and gives the pending
-        // demand and the git context the recovery verdict integrates. A
-        // mismatch leaves `run` None, so recovery is unverifiable rather than
-        // silently reporting another run.
+        let canonical = attachment.as_ref().map(|a| a.canonical_run_id.clone());
+
+        let current = self.inner.control.current_for_run(app_run_id);
+        let pending_action = current.as_ref().map(|a| ControlActionView {
+            action_id: a.action_id.clone(),
+            command: a.command,
+            applicable_at_cursor: a.applicable_at_cursor.unwrap_or(0),
+            status: a.status,
+        });
+
+        let (sessions, inventory) = self
+            .refresh_host_inventory(&record.manifest.host_id)
+            .await
+            .unwrap_or_else(|_| (Vec::new(), InventoryOutcome::NoTransport));
+        // Re-open the canonical proof AFTER the inventory await, so the evidence
+        // the verdict rests on is the proof as it stands at the decision, not a
+        // copy read before a potentially slow inventory (D3): a canonical run
+        // whose base changed during the await is caught here, because the pinned
+        // attachment base no longer matches the re-read base. The reopen also
+        // revalidates the UUID-to-canonical identity without a live call.
         let run = attachment
             .as_ref()
             .and_then(|a| self.reopen_attached(a).ok());
         let attached = attachment.is_some() && run.is_some();
-        let canonical = attachment.as_ref().map(|a| a.canonical_run_id.clone());
         let pending_event_id = run
             .as_ref()
             .and_then(|r| r.state().pending_event_id().map(str::to_string));
         // Correlate the pending demand to the journal (D3). A recorded demand is
         // read as settled only when it is a genuine, still-open request of this
-        // run; a missing id, a historical verdict, or a wrong-role envelope is
-        // Uncorrelated. Whether a legitimate absence (None) settles recovery is a
-        // per-phase decision below, not here.
+        // run whose type and roles match the phase; a missing id, a historical
+        // verdict, a wrong-role or wrong-phase envelope is Uncorrelated. Whether a
+        // legitimate absence (None) settles recovery is a per-phase decision.
         let pending_kind = run
             .as_ref()
             .map(CanonicalRun::pending_demand)
@@ -1724,33 +1801,15 @@ impl AppState {
         let awaits_request = run
             .as_ref()
             .is_some_and(CanonicalRun::awaits_pending_request);
-        // Git evidence (D3): the base pinned at attach must still match the run's
-        // current base. Required Git evidence that is missing (no base pinned at
-        // attach, including a legacy attachment, or the run's base gone) is not
-        // verifiable; a base that moved is divergent.
-        let git_evidence = match (
+        // Git evidence (D3): reconcile base, branch and worktree. The base pinned
+        // at attach must still match the run's re-read base (a missing pin or a
+        // vanished base is Unverifiable; a moved base is Divergent), and the
+        // manifest's repository, branch and base must still reconcile under Git.
+        let git_evidence = self.reconcile_git_evidence(
             attachment.as_ref().and_then(|a| a.base_sha.as_deref()),
-            run.as_ref().and_then(|r| r.state().git_base_sha()),
-        ) {
-            (Some(attached_base), Some(current_base)) if attached_base == current_base => {
-                GitEvidence::Concordant
-            }
-            (Some(_), Some(_)) => GitEvidence::Divergent,
-            _ => GitEvidence::Unverifiable,
-        };
-
-        let current = self.inner.control.current_for_run(app_run_id);
-        let pending_action = current.as_ref().map(|a| ControlActionView {
-            action_id: a.action_id.clone(),
-            command: a.command,
-            applicable_at_cursor: a.applicable_at_cursor.unwrap_or(0),
-            status: a.status,
-        });
-
-        let (sessions, inventory) = self
-            .refresh_host_inventory(&record.manifest.host_id)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), InventoryOutcome::NoTransport));
+            run.as_ref(),
+            &record.manifest.source,
+        );
         // Scope the inventory to this run when it is attached: only sessions the
         // canonical run owns. An unattached local run keeps the host's sessions.
         let sessions = match &canonical {
@@ -3590,6 +3649,31 @@ mod review_tests {
         writeln!(f, "{line}").unwrap();
     }
 
+    /// Append a review request to a canonical run's journal, with chosen roles,
+    /// to model the pending demand a phase may or may not legitimately await.
+    fn append_review_request(
+        dir: &Path,
+        canonical: &str,
+        event_id: &str,
+        kind: &str,
+        from: &str,
+        to: &str,
+    ) {
+        use std::io::Write;
+        let line = serde_json::json!({
+            "event_id": event_id,
+            "type": kind,
+            "run_id": canonical,
+            "from": from,
+            "to": to,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
     /// Rewrite a canonical run's recorded base commit, to model a base that
     /// diverged from the one pinned at attach time.
     fn rewrite_canonical_base(dir: &Path, new_base: &str) {
@@ -4682,6 +4766,135 @@ mod review_tests {
             assert_eq!(view.result, RecoveryResult::Unverifiable);
             std::fs::remove_dir_all(&base).ok();
         }
+    }
+
+    // The verdict rejects a demand whose roles do not match the phase, an open
+    // demand at a phase that awaits none, and a branch or worktree that no longer
+    // reconciles under Git (C015-01, D3).
+    #[tokio::test]
+    async fn recovery_rejects_role_phase_and_git_mismatches() {
+        // 1) REVIEWING with a review request whose roles are reversed (auditor to
+        //    implementer): not the demand this phase awaits, so Uncorrelated.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-rev".into());
+            fixture.write(&dir, &repo);
+            rewrite_canonical_status(&dir, "REVIEWING");
+            append_review_request(
+                &dir,
+                RUN_ID,
+                "evt-rev",
+                "CODE_REVIEW_REQUEST",
+                "aud-agent",
+                IMPL,
+            );
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) A phase that awaits no verdict (IMPLEMENTING) but records an open,
+        //    well-formed request: the legitimate evidence is absence, so a
+        //    recorded demand there is not settled.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-open".into());
+            fixture.write(&dir, &repo);
+            rewrite_canonical_status(&dir, "IMPLEMENTING");
+            append_review_request(
+                &dir,
+                RUN_ID,
+                "evt-open",
+                "CODE_REVIEW_REQUEST",
+                IMPL,
+                "aud-agent",
+            );
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) The manifest's base branch no longer exists in the repository: the
+        //    Git context is divergent.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            std::process::Command::new("git")
+                .args([
+                    "-C",
+                    &repo.to_string_lossy(),
+                    "branch",
+                    "-m",
+                    "main",
+                    "gone",
+                ])
+                .output()
+                .unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 4) The worktree (the manifest's repository) is no longer a Git work
+        //    tree: the context cannot be verified at all.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            std::fs::remove_dir_all(repo.join(".git")).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Unverifiable);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // A Resume whose version is stale is refused as `stale` with the current
+    // version, not as reconciliation_incomplete, so the card refreshes its
+    // context before the next action (C015-04, D1/D4). The protection against a
+    // verdict computed for another version is kept.
+    #[tokio::test]
+    async fn resume_with_a_stale_version_is_refused_as_stale() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        app.reconcile_control_receipts(&run_id);
+        // Recovery is Complete, but the command carries the pre-pause version: a
+        // stale version, surfaced as Stale (not ReconciliationIncomplete).
+        let err = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, cursor, None)
+            .await
+            .expect_err("stale resume refused");
+        assert!(matches!(err, LifecycleError::Stale { .. }));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     // A coordinator's acknowledgment confirms the action only under the

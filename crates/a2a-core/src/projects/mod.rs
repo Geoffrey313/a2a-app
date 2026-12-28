@@ -30,3 +30,27 @@ pub fn resolve_commit(
 ) -> Result<Option<String>, ProjectError> {
     git::resolve_commit(repo, rev, timeout)
 }
+
+/// Whether `path` is the working tree of a Git repository. Exposes the internal
+/// helper so the review subsystem can reconcile a run's worktree evidence.
+pub fn is_git_repository(path: &Path, timeout: Duration) -> bool {
+    git::is_git_repository(path, timeout)
+}
+
+/// Whether a local branch exists in `repo`. Exposes the internal helper so the
+/// review subsystem can reconcile a run's base-branch evidence.
+pub fn branch_exists(repo: &Path, branch: &str, timeout: Duration) -> bool {
+    git::branch_exists(repo, branch, timeout)
+}
+
+/// Whether `ancestor` is an ancestor of (or equal to) `descendant`, evaluated in
+/// `cwd`. Exposes the internal helper so the review subsystem can confirm a
+/// run's base still descends into its branch.
+pub fn is_ancestor(
+    cwd: &Path,
+    ancestor: &str,
+    descendant: &str,
+    timeout: Duration,
+) -> Result<bool, ProjectError> {
+    git::is_ancestor(cwd, ancestor, descendant, timeout)
+}
