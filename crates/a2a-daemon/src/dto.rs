@@ -70,6 +70,16 @@ pub struct ControlView {
     pub action: Option<ControlActionView>,
     /// True when there is no applicable action to honor.
     pub no_applicable_action: bool,
+    /// True when the journal could not be read to completion, so the current
+    /// action cannot be decided. Distinct from `no_applicable_action`: the
+    /// consumer must retry rather than read this as "no control". No action is
+    /// ever published from a partial read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub indeterminate: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// The applicable action a consumer must honor, with the committed version that

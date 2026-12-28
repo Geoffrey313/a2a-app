@@ -95,6 +95,40 @@ function tauriStub(fixture) {
   // command must match.
   const lifecycleState = new Map();
   const runLifecycle = (runId) => lifecycleState.get(runId) ?? { state: 'running', cursor: 1 };
+  // Control actions a simulated coordinator has honored with a correlated
+  // receipt. Recovery is Complete, and Resume is authorized, only once the run's
+  // current action is honored, exactly as the daemon requires a coordinator ack.
+  // Attachment alone never settles it; the recipe calls window.__a2aPreviewHonor
+  // to stand in for the coordinator's held receipt.
+  const honoredActions = new Set();
+  const currentAction = (runId) => {
+    const action = runLifecycle(runId).action;
+    if (!action) return undefined;
+    return { ...action, status: honoredActions.has(action.action_id) ? 'succeeded' : action.status };
+  };
+  const recoveryResult = (runId) => {
+    if (!attachedRuns.has(runId)) {
+      return {
+        result: 'unverifiable',
+        resume_condition: 'the run is not attached to a coordinator; attach it before resuming',
+      };
+    }
+    const action = currentAction(runId);
+    if (action && action.status !== 'succeeded') {
+      return {
+        result: 'incomplete',
+        resume_condition:
+          'a published control action awaits the coordinator’s acknowledgment; resume once it is honored',
+      };
+    }
+    return { result: 'complete', resume_condition: undefined };
+  };
+  // A distinct name from the dev-bridge hook: the app bundle's bridge module
+  // also assigns a window honor hook, and it must not clobber this stub's.
+  window.__a2aRecipeHonor = (runId) => {
+    const action = runLifecycle(runId).action;
+    if (action) honoredActions.add(action.action_id);
+  };
   const reviewCycle = (runId) => {
     if (!attachedRuns.has(runId)) {
       return {
@@ -477,9 +511,11 @@ function tauriStub(fixture) {
             throw `stale: the run has advanced; its current version is ${cur.cursor}`;
           }
           if (cur.state === 'stopped') throw 'terminal: the flow is stopped';
-          // The run-scoped Resume route consumes a Complete recovery (D1/D3):
-          // an unattached run is Unverifiable, so the route refuses it.
-          if (args.command === 'resume' && !attachedRuns.has(args.runId)) {
+          // The run-scoped Resume route consumes a Complete recovery (D1/D3). It
+          // is Complete only once the run is attached and its published action
+          // has been honored by the coordinator; before the receipt it is
+          // Incomplete, so the route refuses it, matching the daemon.
+          if (args.command === 'resume' && recoveryResult(args.runId).result !== 'complete') {
             throw 'reconciliation_incomplete: recovery is not complete for this run';
           }
           const next =
@@ -510,15 +546,16 @@ function tauriStub(fixture) {
           return { action_id: action.action_id, status: 'accepted', applicable_at_cursor: cursor, state: next, cursor };
         }
         case 'flow_control': {
-          const cur = lifecycleState.get(args.runId);
-          if (attachedRuns.has(args.runId) && cur?.action) {
-            return { run_id: args.runId, canonical_run_id: 'canon-preview', action: cur.action, no_applicable_action: false };
+          const action = currentAction(args.runId);
+          if (attachedRuns.has(args.runId) && action) {
+            return { run_id: args.runId, canonical_run_id: 'canon-preview', action, no_applicable_action: false };
           }
           return { run_id: args.runId, no_applicable_action: true };
         }
         case 'flow_recovery': {
           const cur = runLifecycle(args.runId);
           const attached = attachedRuns.has(args.runId);
+          const { result, resume_condition } = recoveryResult(args.runId);
           return {
             run_id: args.runId,
             state: cur.state,
@@ -527,17 +564,15 @@ function tauriStub(fixture) {
             canonical_run_id: attached ? 'canon-preview' : undefined,
             pending_demand: 'none',
             journal_repaired_bytes: 0,
-            pending_action: cur.action,
+            pending_action: currentAction(args.runId),
             cancellation:
               cur.state === 'stopped'
                 ? { reason: cur.cancelReason ?? null, previous_state: cur.cancelledFrom ?? 'running' }
                 : undefined,
             inventory: 'observed',
             sessions: [],
-            result: attached ? 'complete' : 'unverifiable',
-            resume_condition: attached
-              ? undefined
-              : 'the run is not attached to a coordinator; attach it before resuming',
+            result,
+            resume_condition,
           };
         }
         case 'conclude_flow': {
@@ -1043,8 +1078,10 @@ async function main() {
       // versioned intent the card publishes and reflects from the observed
       // state. The run-scoped Resume consumes a Complete recovery (D1/D3): while
       // the run is unattached its recovery is Unverifiable, so Resume stays
-      // disabled; it becomes available only after the run is attached and its
-      // recovery reconciles.
+      // disabled. After attachment the published Pause still awaits the
+      // coordinator's receipt, so recovery is Incomplete and Resume stays
+      // disabled; it becomes available only once the coordinator honors the
+      // action with a correlated receipt.
       await expectText(
         page.getByRole('heading', { name: 'Lifecycle & recovery' }),
         'Lifecycle & recovery',
@@ -1057,19 +1094,25 @@ async function main() {
       await expect(resumeBtn).toBeDisabled();
       await capture(page, `single-review-paused-${colorScheme}.png`);
 
-      // Attach the canonical run; the five phases then render and recovery can
-      // verify, so Resume becomes available.
+      // Attach the canonical run; the five phases then render. Recovery is still
+      // Incomplete because the Pause awaits the coordinator's receipt, so a
+      // refresh leaves Resume disabled: attachment alone does not settle it.
       await page.getByLabel('Canonical run directory').fill('/runs/preview/A2A-US-013');
       await page.getByRole('button', { name: 'Attach' }).click();
       // The phase heading, matched exactly so the "implementation" evidence badge
       // and the implementation.md reference do not make the locator ambiguous.
       await expectText(page.getByText('Implementation', { exact: true }), 'Implementation');
       await capture(page, `single-review-phases-${colorScheme}.png`);
+      // Scope the Refresh to the lifecycle card's row (the shell header has its
+      // own). After attachment but before the receipt, Resume stays disabled.
+      const lifecycleRefresh = resumeBtn.locator('..').getByRole('button', { name: 'Refresh' });
+      await lifecycleRefresh.click();
+      await expect(resumeBtn).toBeDisabled();
 
-      // Refresh the lifecycle so the recovery read reflects the attachment, then
-      // resume now that recovery is Complete for this version. Scope the Refresh
-      // to the lifecycle card's button row (the shell header has its own).
-      await resumeBtn.locator('..').getByRole('button', { name: 'Refresh' }).click();
+      // Simulate the coordinator honoring the Pause with a correlated held
+      // receipt. Recovery then settles to Complete and Resume is authorized.
+      await page.evaluate((rid) => window.__a2aRecipeHonor(rid), 'preview-run-1');
+      await lifecycleRefresh.click();
       await expect(resumeBtn).toBeEnabled();
       await resumeBtn.click();
       await page.getByRole('button', { name: 'Pause' }).waitFor();

@@ -236,7 +236,16 @@ impl ControlStore {
             .ok_or(StoreError::UnknownAction)?;
         let run_id = record.run_id.clone();
         record.applicable_at_cursor = Some(applicable_at_cursor);
-        if record.status == ControlStatus::Pending {
+        // A confirmed append makes the action applicable again. An earlier
+        // reconcile may have marked a prepared record `Aborted` (its append had
+        // not landed yet); now that the committing event is proven, the action
+        // must be able to become applicable, so an `Aborted` row is reactivated
+        // alongside a `Pending` one. `resupersede_run` then decides whether a
+        // later action of the run supersedes it.
+        if matches!(
+            record.status,
+            ControlStatus::Pending | ControlStatus::Aborted
+        ) {
             record.status = ControlStatus::Accepted;
         }
         Self::resupersede_run(&mut candidate, &run_id);
@@ -534,6 +543,24 @@ mod tests {
         assert!(AckDecision::Refused.is_compatible_with(ControlCommand::Cancel));
         assert!(!AckDecision::Resumed.is_compatible_with(ControlCommand::Pause));
         assert!(!AckDecision::Held.is_compatible_with(ControlCommand::Cancel));
+    }
+
+    #[test]
+    fn set_committed_reactivates_an_aborted_record_once_its_event_is_proven() {
+        let store = ControlStore::in_memory();
+        store
+            .put_pending(action("a1", "r1", ControlCommand::Pause, 1))
+            .unwrap();
+        // A reconcile wrongly marked the prepared record Aborted (its append had
+        // not landed yet), so it is not exposed to a consumer.
+        store.set_status("a1", ControlStatus::Aborted).unwrap();
+        assert!(store.current_for_run("r1").is_none());
+        // The committing event is now proven: committing it reactivates the
+        // action so it can be applicable again.
+        store.set_committed("a1", 2).unwrap();
+        let current = store.current_for_run("r1").unwrap();
+        assert_eq!(current.status, ControlStatus::Accepted);
+        assert_eq!(current.applicable_at_cursor, Some(2));
     }
 
     #[test]

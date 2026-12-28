@@ -778,6 +778,13 @@ async fn get_flow_control(State(app): State<AppState>, Path(run_id): Path<String
     })
     .await
     {
+        // A journal that could not be read to completion is an explicit retry
+        // signal to the consumer, never a stale 200 that implies "no control".
+        Ok(view) if view.indeterminate => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "control_read_incomplete",
+            "the control journal could not be read to completion; retry",
+        ),
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
         Err(resp) => resp,
     }

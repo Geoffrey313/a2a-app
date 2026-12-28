@@ -1386,16 +1386,24 @@ impl AppState {
                 | ControlStatus::Accepted
                 | ControlStatus::NeedsReconciliation => {
                     match self.control_event_seq(&action.action_id) {
-                        Some(seq) => {
+                        Ok(Some(seq)) => {
                             if action.applicable_at_cursor != Some(seq) {
                                 let _ = self.inner.control.set_committed(&action.action_id, seq);
                             }
                         }
-                        None => {
+                        Ok(None) => {
+                            // Proven absent by a complete scan: a prepared write
+                            // whose append never happened. At startup no commit is
+                            // in flight, so this abort is safe.
                             let _ = self
                                 .inner
                                 .control
                                 .set_status(&action.action_id, ControlStatus::Aborted);
+                        }
+                        Err(_) => {
+                            // The journal could not be read to the end: absence is
+                            // not proven, so the durable status is preserved and
+                            // nothing is aborted from a partial read.
                         }
                     }
                 }
@@ -1407,19 +1415,47 @@ impl AppState {
         // must still restore the action and its run binding (D1). The event
         // carries both the action id and, in launch_id, the run it targets, so
         // the row is rebuilt and re-reconciled from the commit alone.
-        self.rebuild_control_actions_from_journal();
+        let _ = self.rebuild_control_actions_from_journal();
+    }
+
+    /// Bring the projection in line with the journal on a read path, without
+    /// ever aborting. Commit any action the journal shows committed, reactivating
+    /// a row an earlier pass wrongly aborted, and rebuild a committed action the
+    /// projection is missing. It never marks an action `Aborted`: proving a
+    /// prepared action never appended is reserved for startup reconciliation,
+    /// where no commit can be in flight, so a concurrent read during a commit
+    /// window can never abort an action whose append then lands (D1/§3bis).
+    /// Returns the journal-read outcome, so a caller can refuse to publish from
+    /// an incomplete read instead of trusting a partial prefix.
+    fn refresh_control_from_journal(&self) -> io::Result<()> {
+        for action in self.inner.control.actions() {
+            if matches!(
+                action.status,
+                ControlStatus::Succeeded | ControlStatus::Superseded
+            ) {
+                continue;
+            }
+            if let Some(seq) = self.control_event_seq(&action.action_id)? {
+                if action.applicable_at_cursor != Some(seq)
+                    || action.status == ControlStatus::Aborted
+                {
+                    let _ = self.inner.control.set_committed(&action.action_id, seq);
+                }
+            }
+        }
+        self.rebuild_control_actions_from_journal()
     }
 
     /// Rebuild any committed control action the projection is missing, reading
     /// the run binding and command from the journal. Idempotent: an action
     /// already projected is left untouched, so this never double-applies.
-    fn rebuild_control_actions_from_journal(&self) {
+    fn rebuild_control_actions_from_journal(&self) -> io::Result<()> {
         let mut cursor = 0u64;
         loop {
-            let events = match self.events_since(cursor, 256) {
-                Ok(events) if !events.is_empty() => events,
-                _ => return,
-            };
+            let events = self.events_since(cursor, 256)?;
+            if events.is_empty() {
+                return Ok(());
+            }
             for event in &events {
                 let (Some(action_id), Some(run_id)) =
                     (event.action_id.as_deref(), event.launch_id.as_deref())
@@ -1448,27 +1484,32 @@ impl AppState {
             }
             cursor = match events.last() {
                 Some(last) => last.seq,
-                None => return,
+                None => return Ok(()),
             };
         }
     }
 
-    /// The sequence of the committed lifecycle event carrying `action_id`, or
-    /// `None` when the journal holds no such event. Scans the journal in
-    /// bounded pages, used only to reconcile a control action at startup.
-    fn control_event_seq(&self, action_id: &str) -> Option<u64> {
+    /// Locate the committed lifecycle event carrying `action_id` in the journal,
+    /// as a tri-state: `Ok(Some(seq))` found at that sequence, `Ok(None)` proven
+    /// absent by a complete scan, `Err` when the journal could not be read to the
+    /// end. The caller must not read `Err` as absence: a partial read never
+    /// proves an action never committed, so it must never trigger an abort.
+    fn control_event_seq(&self, action_id: &str) -> io::Result<Option<u64>> {
         let mut cursor = 0u64;
         loop {
-            let events = self.events_since(cursor, 256).ok()?;
+            let events = self.events_since(cursor, 256)?;
             if events.is_empty() {
-                return None;
+                return Ok(None);
             }
             for event in &events {
                 if event.action_id.as_deref() == Some(action_id) {
-                    return Some(event.seq);
+                    return Ok(Some(event.seq));
                 }
             }
-            cursor = events.last().map(|e| e.seq)?;
+            cursor = match events.last() {
+                Some(last) => last.seq,
+                None => return Ok(None),
+            };
         }
     }
 
@@ -1621,6 +1662,16 @@ impl AppState {
             canonical_run_id: canonical,
             action: None,
             no_applicable_action: true,
+            indeterminate: false,
+        };
+        // The journal could not be read to completion: publish no action from a
+        // partial prefix, and make the failure explicit so the consumer retries.
+        let indeterminate = |canonical: Option<String>| ControlView {
+            run_id: app_run_id.to_string(),
+            canonical_run_id: canonical,
+            action: None,
+            no_applicable_action: false,
+            indeterminate: true,
         };
         let Some(attachment) = self.inner.reviews.attachment(app_run_id) else {
             return none(None);
@@ -1630,16 +1681,23 @@ impl AppState {
             return none(None);
         }
         // The journal is the authority (D1, §3bis): reconcile the projection from
-        // it first, so a committed action whose projection side-write failed is
-        // rebuilt and supersedes the earlier one it replaced.
-        self.reconcile_control_actions();
+        // it first (read path, never aborting an in-flight action), so a
+        // committed action whose projection side-write failed is rebuilt and
+        // supersedes the earlier one it replaced. A journal that cannot be read
+        // to the end yields no publication from its partial prefix.
+        if self.refresh_control_from_journal().is_err() {
+            return indeterminate(Some(attachment.canonical_run_id));
+        }
         // The run's latest committed control action, read from the journal
         // itself. A later committed action makes an earlier one inapplicable at
         // the next append, so the latest in the journal is the only one a
-        // consumer may see. When there is none, there is no control to publish.
-        let Some((journal_action_id, journal_command, journal_seq)) =
-            self.latest_control_in_journal(app_run_id)
-        else {
+        // consumer may see. When there is none, there is no control to publish;
+        // when the journal read fails, the result is indeterminate, not absent.
+        let journal_latest = match self.latest_control_in_journal(app_run_id) {
+            Ok(latest) => latest,
+            Err(_) => return indeterminate(Some(attachment.canonical_run_id)),
+        };
+        let Some((journal_action_id, journal_command, journal_seq)) = journal_latest else {
             return none(Some(attachment.canonical_run_id));
         };
         // Prefer the projection row when it already reflects that latest action
@@ -1676,6 +1734,7 @@ impl AppState {
             canonical_run_id: Some(attachment.canonical_run_id.clone()),
             action: Some(action),
             no_applicable_action: false,
+            indeterminate: false,
         }
     }
 
@@ -1683,14 +1742,17 @@ impl AppState {
     /// (the highest-sequence lifecycle event bound to this run), as action id,
     /// command and committing cursor. The journal is the authority for which
     /// action is current, independent of the projection's side writes.
-    fn latest_control_in_journal(&self, app_run_id: &str) -> Option<(String, ControlCommand, u64)> {
+    fn latest_control_in_journal(
+        &self,
+        app_run_id: &str,
+    ) -> io::Result<Option<(String, ControlCommand, u64)>> {
         let mut cursor = 0u64;
         let mut latest: Option<(String, ControlCommand, u64)> = None;
         loop {
-            let events = match self.events_since(cursor, 256) {
-                Ok(events) if !events.is_empty() => events,
-                _ => return latest,
-            };
+            let events = self.events_since(cursor, 256)?;
+            if events.is_empty() {
+                return Ok(latest);
+            }
             for event in &events {
                 let (Some(action_id), Some(run_id)) =
                     (event.action_id.as_deref(), event.launch_id.as_deref())
@@ -1704,7 +1766,10 @@ impl AppState {
                     latest = Some((action_id.to_string(), command, event.seq));
                 }
             }
-            cursor = events.last().map(|e| e.seq)?;
+            cursor = match events.last() {
+                Some(last) => last.seq,
+                None => return Ok(latest),
+            };
         }
     }
 
@@ -1721,6 +1786,23 @@ impl AppState {
         let Ok(run) = self.reopen_attached(&attachment) else {
             return;
         };
+        // Bring the projection in line with the journal before judging any
+        // receipt (D1/§3bis), so a control action committed to the journal, whose
+        // projection side-write may have lagged, has already superseded the
+        // earlier one it replaced. A receipt is then judged against the journal's
+        // truth, not a stale projection. If the journal cannot be read to the end,
+        // confirm nothing this pass rather than confirm against a partial view.
+        if self.refresh_control_from_journal().is_err() {
+            return;
+        }
+        // Only the run's latest committed control action (the journal authority)
+        // may ever be confirmed; an earlier, superseded action never is, even if
+        // the projection has not yet caught up. A journal that cannot be read
+        // leaves confirmation for a later pass.
+        let latest = match self.latest_control_in_journal(app_run_id) {
+            Ok(latest) => latest.map(|(id, _, seq)| (id, seq)),
+            Err(_) => return,
+        };
         let acks = run.control_acks();
         // The author a receipt must carry is the coordinator pinned from the
         // canonical reopen. When the launcher names no coordinator, no author
@@ -1733,6 +1815,19 @@ impl AppState {
             let Some(applicable_at) = action.applicable_at_cursor else {
                 continue;
             };
+            // The journal must still show this exact action, at this exact
+            // committed version, as the run's latest control. Otherwise it is
+            // superseded and no receipt confirms it, whatever the projection says.
+            let is_latest = latest
+                .as_ref()
+                .is_some_and(|(id, seq)| id == &action.action_id && *seq == applicable_at);
+            if !is_latest {
+                let _ = self
+                    .inner
+                    .control
+                    .mark_needs_reconciliation_if_accepted(&action.action_id, applicable_at);
+                continue;
+            }
             // An acknowledgment confirms the action only when it matches the
             // verified run identity, is authored by the pinned coordinator,
             // cites the exact applicable version and carries a decision
@@ -5517,6 +5612,309 @@ mod review_tests {
             app.inner.control.get(&paused.action_id).unwrap().status,
             ControlStatus::Succeeded
         );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// An event store whose journal can be cut short on demand, so a test can
+    /// model a read that succeeds up to a cursor and then fails on the next
+    /// page. Appends always succeed; only reads past the armed cut fault.
+    struct PartialReadLog {
+        inner: FileEventLog,
+        cut_after: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl EventStore for PartialReadLog {
+        fn append(&self, event: &Event) -> io::Result<()> {
+            self.inner.append(event)
+        }
+
+        fn load(&self) -> io::Result<Vec<Event>> {
+            self.inner.load()
+        }
+
+        fn load_from(&self, after_seq: u64, limit: usize) -> io::Result<Vec<Event>> {
+            let cut = self.cut_after.load(Ordering::Relaxed);
+            // A request for events past the cut is the next page the reader
+            // cannot get: a read fault, never a clean end of journal.
+            if after_seq >= cut {
+                return Err(io::Error::other("partial read fault (test)"));
+            }
+            let mut events = self.inner.load_from(after_seq, limit)?;
+            // Hand back only what is within the cut; the reader's next page then
+            // asks past the cut and faults.
+            events.retain(|e| e.seq <= cut);
+            Ok(events)
+        }
+    }
+
+    // A journal that cannot be read to the end must not publish a stale prefix
+    // action and must not abort a prepared action it simply could not reach: an
+    // incomplete read is reported as indeterminate, durable statuses are kept
+    // (C015-03 i10, D1/§3bis).
+    #[tokio::test]
+    async fn an_incomplete_journal_read_is_indeterminate_and_aborts_nothing() {
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let cut_for_store = cut.clone();
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::test_support::init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        let s = super::test_support::build_over_with_store(&dir, &repo, move |log| {
+            std::sync::Arc::new(PartialReadLog {
+                inner: log,
+                cut_after: cut_for_store,
+            })
+        });
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let canon_base = s.dir.parent().unwrap().to_path_buf();
+        let cdir = canon_dir(&canon_base);
+        Fixture::complete(&repo, &body).write(&cdir, &repo);
+        s.app.attach_run(&run_id, &cdir.to_string_lossy()).unwrap();
+        let session = session_of(&s.app);
+        let v1 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+        let pause_seq = paused.applicable_at_cursor;
+
+        // A Cancel is prepared (projection Pending) and its event is committed to
+        // the journal at the next cursor, but its projection side-write does not
+        // land: exactly the lost-projection window.
+        let cancel_id = "cancel-unreachable".to_string();
+        s.app
+            .inner
+            .control
+            .put_pending(ControlAction {
+                action_id: cancel_id.clone(),
+                run_id: run_id.clone(),
+                command: ControlCommand::Cancel,
+                requested_cursor: pause_seq,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+        {
+            let mut engine = s.app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            s.app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+        }
+
+        // Arm the cut so the journal reads only up to the Pause; the Cancel at
+        // the next cursor is beyond reach.
+        cut.store(pause_seq, Ordering::Relaxed);
+
+        let view = s.app.current_control(&run_id);
+        // No action is published from the readable prefix, and the failure is
+        // explicit, not reported as "no control".
+        assert!(view.indeterminate, "an incomplete read is indeterminate");
+        assert!(view.action.is_none(), "no prefix action is published");
+        assert!(!view.no_applicable_action);
+        // The committed Cancel the read could not reach is never aborted.
+        assert_eq!(
+            s.app.inner.control.get(&cancel_id).unwrap().status,
+            ControlStatus::Pending,
+        );
+        // The earlier Pause keeps its durable, applicable status.
+        assert_eq!(
+            s.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Accepted,
+        );
+
+        // Once the journal is readable again, the read resolves to the journal's
+        // latest committed action, the Cancel, with no lingering abort.
+        cut.store(u64::MAX, Ordering::Relaxed);
+        let view = s.app.current_control(&run_id);
+        assert!(!view.indeterminate);
+        let action = view.action.expect("an action is published once readable");
+        assert_eq!(action.action_id, cancel_id);
+        assert_eq!(action.command, ControlCommand::Cancel);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A read-path reconcile never aborts a prepared action whose append is still
+    // in flight; once that append commits, the action still becomes applicable
+    // (C015-03 i10: absence is proven only at startup, not on a read).
+    #[tokio::test]
+    async fn a_read_never_aborts_a_prepared_action_then_it_still_commits() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // A Cancel is prepared but its append has not happened yet: the window
+        // between put_pending and the journal append.
+        let cancel_id = "cancel-in-flight".to_string();
+        app.inner
+            .control
+            .put_pending(ControlAction {
+                action_id: cancel_id.clone(),
+                run_id: run_id.clone(),
+                command: ControlCommand::Cancel,
+                requested_cursor: paused.applicable_at_cursor,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        // A concurrent /control read reconciles from the journal. It must leave
+        // the in-flight action Pending, not abort it, and publish the Pause that
+        // is still current.
+        let view = app.current_control(&run_id);
+        assert_eq!(
+            view.action.expect("pause is current").action_id,
+            paused.action_id,
+        );
+        assert_eq!(
+            app.inner.control.get(&cancel_id).unwrap().status,
+            ControlStatus::Pending,
+        );
+
+        // The append then lands and the projection commits: the action is
+        // applicable and supersedes the Pause.
+        {
+            let mut engine = app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+            let seq = engine.cursor();
+            app.inner.control.set_committed(&cancel_id, seq).unwrap();
+        }
+        let current = app.inner.control.current_for_run(&run_id).unwrap();
+        assert_eq!(current.action_id, cancel_id);
+        assert_eq!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Superseded,
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A late receipt for a Pause that a later committed Cancel replaced must not
+    // confirm the Pause, even when the control projection still lags behind the
+    // journal at the moment the receipt is observed (C015-03 i10). This exercises
+    // the real /control order: receipts are reconciled, then the action is read.
+    #[tokio::test]
+    async fn a_late_receipt_never_confirms_a_pause_a_committed_cancel_replaced() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // A Cancel is committed to the journal only, so the projection still has
+        // the Pause as its current applicable action (a lagging projection).
+        let cancel_id = "cancel-ahead-of-projection".to_string();
+        {
+            let mut engine = app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+        }
+        // The projection still shows the Pause as current before reconciliation.
+        assert_eq!(
+            app.inner
+                .control
+                .current_for_run(&run_id)
+                .unwrap()
+                .action_id,
+            paused.action_id,
+        );
+
+        // A late, otherwise-valid held receipt for the superseded Pause arrives.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        // The real /control order: reconcile receipts, then read the action.
+        app.reconcile_control_receipts(&run_id);
+        let view = app.current_control(&run_id);
+
+        // The Pause is not confirmed: the journal's latest committed action is
+        // the Cancel, which supersedes it before any receipt is judged.
+        assert_ne!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+        );
+        assert_eq!(
+            app.inner
+                .control
+                .get(&paused.action_id)
+                .unwrap()
+                .receiver_ack,
+            None
+        );
+        let action = view.action.expect("an action is published");
+        assert_eq!(action.action_id, cancel_id);
+        assert_eq!(action.command, ControlCommand::Cancel);
         std::fs::remove_dir_all(&base).ok();
     }
 

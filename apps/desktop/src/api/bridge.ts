@@ -132,11 +132,64 @@ interface PreviewLifecycle {
   cancelReason?: string | null;
 }
 let previewLifecycle: Map<string, PreviewLifecycle> = new Map();
+// Control actions the preview coordinator has honored (a correlated receipt).
+// Recovery is Complete, and Resume is authorized, only once the run's current
+// action is honored, exactly as the daemon requires a coordinator ack before it
+// reads a published action as settled. Attachment alone never settles it.
+let previewHonoredActions: Set<string> = new Set();
 
 // The preview lifecycle state for a run, defaulting to a freshly launched run
 // (running at version 1), matching a launch's single committed Started.
 function previewRunLifecycle(runId: string): PreviewLifecycle {
   return previewLifecycle.get(runId) ?? { state: 'running', cursor: 1 };
+}
+
+// Simulate the coordinator honoring the run's current action with a correlated
+// receipt, so its status becomes `succeeded` and recovery can settle. A
+// developer (or the e2e recipe) calls this to stand in for the coordinator; it
+// is never automatic, so the preview never equates attachment with a receipt.
+function honorPreviewAction(runId: string): void {
+  const current = previewRunLifecycle(runId);
+  if (current.action) previewHonoredActions.add(current.action.action_id);
+}
+
+if (typeof window !== 'undefined') {
+  (window as unknown as { __a2aPreviewHonor?: (runId: string) => void }).__a2aPreviewHonor =
+    honorPreviewAction;
+}
+
+// The run's current action as a consumer reads it, with its status reflecting
+// whether the coordinator has honored it. Absent when there is no action.
+function previewCurrentAction(runId: string): ControlActionView | undefined {
+  const action = previewRunLifecycle(runId).action;
+  if (!action) return undefined;
+  const honored = previewHonoredActions.has(action.action_id);
+  return { ...action, status: honored ? 'succeeded' : action.status };
+}
+
+// The preview recovery verdict, derived from the same acknowledgment state as
+// the control read: Unverifiable when unattached, Incomplete while a published
+// action still awaits the coordinator's receipt, Complete only once there is no
+// pending action or it has been honored.
+function previewRecoveryResult(runId: string): {
+  result: RecoveryView['result'];
+  resume_condition?: string;
+} {
+  if (!attachedPreviewRuns.has(runId)) {
+    return {
+      result: 'unverifiable',
+      resume_condition: 'the run is not attached to a coordinator; attach it before resuming',
+    };
+  }
+  const action = previewCurrentAction(runId);
+  if (action && action.status !== 'succeeded') {
+    return {
+      result: 'incomplete',
+      resume_condition:
+        'a published control action awaits the coordinator’s acknowledgment; resume once it is honored',
+    };
+  }
+  return { result: 'complete' };
 }
 
 /** Reset the in-memory fixtures. Used by tests of the preview path. */
@@ -170,6 +223,7 @@ export function resetDevFixtures(): void {
   fixtureFlows = [];
   attachedPreviewRuns = new Set();
   previewLifecycle = new Map();
+  previewHonoredActions = new Set();
 }
 
 // The derived single-review cycle a run reads as in the preview. Before an
@@ -1211,10 +1265,12 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       if (current.state === 'stopped') {
         return Promise.reject({ kind: 'api', code: 'terminal', message: 'The flow is stopped.' });
       }
-      // The run-scoped Resume route consumes a Complete recovery (D1/D3): an
-      // unattached run has an Unverifiable recovery, so the route refuses it,
-      // matching the daemon. Pause and Cancel do not reconcile.
-      if (command === 'resume' && !attachedPreviewRuns.has(runId)) {
+      // The run-scoped Resume route consumes a Complete recovery (D1/D3). It is
+      // Complete only once the run is attached and its published action has been
+      // honored by the coordinator; attachment alone (before the receipt) leaves
+      // it Incomplete, so the route refuses, matching the daemon. Pause and
+      // Cancel do not reconcile.
+      if (command === 'resume' && previewRecoveryResult(runId).result !== 'complete') {
         return Promise.reject({
           kind: 'api',
           code: 'reconciliation_incomplete',
@@ -1260,14 +1316,14 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
     }
     case 'flow_control': {
       const runId = args?.runId as string;
-      const current = previewRunLifecycle(runId);
       const attached = attachedPreviewRuns.has(runId);
+      const action = previewCurrentAction(runId);
       const view: ControlView =
-        attached && current.action
+        attached && action
           ? {
               run_id: runId,
               canonical_run_id: PREVIEW_CANONICAL_RUN,
-              action: current.action,
+              action,
               no_applicable_action: false,
             }
           : { run_id: runId, no_applicable_action: true };
@@ -1277,6 +1333,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       const runId = args?.runId as string;
       const current = previewRunLifecycle(runId);
       const attached = attachedPreviewRuns.has(runId);
+      const { result, resume_condition } = previewRecoveryResult(runId);
       const view: RecoveryView = {
         run_id: runId,
         state: current.state,
@@ -1285,7 +1342,7 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
         canonical_run_id: attached ? PREVIEW_CANONICAL_RUN : undefined,
         pending_demand: 'none',
         journal_repaired_bytes: 0,
-        pending_action: current.action,
+        pending_action: previewCurrentAction(runId),
         cancellation:
           current.state === 'stopped'
             ? {
@@ -1295,10 +1352,8 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
             : undefined,
         inventory: 'observed',
         sessions: [],
-        result: attached ? 'complete' : 'unverifiable',
-        resume_condition: attached
-          ? undefined
-          : 'the run is not attached to a coordinator; attach it before resuming',
+        result,
+        resume_condition,
       };
       return Promise.resolve(view as unknown as T);
     }
