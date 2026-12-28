@@ -21,6 +21,10 @@ use a2a_core::projects::{
     HostPolicy, LaunchIntent, Project, ProjectError, ProjectInput, ProjectPatch, ProjectRegistry,
     ProjectStore, ProviderKind, Worktree, WorktreeInput, WorktreeOwner,
 };
+use a2a_core::review_cycle::{
+    classify_writeback, ConclusionBlock, Phase, PhaseStatus as ReviewPhaseStatus, ReviewCycle,
+    WritebackOutcome,
+};
 use a2a_core::sessions::{
     in_scope, reconcile, redact_secrets, session_in_scope, used_slots, Session as ExecSession,
 };
@@ -33,16 +37,19 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agents_store::AgentsStore;
+use crate::canonical_run::{CanonicalError, CanonicalRun};
 use crate::config::DaemonConfig;
 use crate::dto::{
-    AttachedSpec, FlowLaunchRequest, FlowRunView, HostView, LaunchOutcome, PreflightView,
-    SessionHandshake, SessionLogView, StateView, PROTOCOL_VERSION,
+    AttachedSpec, ConcludeOutcome, EvidenceView, FlowLaunchRequest, FlowRunView, HostView,
+    LaunchOutcome, PreflightView, ReviewCycleView, ReviewPhaseView, SessionHandshake,
+    SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
 use crate::herdr::{
     executor_installed, HerdrControl, HerdrError, OfflineHerdr, SocketHerdrControl,
 };
 use crate::hosts_store::{self, HostsStore};
+use crate::review_store::{Attachment, ConclusionRecord, ReviewStore, TraceOutcome};
 use crate::sessions_store::{self, SessionsStore};
 use crate::skills_store::SkillsStore;
 use crate::templates_store::TemplatesStore;
@@ -124,6 +131,7 @@ struct Inner {
     exec_sessions: SessionsStore,
     herdr: Arc<dyn HerdrControl>,
     flows: FlowStore,
+    reviews: ReviewStore,
 }
 
 impl AppState {
@@ -208,6 +216,7 @@ impl AppState {
             SessionsStore::in_memory(),
             Arc::new(OfflineHerdr),
             FlowStore::in_memory(),
+            ReviewStore::in_memory(),
         )
     }
 
@@ -226,6 +235,7 @@ impl AppState {
         exec_sessions: SessionsStore,
         herdr: Arc<dyn HerdrControl>,
         flows: FlowStore,
+        reviews: ReviewStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -245,6 +255,7 @@ impl AppState {
                 exec_sessions,
                 herdr,
                 flows,
+                reviews,
             }),
         }
     }
@@ -273,6 +284,7 @@ impl AppState {
             exec_sessions,
             herdr,
             FlowStore::in_memory(),
+            ReviewStore::in_memory(),
         )
     }
 
@@ -939,6 +951,324 @@ impl AppState {
             .filter(|r| self.launch_committed(r))
             .map(|r| self.flow_run_view(&r))
             .collect()
+    }
+
+    /// The committed record for a run id, or None when the run is unknown or its
+    /// launch never committed.
+    fn committed_flow(&self, run_id: &str) -> Option<FlowRecord> {
+        self.inner
+            .flows
+            .get(run_id)
+            .filter(|r| self.launch_committed(r))
+    }
+
+    fn is_single_us(manifest: &LaunchManifest) -> bool {
+        manifest.review_mode == ReviewMode::Single && manifest.decomposition == Decomposition::Us
+    }
+
+    /// Bind an application flow to a canonical harness run directory. The
+    /// binding is verified by content: the run's frozen requirements snapshot
+    /// must re-hash to the launch-pinned `spec_sha256`, and the canonical
+    /// identifiers (repository, project, base, topology) must agree. The run
+    /// directory is confined under the authorized host root. Returns the derived
+    /// cycle on success.
+    pub fn attach_run(
+        &self,
+        app_run_id: &str,
+        run_directory: &str,
+    ) -> Result<ReviewCycleView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        if !Self::is_single_us(&record.manifest) {
+            return Err(ReviewError::UnsupportedTopology);
+        }
+        let root = std::fs::canonicalize(run_directory).map_err(|_| ReviewError::PathNotAllowed)?;
+        let project_name = {
+            let projects = self.inner.projects.lock().expect("projects mutex poisoned");
+            if !projects.path_in_scope(&root) {
+                return Err(ReviewError::PathNotAllowed);
+            }
+            projects
+                .get(&record.manifest.source.project_id)
+                .ok()
+                .map(|p| p.name.clone())
+        };
+        let run = CanonicalRun::load(&root)?;
+        if !run.is_single_us() {
+            return Err(ReviewError::UnsupportedTopology);
+        }
+        let src = &record.manifest.source;
+        let launcher = run.launcher();
+        if !same_path(&launcher.repository, &src.repository) {
+            return Err(ReviewError::AttachMismatch("repository differs".into()));
+        }
+        // The harness names the project; the manifest carries its id. Bind them
+        // through the registry: the launcher's project name must be the name of
+        // the flow's project.
+        if project_name.as_deref() != Some(launcher.project.as_str()) {
+            return Err(ReviewError::AttachMismatch("project differs".into()));
+        }
+        if launcher.base_branch != src.base_branch {
+            return Err(ReviewError::AttachMismatch("base branch differs".into()));
+        }
+        if let (Some(run_base), Some(src_base)) =
+            (run.state().git_base_sha(), src.base_sha.as_deref())
+        {
+            if run_base != src_base {
+                return Err(ReviewError::AttachMismatch("base commit differs".into()));
+            }
+        }
+        let frozen = run.frozen_requirements_hash()?;
+        if frozen != src.spec_sha256 {
+            return Err(ReviewError::AttachMismatch(
+                "frozen requirements content does not match the launch-pinned source".into(),
+            ));
+        }
+        // Pin the canonical run id, so a later read can tell this run from one
+        // that reused the directory after archival.
+        let canonical_run_id = run
+            .run_id()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| ReviewError::AttachMismatch("canonical run has no run id".into()))?
+            .to_string();
+        // Validate the candidate fully BEFORE any durable effect: reading the
+        // cycle fails on a missing-but-inconsistent plan or unreadable evidence.
+        // So a refused candidate never replaces the attachment or drops a trace.
+        let repo = Path::new(&record.manifest.source.repository);
+        run.cycle_inputs(repo)?;
+
+        // Re-pointing a flow at a different canonical run is refused, not silently
+        // swapped. The store compares and inserts under one lock, so the decision
+        // and the write cannot be split by a concurrent bind: two concurrent
+        // binds to distinct runs can never both succeed and strand a conclusion
+        // on a changed attachment. Re-binding to the same run is idempotent;
+        // rebinding to another is a human recovery action.
+        let outcome = self
+            .inner
+            .reviews
+            .attach(Attachment {
+                app_run_id: app_run_id.to_string(),
+                run_directory: root.to_string_lossy().into_owned(),
+                canonical_run_id,
+                outline_document_id: run.authorized_target().to_string(),
+                attached_at_ms: now_ms(),
+            })
+            .map_err(persist_error)?;
+        if outcome == crate::review_store::AttachOutcome::Conflict {
+            return Err(ReviewError::AttachMismatch(
+                "the flow is already attached to a different canonical run".into(),
+            ));
+        }
+        self.flow_cycle(app_run_id)
+    }
+
+    /// Re-open an attached canonical run, revalidating on every read: the
+    /// directory must still be within the authorized root, still hold the pinned
+    /// run id, and still carry the pinned Outline document. A directory reused by
+    /// another run, moved out of scope, or re-pointed at another target is
+    /// refused rather than read as the attached run.
+    fn reopen_attached(&self, att: &Attachment) -> Result<CanonicalRun, ReviewError> {
+        {
+            let projects = self.inner.projects.lock().expect("projects mutex poisoned");
+            if !projects.path_in_scope(Path::new(&att.run_directory)) {
+                return Err(ReviewError::PathNotAllowed);
+            }
+        }
+        let run = CanonicalRun::load(Path::new(&att.run_directory))?;
+        if run.run_id() != Some(att.canonical_run_id.as_str()) {
+            return Err(ReviewError::AttachMismatch(
+                "the attached run directory no longer holds the pinned run".into(),
+            ));
+        }
+        if run.authorized_target() != att.outline_document_id {
+            return Err(ReviewError::AttachMismatch(
+                "the attached run no longer pins the authorized Outline document".into(),
+            ));
+        }
+        Ok(run)
+    }
+
+    /// Derive the single review cycle of a run from its attached canonical run
+    /// An unsupported topology or an unattached flow returns a view
+    /// that says so rather than an error, so the UI can guide the user.
+    pub fn flow_cycle(&self, app_run_id: &str) -> Result<ReviewCycleView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        let view = self.flow_run_view(&record);
+        let supported = Self::is_single_us(&record.manifest);
+        let attachment = self.inner.reviews.attachment(app_run_id);
+
+        let mut cycle_view = ReviewCycleView {
+            app_run_id: app_run_id.to_string(),
+            flow_id: view.flow_id.clone(),
+            attached: false,
+            run_directory: None,
+            review_mode: view.review_mode,
+            decomposition: view.decomposition,
+            supported,
+            concluded: false,
+            conclusion_ready: false,
+            phases: Vec::new(),
+            blocks: Vec::new(),
+            writeback: WritebackStateView {
+                enabled: false,
+                authorized_target: None,
+                outcome: "unknown".to_string(),
+                outline_revision: None,
+                published_document: None,
+            },
+        };
+
+        let (Some(att), true) = (attachment, supported) else {
+            return Ok(cycle_view);
+        };
+
+        let run = self.reopen_attached(&att)?;
+        let repo = Path::new(&record.manifest.source.repository);
+        let inputs = run.cycle_inputs(repo)?;
+        let cycle = ReviewCycle::from_inputs(inputs);
+        let conclusion = cycle.conclusion();
+        let (conclusion_ready, blocks) = match &conclusion {
+            Ok(_) => (true, Vec::new()),
+            Err(b) => (false, b.iter().map(|x| x.code().to_string()).collect()),
+        };
+
+        // The writeback result is correlated to the current approved audit, and
+        // that audit must be the exact approval the projection concludes on (same
+        // request), so a historical, unrelated, or different-request event can
+        // never read as this run's writeback.
+        let approved = current_approval(&run, repo, &cycle)?;
+        let (approved_commit, audit_event_id) = match &approved {
+            Some(a) => (Some(a.commit.as_str()), Some(a.verdict_event_id.as_str())),
+            None => (None, None),
+        };
+        let wb_result = run.writeback_result(approved_commit, audit_event_id)?;
+        let wb_outcome = classify_writeback(run.writeback_policy(), &wb_result);
+        let wb_event = run.correlated_writeback_event(audit_event_id);
+        let (outline_revision, published_document) = match &wb_outcome {
+            WritebackOutcome::Verified { revision, document } => (*revision, document.clone()),
+            _ => (None, None),
+        };
+
+        // Concluded only when a stored trace matches this run's identity, current
+        // chain, approved commit and the exact validated writeback event: a trace
+        // from a superseded chain or a changed writeback never shows here.
+        let concluded = conclusion.as_ref().is_ok_and(|c| {
+            self.inner
+                .reviews
+                .conclusion(app_run_id)
+                .is_some_and(|t| trace_matches(&t, c, &att, &wb_outcome, wb_event.as_deref()))
+        });
+
+        cycle_view.attached = true;
+        cycle_view.run_directory = Some(att.run_directory.clone());
+        cycle_view.concluded = concluded;
+        cycle_view.conclusion_ready = conclusion_ready;
+        cycle_view.blocks = blocks;
+        cycle_view.phases = build_phase_views(&cycle, &wb_outcome);
+        cycle_view.writeback = WritebackStateView {
+            enabled: run.launcher().outline_auto_writeback,
+            authorized_target: Some(run.authorized_target().to_string()),
+            outcome: wb_outcome.code().to_string(),
+            outline_revision,
+            published_document,
+        };
+        Ok(cycle_view)
+    }
+
+    /// Conclude a run by verifying the canonical writeback result and recording
+    /// a local trace. The daemon never publishes to Outline: the harness
+    /// is the sole executor. A required-but-absent writeback is pending and is
+    /// not concluded.
+    pub fn conclude_flow(
+        &self,
+        app_run_id: &str,
+        target: &str,
+    ) -> Result<ConcludeOutcome, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        if !Self::is_single_us(&record.manifest) {
+            return Err(ReviewError::UnsupportedTopology);
+        }
+        let att = self
+            .inner
+            .reviews
+            .attachment(app_run_id)
+            .ok_or(ReviewError::NotAttached)?;
+        let run = self.reopen_attached(&att)?;
+        let repo = Path::new(&record.manifest.source.repository);
+        let inputs = run.cycle_inputs(repo)?;
+        let cycle = ReviewCycle::from_inputs(inputs);
+        let conclusion = cycle.conclusion().map_err(ReviewError::CannotConclude)?;
+
+        let authorized = run.authorized_target().to_string();
+        if target != authorized {
+            return Err(ReviewError::WritebackUnauthorized);
+        }
+        let policy = run.writeback_policy();
+        // Correlate the writeback result to the exact approved audit and commit,
+        // and only to the approval the projection concludes on (same request); an
+        // absent, historical, or different-request event never confirms.
+        let approved = current_approval(&run, repo, &cycle)?;
+        let (approved_commit, audit_event_id) = match &approved {
+            Some(a) => (Some(a.commit.as_str()), Some(a.verdict_event_id.as_str())),
+            None => (None, None),
+        };
+        let wb_result = run.writeback_result(approved_commit, audit_event_id)?;
+        let wb_event = run.correlated_writeback_event(audit_event_id);
+        let (outcome, writeback_str) = match classify_writeback(policy, &wb_result) {
+            WritebackOutcome::Verified { revision, document } => (
+                TraceOutcome::Verified {
+                    outline_revision: revision,
+                    published_document: document,
+                },
+                "verified",
+            ),
+            WritebackOutcome::Skipped => (TraceOutcome::Skipped, "skipped"),
+            WritebackOutcome::Pending => return Err(ReviewError::WritebackPending),
+            // A canonical result that targeted another document is a D2 violation:
+            // refuse it as unauthorized rather than report a plain failure.
+            WritebackOutcome::WrongTarget => return Err(ReviewError::WritebackUnauthorized),
+            WritebackOutcome::Failed | WritebackOutcome::Unknown => {
+                return Err(ReviewError::WritebackFailed)
+            }
+        };
+
+        self.inner
+            .reviews
+            .put_conclusion(ConclusionRecord {
+                app_run_id: app_run_id.to_string(),
+                run_directory: att.run_directory.clone(),
+                canonical_run_id: att.canonical_run_id.clone(),
+                approved_commit: conclusion.approved_commit.clone(),
+                approval_report_ref: conclusion.approval_report_ref.clone(),
+                approval_report_sha256: conclusion.approval_report_sha256.clone(),
+                requirements_sha256: conclusion.chain.requirements_sha256.clone(),
+                plan_revision: conclusion.chain.plan_revision,
+                plan_sha256: conclusion.chain.plan_sha256.clone(),
+                outline_target: authorized,
+                writeback_event_id: wb_event,
+                outcome,
+                concluded_at_ms: now_ms(),
+            })
+            .map_err(persist_error)?;
+
+        // Re-read the trace to confirm it persisted before reporting a
+        // conclusion.
+        let stored = self.inner.reviews.conclusion(app_run_id).ok_or_else(|| {
+            ReviewError::Persist(io::Error::other("conclusion trace did not persist"))
+        })?;
+
+        Ok(ConcludeOutcome {
+            concluded: true,
+            approved_commit: Some(stored.approved_commit),
+            writeback: writeback_str.to_string(),
+            blocks: Vec::new(),
+            refusal: None,
+        })
     }
 
     /// At startup, mark aborted any pending manifest whose committing event is
@@ -1626,6 +1956,7 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let hosts = HostsStore::open(&config.data_dir)?;
     let exec_sessions = SessionsStore::open(&config.data_dir)?;
     let flows = FlowStore::open(&config.data_dir)?;
+    let reviews = ReviewStore::open(&config.data_dir)?;
     let app = AppState::build_full(
         engine,
         Arc::new(opened.log),
@@ -1638,9 +1969,251 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         exec_sessions,
         Arc::new(SocketHerdrControl::from_env()),
         flows,
+        reviews,
     );
     app.reconcile_launches();
     Ok(app)
+}
+
+/// Why a review-cycle operation failed. The API layer maps each to a status.
+#[derive(Debug)]
+pub enum ReviewError {
+    /// No committed flow has the requested id.
+    UnknownRun,
+    /// The flow is not bound to a canonical run yet.
+    NotAttached,
+    /// The flow or the canonical run is not single/us.
+    UnsupportedTopology,
+    /// The canonical run does not match the flow it would attach to.
+    AttachMismatch(String),
+    /// The run directory is outside the authorized host root.
+    PathNotAllowed,
+    /// A canonical artifact is missing or malformed.
+    Canonical(String),
+    /// The conclusion guard is not satisfied.
+    CannotConclude(Vec<ConclusionBlock>),
+    /// The named target is not the run's authorized writeback target.
+    WritebackUnauthorized,
+    /// A required writeback has not produced a verified result yet.
+    WritebackPending,
+    /// The canonical writeback result is a failure or inconsistent.
+    WritebackFailed,
+    /// The conclusion trace could not be persisted.
+    Persist(io::Error),
+}
+
+impl From<CanonicalError> for ReviewError {
+    fn from(e: CanonicalError) -> Self {
+        match e {
+            CanonicalError::Io(io) => ReviewError::Canonical(io.to_string()),
+            CanonicalError::Malformed(m) => ReviewError::Canonical(m),
+        }
+    }
+}
+
+fn persist_error(e: crate::review_store::StoreError) -> ReviewError {
+    match e {
+        crate::review_store::StoreError::Io(io) => ReviewError::Persist(io),
+    }
+}
+
+/// Whether a stored conclusion trace is the one for this run's current chain,
+/// approved commit, attached directory, authorized target, backing report and
+/// writeback outcome. Binding the display to the exact result and report keeps
+/// `flow_cycle` from showing a run as concluded after its writeback proof is
+/// invalidated, or a trace left by a superseded chain that shares the flow id.
+fn trace_matches(
+    trace: &ConclusionRecord,
+    conclusion: &a2a_core::review_cycle::Conclusion,
+    att: &Attachment,
+    wb: &WritebackOutcome,
+    wb_event: Option<&str>,
+) -> bool {
+    trace.approved_commit == conclusion.approved_commit
+        && trace.requirements_sha256 == conclusion.chain.requirements_sha256
+        && trace.plan_revision == conclusion.chain.plan_revision
+        && trace.plan_sha256 == conclusion.chain.plan_sha256
+        && trace.approval_report_sha256 == conclusion.approval_report_sha256
+        && trace.run_directory == att.run_directory
+        && trace.canonical_run_id == att.canonical_run_id
+        && trace.outline_target == att.outline_document_id
+        // The trace binds to the exact validated writeback source event: if the
+        // current correlated writeback event differs (a changed or absent
+        // publication), the recorded conclusion no longer holds.
+        && trace.writeback_event_id.as_deref() == wb_event
+        && outcome_matches(&trace.outcome, wb)
+}
+
+/// Whether a recorded trace outcome still matches the current writeback outcome.
+/// If the canonical writeback result later changes (for example a verified
+/// result becomes pending again), the recorded conclusion no longer holds.
+fn outcome_matches(trace: &TraceOutcome, wb: &WritebackOutcome) -> bool {
+    match (trace, wb) {
+        (
+            TraceOutcome::Verified {
+                outline_revision,
+                published_document,
+            },
+            WritebackOutcome::Verified { revision, document },
+        ) => outline_revision == revision && published_document == document,
+        (TraceOutcome::Skipped, WritebackOutcome::Skipped) => true,
+        _ => false,
+    }
+}
+
+/// The current approved audit, but only when it is the exact approval the
+/// projection concludes on: its request is the one carrying the shown
+/// submission. Sharing this one decision between the displayed writeback and the
+/// conclusion keeps a timeline or writeback from attesting an approval the guard
+/// does not rattach to the current implementation (C013-05).
+fn current_approval(
+    run: &CanonicalRun,
+    repo: &Path,
+    cycle: &ReviewCycle,
+) -> Result<Option<crate::canonical_run::ApprovedAudit>, ReviewError> {
+    let approved = run.approved_audit(repo)?;
+    Ok(approved.filter(|a| cycle.current_approval_request() == Some(a.request_event_id.as_str())))
+}
+
+/// Whether two repository paths denote the same location, resolving symlinks
+/// when both exist, otherwise comparing the strings.
+fn same_path(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn phase_status_str(status: ReviewPhaseStatus) -> &'static str {
+    match status {
+        ReviewPhaseStatus::Pending => "pending",
+        ReviewPhaseStatus::InProgress => "in_progress",
+        ReviewPhaseStatus::ChangesRequested => "changes_requested",
+        ReviewPhaseStatus::Done => "done",
+        ReviewPhaseStatus::Stale => "stale",
+    }
+}
+
+/// Map the canonical writeback outcome to a phase status for the timeline.
+fn writeback_phase_status(outcome: &WritebackOutcome) -> &'static str {
+    match outcome {
+        WritebackOutcome::Verified { .. } | WritebackOutcome::Skipped => "done",
+        WritebackOutcome::Pending => "pending",
+        WritebackOutcome::Failed | WritebackOutcome::WrongTarget | WritebackOutcome::Unknown => {
+            "changes_requested"
+        }
+    }
+}
+
+/// `Some(s)` when `s` is non-empty, else `None`, so an absent proof field is
+/// omitted from the view rather than shown as an empty string.
+fn non_empty(s: &str) -> Option<String> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// Build the per-phase timeline, with the evidence read from the canonical run.
+fn build_phase_views(cycle: &ReviewCycle, wb: &WritebackOutcome) -> Vec<ReviewPhaseView> {
+    let inputs = cycle.inputs();
+    Phase::ORDER
+        .iter()
+        .map(|&phase| {
+            let status = if phase == Phase::Writeback {
+                writeback_phase_status(wb).to_string()
+            } else {
+                phase_status_str(cycle.phase_status(phase)).to_string()
+            };
+            let mut evidence = Vec::new();
+            match phase {
+                // Plan phase: the submitted plan artifact and its digest.
+                Phase::Plan => {
+                    if let Some(p) = &inputs.plan {
+                        evidence.push(EvidenceView {
+                            phase: phase_name(phase).to_string(),
+                            kind: "plan".to_string(),
+                            iteration: Some(p.chain.plan_revision),
+                            commit: None,
+                            approved: None,
+                            auditor: None,
+                            request_event_id: None,
+                            report_ref: Some(p.report_ref.clone()),
+                            report_sha256: Some(p.report_sha256.clone()),
+                            stale: false,
+                        });
+                    }
+                }
+                // Review phase: the independent plan-review verdict.
+                Phase::Review => {
+                    if let Some(r) = &inputs.review {
+                        evidence.push(EvidenceView {
+                            phase: phase_name(phase).to_string(),
+                            kind: "plan_review".to_string(),
+                            iteration: None,
+                            commit: None,
+                            approved: Some(r.approved),
+                            auditor: Some(r.auditor.clone()),
+                            request_event_id: None,
+                            report_ref: Some(r.report_ref.clone()),
+                            report_sha256: Some(r.report_sha256.clone()),
+                            stale: cycle.phase_status(Phase::Review) == ReviewPhaseStatus::Stale,
+                        });
+                    }
+                }
+                Phase::Implementation => {
+                    if let Some(i) = &inputs.implementation {
+                        evidence.push(EvidenceView {
+                            phase: phase_name(phase).to_string(),
+                            kind: "implementation".to_string(),
+                            iteration: Some(i.iteration),
+                            commit: Some(i.commit.clone()),
+                            approved: None,
+                            auditor: None,
+                            request_event_id: non_empty(&i.request_event_id),
+                            report_ref: non_empty(&i.report_ref),
+                            report_sha256: non_empty(&i.report_sha256),
+                            stale: cycle.phase_status(Phase::Implementation)
+                                == ReviewPhaseStatus::Stale,
+                        });
+                    }
+                }
+                Phase::Audit => {
+                    if let Some(a) = &inputs.audit {
+                        evidence.push(EvidenceView {
+                            phase: phase_name(phase).to_string(),
+                            kind: "code_review".to_string(),
+                            iteration: Some(a.iteration),
+                            commit: Some(a.commit.clone()),
+                            approved: Some(a.approved),
+                            auditor: Some(a.auditor.clone()),
+                            request_event_id: None,
+                            report_ref: Some(a.report_ref.clone()),
+                            report_sha256: Some(a.report_sha256.clone()),
+                            stale: cycle.phase_status(Phase::Audit) == ReviewPhaseStatus::Stale,
+                        });
+                    }
+                }
+                Phase::Writeback => {}
+            }
+            ReviewPhaseView {
+                phase: phase_name(phase).to_string(),
+                status,
+                evidence,
+            }
+        })
+        .collect()
+}
+
+fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Plan => "plan",
+        Phase::Review => "review",
+        Phase::Implementation => "implementation",
+        Phase::Audit => "audit",
+        Phase::Writeback => "writeback",
+    }
 }
 
 /// Seeding helpers for a fully valid New Flow launch, shared by this crate's
@@ -1916,6 +2489,7 @@ pub mod test_support {
             .unwrap();
 
         let flows = FlowStore::open(&dir.join("flows")).unwrap();
+        let reviews = ReviewStore::open(dir).unwrap();
         let app = AppState::build_full(
             engine,
             make_store(opened.log),
@@ -1928,6 +2502,7 @@ pub mod test_support {
             SessionsStore::in_memory(),
             Arc::new(OfflineHerdr),
             flows,
+            reviews,
         );
         app.reconcile_launches();
 
@@ -1957,6 +2532,1016 @@ pub mod test_support {
         init_repo(&repo);
         std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
         build_over(&dir, &repo)
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::test_support::seeded;
+    use super::*;
+    use crate::client;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use a2a_core::skills::content_hash;
+
+    const RUN_ID: &str = "canon-run-013";
+    const IMPL: &str = "impl-agent";
+    const DOC: &str = "doc-013";
+    const PLAN_BODY: &str = "# Plan\n\nApproved plan r5.\n";
+
+    /// How the fixture's canonical run should present its writeback. In the real
+    /// harness the `OUTLINE_UPDATED`/`OUTLINE_WRITEBACK_SKIPPED` event is bare and
+    /// correlates to the accepted audit by `in_reply_to`; the §12 proof (document,
+    /// revision, read-back) lives in completion.md.
+    enum WbEvent {
+        None,
+        Updated,
+        Skipped,
+    }
+
+    /// Options for the canonical-run fixture. Defaults describe a complete,
+    /// concludable single/us run with full request and verdict envelopes, audit
+    /// reports whose embedded envelopes back the verdicts, and a verified
+    /// writeback correlated to the approved audit.
+    struct Fixture {
+        run_id: String,
+        status: String,
+        review_mode: String,
+        decomposition: String,
+        auditor: String,
+        code_approver: String,
+        plan_approved: bool,
+        include_code_approved: bool,
+        commit_rev: String,
+        requirements_body: String,
+        plan_body: String,
+        writeback_enabled: bool,
+        writeback: WbEvent,
+        /// The Outline document the run froze its source from (the authorized
+        /// target). A different id models a writeback to an unauthorized target.
+        requirements_doc: String,
+        /// Whether the structured writeback result reports a verified publication.
+        writeback_verified: bool,
+        /// Whether the structured `outline_writeback` result is present at all (an
+        /// update event without it is an incomplete, pending proof).
+        include_writeback_struct: bool,
+        /// How the structured result handled the pinned source: "UPDATED" (the
+        /// source itself is the published document) or "SOURCE_UNCHANGED" (a
+        /// managed child is published instead).
+        source_action: String,
+        /// The managed child document the harness published, when the source is
+        /// preserved. The fixture writes a matching `outline-progress.json`.
+        progress_doc: Option<String>,
+        /// The parent the child's receipt names. Defaults to the pinned source; a
+        /// different value models a child published under another document's tree.
+        receipt_parent: String,
+        /// Whether the receipt carries its run id and user story. When false, the
+        /// receipt cannot prove it belongs to this run and US (an incomplete
+        /// proof), which must stay pending.
+        receipt_identity: bool,
+        /// The document id the receipt names. Defaults to the published child; a
+        /// different value models a receipt relative to another document, which
+        /// does not describe this publication.
+        receipt_document: Option<String>,
+    }
+
+    impl Fixture {
+        fn complete(repo: &Path, spec_body: &str) -> Self {
+            // Pin impl and audit to the repository's real HEAD commit.
+            Self {
+                run_id: RUN_ID.into(),
+                status: "CODE_APPROVED".into(),
+                review_mode: "single".into(),
+                decomposition: "us".into(),
+                auditor: "aud-agent".into(),
+                code_approver: "aud-agent".into(),
+                plan_approved: true,
+                include_code_approved: true,
+                commit_rev: head_sha(repo),
+                requirements_body: spec_body.to_string(),
+                plan_body: PLAN_BODY.into(),
+                writeback_enabled: true,
+                writeback: WbEvent::Updated,
+                requirements_doc: DOC.into(),
+                writeback_verified: true,
+                include_writeback_struct: true,
+                source_action: "UPDATED".into(),
+                progress_doc: None,
+                receipt_parent: DOC.into(),
+                receipt_identity: true,
+                receipt_document: None,
+            }
+        }
+
+        fn write(&self, dir: &Path, repo: &Path) -> PathBuf {
+            std::fs::create_dir_all(dir.join("audits")).unwrap();
+            std::fs::write(dir.join("requirements.md"), &self.requirements_body).unwrap();
+            std::fs::write(dir.join("plan.md"), &self.plan_body).unwrap();
+            // The implementation submission report the code-review request cites.
+            std::fs::write(
+                dir.join("implementation.md"),
+                "# Implementation\n\nSubmission.\n",
+            )
+            .unwrap();
+            let req_sha = content_hash(&self.requirements_body);
+            let plan_sha = content_hash(&self.plan_body);
+            let impl_sha = content_hash("# Implementation\n\nSubmission.\n");
+
+            let launcher = serde_json::json!({
+                "run_id": self.run_id,
+                "user_story": "A2A-US-013",
+                "project": "Demo",
+                "repository": repo.to_string_lossy(),
+                "base_branch": "main",
+                "outline": { "document_id": DOC },
+                "agents": { "implementer": IMPL, "auditor": self.auditor },
+                "review_mode": self.review_mode,
+                "decomposition": self.decomposition,
+                "outline_auto_writeback": self.writeback_enabled,
+            });
+            std::fs::write(
+                dir.join("launcher.json"),
+                serde_json::to_vec_pretty(&launcher).unwrap(),
+            )
+            .unwrap();
+
+            // Both verdict ids are processed by the implementer.
+            let mut processed = vec!["evt-plan"];
+            if self.include_code_approved {
+                processed.push("evt-code");
+            }
+            // The structured writeback result the harness records (§12), present
+            // only for a verified/attempted update with the structure written.
+            let outline_writeback =
+                if matches!(self.writeback, WbEvent::Updated) && self.include_writeback_struct {
+                    serde_json::json!({
+                        "action": "UPDATED",
+                        "verified": self.writeback_verified,
+                        "requirements_action": self.source_action,
+                        "requirements_revision": 8,
+                        "progress_document_id": self.progress_doc,
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
+            // The receipt for a published managed child (outline-progress.json).
+            if let Some(child) = &self.progress_doc {
+                let mut receipt = serde_json::json!({
+                    "schema_version": 1,
+                    "parent_id": self.receipt_parent,
+                    "status": "PUBLISHED",
+                    "document_id": self.receipt_document.as_deref().unwrap_or(child),
+                    "revision": serde_json::Value::Null,
+                });
+                if self.receipt_identity {
+                    receipt["user_story"] = serde_json::json!("A2A-US-013");
+                    receipt["run_id"] = serde_json::json!(self.run_id);
+                }
+                std::fs::write(
+                    dir.join("outline-progress.json"),
+                    serde_json::to_vec_pretty(&receipt).unwrap(),
+                )
+                .unwrap();
+            }
+            let state = serde_json::json!({
+                "status": self.status,
+                "requirements": {
+                    "sha256": req_sha,
+                    "snapshot": "requirements.md",
+                    "document_id": self.requirements_doc,
+                },
+                "git": { "base_sha": self.commit_rev, "submitted_sha": self.commit_rev },
+                "plan": {
+                    "revision": 5,
+                    "sha256": plan_sha,
+                    "approved_sha256": if self.plan_approved { Some(plan_sha.clone()) } else { None },
+                },
+                "code": {
+                    "iteration": 1,
+                    "approved_commit": if self.include_code_approved { Some(self.commit_rev.clone()) } else { None },
+                },
+                "processed_event_ids": processed,
+                "outline_writeback": outline_writeback,
+            });
+            std::fs::write(
+                dir.join("state.json"),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            )
+            .unwrap();
+
+            // The implementer's plan-review request and the auditor's reply.
+            let mut events = vec![
+                serde_json::json!({
+                    "event_id": "evt-plan-req", "type": "PLAN_REVIEW_REQUEST",
+                    "run_id": self.run_id.as_str(), "from": IMPL, "to": self.auditor,
+                    "user_story": "A2A-US-013", "base_sha": self.commit_rev,
+                    "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
+                }),
+                serde_json::json!({
+                    "event_id": "evt-plan", "type": "PLAN_APPROVED",
+                    "run_id": self.run_id.as_str(), "from": self.auditor, "to": IMPL,
+                    "in_reply_to": "evt-plan-req",
+                    "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
+                    "artifact": "audits/plan-r5.md",
+                }),
+            ];
+            self.write_report(ReportSpec {
+                rel: "audits/plan-r5.md",
+                event_id: "evt-plan",
+                kind: "PLAN_APPROVED",
+                reply: "evt-plan-req",
+                from: &self.auditor,
+                req_sha: &req_sha,
+                plan_sha: &plan_sha,
+                code_commit: None,
+                dir,
+            });
+
+            // The implementer's code-review request and the auditor's verdict.
+            if self.include_code_approved {
+                events.push(serde_json::json!({
+                    "event_id": "evt-code-req", "type": "CODE_REVIEW_REQUEST",
+                    "run_id": self.run_id.as_str(), "from": IMPL, "to": self.auditor,
+                    "user_story": "A2A-US-013", "base_sha": self.commit_rev,
+                    "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
+                    "iteration": 1, "commit_sha": self.commit_rev, "artifact": "implementation.md",
+                    "artifact_sha256": impl_sha,
+                }));
+                events.push(serde_json::json!({
+                    "event_id": "evt-code", "type": "CODE_APPROVED",
+                    "run_id": self.run_id.as_str(), "from": self.code_approver, "to": IMPL,
+                    "in_reply_to": "evt-code-req",
+                    "requirements_sha256": req_sha, "plan_revision": 5, "plan_sha256": plan_sha,
+                    "iteration": 1, "commit_sha": self.commit_rev, "artifact": "audits/code-i1.md",
+                }));
+                self.write_report(ReportSpec {
+                    rel: "audits/code-i1.md",
+                    event_id: "evt-code",
+                    kind: "CODE_APPROVED",
+                    reply: "evt-code-req",
+                    from: &self.code_approver,
+                    req_sha: &req_sha,
+                    plan_sha: &plan_sha,
+                    code_commit: Some(&self.commit_rev),
+                    dir,
+                });
+            }
+
+            // The writeback event is bare and correlates to the accepted audit by
+            // in_reply_to; the structured result lives in state.json (§12).
+            match &self.writeback {
+                WbEvent::Updated => events.push(serde_json::json!({
+                    "event_id": "evt-wb", "type": "OUTLINE_UPDATED",
+                    "run_id": self.run_id.as_str(), "from": IMPL,
+                    "in_reply_to": "evt-code", "internal": true,
+                })),
+                WbEvent::Skipped => events.push(serde_json::json!({
+                    "event_id": "evt-wb", "type": "OUTLINE_WRITEBACK_SKIPPED",
+                    "run_id": self.run_id.as_str(), "from": IMPL,
+                    "in_reply_to": "evt-code", "internal": true,
+                })),
+                WbEvent::None => {}
+            }
+            let mut jsonl = String::new();
+            for e in events {
+                jsonl.push_str(&serde_json::to_string(&e).unwrap());
+                jsonl.push('\n');
+            }
+            std::fs::write(dir.join("events.jsonl"), jsonl).unwrap();
+            dir.to_path_buf()
+        }
+
+        /// Write an immutable report whose last line is the verdict envelope,
+        /// carrying every decision field (digests, plan revision, and for a code
+        /// verdict the iteration and commit) so the reader can tie the report
+        /// bytes to the exact submission, not merely to the verdict id.
+        fn write_report(&self, spec: ReportSpec) {
+            let mut envelope = serde_json::json!({
+                "event_id": spec.event_id, "type": spec.kind,
+                "run_id": self.run_id.as_str(), "user_story": "A2A-US-013",
+                "from": spec.from, "to": IMPL, "in_reply_to": spec.reply,
+                "base_sha": self.commit_rev,
+                "requirements_sha256": spec.req_sha, "plan_revision": 5,
+                "plan_sha256": spec.plan_sha, "artifact": spec.rel,
+            });
+            if let Some(commit) = spec.code_commit {
+                envelope["iteration"] = serde_json::json!(1);
+                envelope["commit_sha"] = serde_json::json!(commit);
+            }
+            let body = format!(
+                "# Independent review\n\nVerdict {}.\n\n{}\n",
+                spec.kind,
+                serde_json::to_string(&envelope).unwrap()
+            );
+            std::fs::write(spec.dir.join(spec.rel), body).unwrap();
+        }
+    }
+
+    /// The fields of one immutable report the fixture writes.
+    struct ReportSpec<'a> {
+        rel: &'a str,
+        event_id: &'a str,
+        kind: &'a str,
+        reply: &'a str,
+        from: &'a str,
+        req_sha: &'a str,
+        plan_sha: &'a str,
+        code_commit: Option<&'a str>,
+        dir: &'a Path,
+    }
+
+    fn head_sha(repo: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .expect("git rev-parse");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Seed a daemon, launch a committed single/us flow, and return the run id,
+    /// the resolved spec body (whose content hash the launch pinned), the
+    /// workspace base directory and the repository.
+    async fn launched() -> (AppState, String, String, PathBuf, PathBuf) {
+        let s = seeded();
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let outcome = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap();
+        let run_id = outcome.run.expect("launched").run_id;
+        let base = s.dir.parent().unwrap().to_path_buf();
+        // The frozen snapshot must reproduce the launch-pinned spec_sha256,
+        // which hashes the resolved body, not the raw file.
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        assert_eq!(
+            a2a_core::skills::content_hash(&body),
+            dry.resolved_source.spec_sha256
+        );
+        (s.app, run_id, body, base, s.repo.clone())
+    }
+
+    fn canon_dir(base: &Path) -> PathBuf {
+        let dir = base.join(format!("canon-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn attach_binds_by_content_and_cycle_is_traceable() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+
+        let view = app
+            .attach_run(&run_id, &dir.to_string_lossy())
+            .expect("attach");
+        assert!(view.attached && view.supported);
+        assert!(view.conclusion_ready, "blocks: {:?}", view.blocks);
+        assert_eq!(view.phases.len(), 5);
+        assert_eq!(view.writeback.outcome, "verified");
+
+        // Each phase carries its own canonical proof (C013-05).
+        let phase = |name: &str| {
+            view.phases
+                .iter()
+                .find(|p| p.phase == name)
+                .unwrap()
+                .clone()
+        };
+        let plan = phase("plan");
+        assert_eq!(plan.status, "done");
+        assert_eq!(plan.evidence[0].report_ref.as_deref(), Some("plan.md"));
+        let review = phase("review");
+        assert_eq!(review.status, "done");
+        assert_eq!(review.evidence[0].auditor.as_deref(), Some("aud-agent"));
+        assert_eq!(
+            review.evidence[0].report_ref.as_deref(),
+            Some("audits/plan-r5.md")
+        );
+        let implementation = phase("implementation");
+        assert_eq!(implementation.status, "done");
+        assert!(implementation.evidence[0].commit.is_some());
+        let audit = phase("audit");
+        assert_eq!(audit.status, "done");
+        assert_eq!(audit.evidence[0].approved, Some(true));
+        assert_eq!(
+            audit.evidence[0].report_ref.as_deref(),
+            Some("audits/code-i1.md")
+        );
+        assert!(!audit.evidence[0]
+            .report_sha256
+            .as_deref()
+            .unwrap()
+            .is_empty());
+
+        // The nominal journey concludes through the same entry point, verified.
+        let outcome = app.conclude_flow(&run_id, DOC).expect("concluded");
+        assert!(outcome.concluded);
+        assert_eq!(outcome.writeback, "verified");
+        assert!(app.flow_cycle(&run_id).unwrap().concluded);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn attach_refuses_mismatched_content() {
+        let (app, run_id, _body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        let fx = Fixture::complete(&repo, "different spec body\n");
+        fx.write(&dir, &repo);
+        let err = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap_err();
+        assert!(matches!(err, ReviewError::AttachMismatch(_)), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn attach_refuses_a_directory_outside_the_authorized_root() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let outside = std::env::temp_dir().join(format!("a2a-outside-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        Fixture::complete(&repo, &body).write(&outside, &repo);
+        let err = app
+            .attach_run(&run_id, &outside.to_string_lossy())
+            .unwrap_err();
+        assert!(matches!(err, ReviewError::PathNotAllowed), "{err:?}");
+        std::fs::remove_dir_all(&outside).ok();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_multi_canonical_run_is_unsupported() {
+        let (app, run_id, body, base, repo) = launched().await;
+        for mode in ["multi", "us-tickets"] {
+            let dir = canon_dir(&base);
+            let mut fx = Fixture::complete(&repo, &body);
+            if mode == "multi" {
+                fx.review_mode = "multi".into();
+            } else {
+                fx.decomposition = "tickets".into();
+            }
+            fx.write(&dir, &repo);
+            let err = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap_err();
+            assert!(matches!(err, ReviewError::UnsupportedTopology), "{err:?}");
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn conclude_blocks_without_an_independent_approval() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.include_code_approved = false;
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        match err {
+            ReviewError::CannotConclude(blocks) => {
+                assert!(blocks.contains(&ConclusionBlock::NoIndependentApproval));
+            }
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_verdict_from_a_non_auditor_is_not_independent() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.code_approver = "impl-agent".into(); // not the assigned auditor
+        fx.write(&dir, &repo);
+        let view = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert!(!view.conclusion_ready);
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::CannotConclude(_)), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn conclude_refuses_an_unauthorized_target() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let err = app.conclude_flow(&run_id, "some-other-doc").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackUnauthorized), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_required_writeback_not_yet_done_is_pending() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.writeback_enabled = true;
+        fx.writeback = WbEvent::None;
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn conclude_is_verified_and_the_trace_persists() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let outcome = app.conclude_flow(&run_id, "doc-013").expect("concluded");
+        assert!(outcome.concluded);
+        assert_eq!(outcome.writeback, "verified");
+        // The trace is persisted and re-read as part of the cycle view.
+        let view = app.flow_cycle(&run_id).unwrap();
+        assert!(view.concluded);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_disabled_policy_concludes_as_not_applicable() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.writeback_enabled = false;
+        fx.writeback = WbEvent::Skipped;
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let outcome = app.conclude_flow(&run_id, "doc-013").expect("concluded");
+        assert!(outcome.concluded);
+        assert_eq!(outcome.writeback, "skipped");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_report_reference_that_escapes_audits_is_refused() {
+        let (app, run_id, body, base, repo) = launched().await;
+        // Plant a sensitive file beside the run, then point the verdict's report
+        // outside audits/ at it. Reading the cycle must refuse, not read it.
+        std::fs::write(base.join("secret.md"), "secret\n").unwrap();
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        std::fs::write(
+            dir.join("events.jsonl"),
+            journal.replace("audits/code-i1.md", "../secret.md"),
+        )
+        .unwrap();
+        let err = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap_err();
+        assert!(matches!(err, ReviewError::Canonical(_)), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn reattaching_to_a_different_run_is_refused() {
+        let (app, run_id, body, base, repo) = launched().await;
+        // Attach and conclude against the first canonical run.
+        let dir_a = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir_a, &repo);
+        app.attach_run(&run_id, &dir_a.to_string_lossy()).unwrap();
+        app.conclude_flow(&run_id, "doc-013").expect("concluded");
+        assert!(app.flow_cycle(&run_id).unwrap().concluded);
+
+        // Re-pointing the same flow at a different canonical run is refused:
+        // rebinding is a human recovery action, not a silent two-step swap that
+        // could drop a trace without writing the new attachment. The original
+        // attachment and its conclusion survive unchanged.
+        let dir_b = canon_dir(&base);
+        fixture_other_run(&repo, &body).write(&dir_b, &repo);
+        let err = app
+            .attach_run(&run_id, &dir_b.to_string_lossy())
+            .unwrap_err();
+        assert!(matches!(err, ReviewError::AttachMismatch(_)), "{err:?}");
+        let view = app.flow_cycle(&run_id).unwrap();
+        assert_eq!(
+            view.run_directory.as_deref(),
+            Some(dir_a.to_string_lossy().as_ref())
+        );
+        assert!(view.concluded, "the original conclusion must remain");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn fixture_other_run(repo: &Path, body: &str) -> Fixture {
+        let mut fx = Fixture::complete(repo, body);
+        fx.run_id = "canon-run-014".into();
+        fx.plan_body = "# Plan\n\nA different plan.\n".into();
+        fx
+    }
+
+    #[tokio::test]
+    async fn a_writeback_to_another_document_is_refused_as_unauthorized() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The run's frozen source document is not the authorized target, so the
+        // writeback concerns another document and is refused (D2).
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.requirements_doc = "11111111-1111-1111-1111-111111111111".into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        // The cycle shows the target violation, and concluding on the authorized
+        // target is refused with 403, not left pending (DD3).
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "wrong_target"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackUnauthorized), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_preserved_source_with_a_published_child_concludes_on_the_child() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The real US-012 shape: the pinned source is preserved (SOURCE_UNCHANGED)
+        // and a managed child is published, its receipt tying it to the pinned
+        // parent, this run and this user story. The outcome carries the child.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("22222222-2222-2222-2222-222222222222".into());
+        fx.receipt_parent = DOC.into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let view = app.flow_cycle(&run_id).unwrap();
+        assert_eq!(view.writeback.outcome, "verified");
+        assert_eq!(
+            view.writeback.published_document.as_deref(),
+            Some("22222222-2222-2222-2222-222222222222"),
+        );
+        assert_eq!(view.writeback.authorized_target.as_deref(), Some(DOC));
+        let outcome = app.conclude_flow(&run_id, "doc-013").expect("concluded");
+        assert_eq!(outcome.writeback, "verified");
+        assert!(app.flow_cycle(&run_id).unwrap().concluded);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_child_published_under_another_parent_is_refused() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The source is the authorized one, but the published child's receipt names
+        // a different parent: the publication landed in another document's tree, a
+        // target violation refused at conclusion (D2), not a pending result.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("33333333-3333-3333-3333-333333333333".into());
+        fx.receipt_parent = "99999999-9999-9999-9999-999999999999".into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "wrong_target"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackUnauthorized), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_published_child_receipt_without_run_and_us_stays_pending() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The receipt names the child and the pinned parent and is PUBLISHED, but
+        // omits its run id and user story: it cannot prove it belongs to this run
+        // and US, so the publication stays pending, not verified.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("44444444-4444-4444-4444-444444444444".into());
+        fx.receipt_parent = DOC.into();
+        fx.receipt_identity = false;
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_correlated_receipt_without_a_parent_stays_pending_not_a_violation() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The receipt is correlated to this publication (child, run and US), is
+        // PUBLISHED, but records no parent. It states no destination, so the
+        // publication stays pending (409), not a target violation (403): 403 is
+        // reserved for a parent actually recorded and different.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("77777777-7777-7777-7777-777777777777".into());
+        fx.receipt_parent = String::new();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_receipt_for_another_document_does_not_trigger_a_target_violation() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // A receipt exists but describes a different document under a different
+        // parent: it says nothing about this publication's destination, so the
+        // child stays pending rather than falsely producing a target violation.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = Some("55555555-5555-5555-5555-555555555555".into());
+        fx.receipt_document = Some("66666666-6666-6666-6666-666666666666".into());
+        fx.receipt_parent = "99999999-9999-9999-9999-999999999999".into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_preserved_source_without_a_child_stays_pending() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // The source is preserved and no managed child was published: nothing was
+        // written, so the required writeback is pending, not verified.
+        let mut fx = Fixture::complete(&repo, &body);
+        fx.source_action = "SOURCE_UNCHANGED".into();
+        fx.progress_doc = None;
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            app.flow_cycle(&run_id).unwrap().writeback.outcome,
+            "pending"
+        );
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_writeback_tied_to_an_earlier_review_of_the_same_commit_is_excluded() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        // Re-point the publication at an earlier code verdict (same commit). Its
+        // in_reply_to contradicts the current audit, so it is not this run's
+        // writeback: the conclusion is pending, not verified on a stale result.
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        // The writeback's reply is the only `"in_reply_to":"evt-code"` (the code
+        // verdict replies to `evt-code-req`), so this re-points just the update.
+        std::fs::write(
+            dir.join("events.jsonl"),
+            journal.replace(
+                "\"in_reply_to\":\"evt-code\"",
+                "\"in_reply_to\":\"evt-code-earlier\"",
+            ),
+        )
+        .unwrap();
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::WritebackPending), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn the_last_applicable_writeback_wins_so_a_retry_succeeds() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        // An earlier skip for the current audit precedes the verified update (the
+        // run first mis-skipped, then performed the writeback). Among events
+        // correlated to the accepted audit the last one wins, so the conclusion
+        // is verified, not skipped.
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let skipped = serde_json::json!({
+            "event_id": "evt-wb-skip", "type": "OUTLINE_WRITEBACK_SKIPPED",
+            "run_id": RUN_ID, "from": IMPL, "in_reply_to": "evt-code", "internal": true,
+        });
+        let mut lines: Vec<String> = journal.lines().map(str::to_string).collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("OUTLINE_UPDATED"))
+            .expect("update line");
+        lines.insert(at, serde_json::to_string(&skipped).unwrap());
+        std::fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let outcome = app.conclude_flow(&run_id, "doc-013").expect("concluded");
+        assert_eq!(outcome.writeback, "verified");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_refused_reattach_keeps_the_existing_attachment_and_trace() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir_a = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir_a, &repo);
+        app.attach_run(&run_id, &dir_a.to_string_lossy()).unwrap();
+        app.conclude_flow(&run_id, "doc-013").expect("concluded");
+
+        // A re-attach to a run whose frozen content does not bind is refused
+        // before any durable effect, so the prior attachment and trace survive.
+        let dir_b = canon_dir(&base);
+        Fixture::complete(&repo, "a different spec body\n").write(&dir_b, &repo);
+        let err = app
+            .attach_run(&run_id, &dir_b.to_string_lossy())
+            .unwrap_err();
+        assert!(matches!(err, ReviewError::AttachMismatch(_)), "{err:?}");
+        let view = app.flow_cycle(&run_id).unwrap();
+        assert_eq!(
+            view.run_directory.as_deref(),
+            Some(dir_a.to_string_lossy().as_ref())
+        );
+        assert!(view.concluded, "the original conclusion must remain");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn a_run_is_not_concluded_after_its_writeback_result_changes() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        app.conclude_flow(&run_id, "doc-013").expect("concluded");
+        assert!(app.flow_cycle(&run_id).unwrap().concluded);
+
+        // The canonical writeback result later changes: the structured result
+        // loses its verification, so the update is no longer verified. The
+        // recorded trace no longer matches, so the run is no longer shown as
+        // concluded even though the trace still exists.
+        let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        let mut state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        state["outline_writeback"]["verified"] = serde_json::Value::Bool(false);
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let view = app.flow_cycle(&run_id).unwrap();
+        assert_eq!(view.writeback.outcome, "pending");
+        assert!(
+            !view.concluded,
+            "an invalidated writeback must drop the conclusion"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn an_unverified_submission_report_is_not_concludable() {
+        // The code-review request commits to a report digest, but the report's
+        // bytes differ (the request's artifact_sha256 is wrong). The submission
+        // is not verified, so the Implementation phase is in progress and the run
+        // cannot conclude, even though an approval exists.
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let real = content_hash("# Implementation\n\nSubmission.\n");
+        std::fs::write(
+            dir.join("events.jsonl"),
+            journal.replace(&real, &"0".repeat(64)),
+        )
+        .unwrap();
+        let view = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let impl_phase = view
+            .phases
+            .iter()
+            .find(|p| p.phase == "implementation")
+            .unwrap();
+        assert_eq!(impl_phase.status, "in_progress");
+        assert!(!view.conclusion_ready);
+        let err = app.conclude_flow(&run_id, "doc-013").unwrap_err();
+        assert!(matches!(err, ReviewError::CannotConclude(_)), "{err:?}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    async fn serve_app(app: AppState) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, crate::api::router(app))
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    // C013-05 / T6: the nominal journey runs through the production HTTP entry
+    // points with a canonical-run fixture in the real harness formats: launch
+    // (US-012), attach, read the derived cycle, and conclude, all over the same
+    // router and client the desktop uses, with no self-approval anywhere.
+    #[tokio::test]
+    async fn the_nominal_journey_runs_over_http_end_to_end() {
+        use crate::dto::{AttachRequest, ConcludeRequest};
+
+        let s = seeded();
+        let base_dir = s.dir.parent().unwrap().to_path_buf();
+        let (url, _server) = serve_app(s.app.clone()).await;
+        let client = reqwest::Client::new();
+
+        // Launch over HTTP: open a session, preflight, then launch with the
+        // preflight-resolved source, exactly as the desktop does.
+        let session = client::open_session(&client, &url).await.unwrap();
+        let req = s.request(BTreeMap::new(), None);
+        let pre = client::flow_preflight(&client, &url, &req).await.unwrap();
+        assert!(pre.ok, "preflight: {:?}", pre.failures);
+        let launch_req = s.request(BTreeMap::new(), Some(pre.resolved_source.clone()));
+        let outcome = client::flow_launch(&client, &url, &session.session_id, &launch_req)
+            .await
+            .unwrap();
+        let run_id = outcome.run.expect("launched").run_id;
+
+        // Write a canonical run whose frozen requirements bind to the launch.
+        let spec_body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let dir = canon_dir(&base_dir);
+        Fixture::complete(&s.repo, &spec_body).write(&dir, &s.repo);
+
+        // Attach, read the cycle and conclude over HTTP.
+        let attached = client::attach_run(
+            &client,
+            &url,
+            &run_id,
+            &AttachRequest {
+                run_directory: dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(attached.attached && attached.supported);
+        assert!(attached.conclusion_ready, "blocks: {:?}", attached.blocks);
+
+        let cycle = client::flow_cycle(&client, &url, &run_id).await.unwrap();
+        assert_eq!(cycle.phases.len(), 5);
+        assert_eq!(cycle.writeback.outcome, "verified");
+
+        let concluded = client::conclude_flow(
+            &client,
+            &url,
+            &run_id,
+            &ConcludeRequest {
+                target: DOC.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(concluded.concluded);
+        assert_eq!(concluded.writeback, "verified");
+        assert!(
+            client::flow_cycle(&client, &url, &run_id)
+                .await
+                .unwrap()
+                .concluded
+        );
+        std::fs::remove_dir_all(&base_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_run_before_its_first_plan_submission_shows_the_plan_pending() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        // Remove the plan artifact and its approval, as before the first plan
+        // submission: the Plan phase is pending, not an error, and the run is
+        // not concludable.
+        std::fs::remove_file(dir.join("plan.md")).unwrap();
+        let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+        let mut state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        state["plan"]["approved_sha256"] = serde_json::Value::Null;
+        state["git"]["submitted_sha"] = serde_json::Value::Null;
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let view = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let plan = view.phases.iter().find(|p| p.phase == "plan").unwrap();
+        assert_eq!(plan.status, "pending");
+        assert!(!view.conclusion_ready);
+        std::fs::remove_dir_all(&base).ok();
     }
 }
 

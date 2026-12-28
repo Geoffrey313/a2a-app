@@ -33,8 +33,9 @@ use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
 use a2a_daemon::config::{DaemonConfig, EnvInputs};
 use a2a_daemon::dto::{
-    AttachedSpec, AttachedSpecView, EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView,
-    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
+    AttachRequest, AttachedSpec, AttachedSpecView, ConcludeOutcome, ConcludeRequest,
+    EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest,
+    LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec, ReviewCycleView,
     SessionHandshake, SessionLogView, SkillDetail, SkillSummary, StateView, ValidationOutcome,
     WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
 };
@@ -566,6 +567,48 @@ async fn list_flows(state: State<'_, DesktopState>) -> Result<Vec<FlowRunView>, 
 }
 
 #[tauri::command]
+async fn attach_flow_run(
+    state: State<'_, DesktopState>,
+    run_id: String,
+    run_directory: String,
+) -> Result<ReviewCycleView, CommandError> {
+    client::attach_run(
+        &state.client,
+        &state.base,
+        &run_id,
+        &AttachRequest { run_directory },
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn flow_cycle(
+    state: State<'_, DesktopState>,
+    run_id: String,
+) -> Result<ReviewCycleView, CommandError> {
+    client::flow_cycle(&state.client, &state.base, &run_id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn conclude_flow(
+    state: State<'_, DesktopState>,
+    run_id: String,
+    target: String,
+) -> Result<ConcludeOutcome, CommandError> {
+    client::conclude_flow(
+        &state.client,
+        &state.base,
+        &run_id,
+        &ConcludeRequest { target },
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
 async fn add_worktree(
     state: State<'_, DesktopState>,
     session_id: String,
@@ -996,6 +1039,9 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             flow_dry_run,
             flow_launch,
             list_flows,
+            attach_flow_run,
+            flow_cycle,
+            conclude_flow,
             confirm_workspace_folder,
             add_worktree,
             remove_worktree,
@@ -1321,6 +1367,39 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f["run_id"].as_str() == Some(run_id.as_str())));
+
+        // The review-cycle commands cross the IPC boundary for the launched run.
+        // Before any attachment the cycle reads as unattached but supported, and
+        // attach and conclude surface typed command errors instead of panicking.
+        let cycle: ReviewCycleView = serde_json::from_value(body_json(
+            invoke(&webview, "flow_cycle", json!({ "runId": run_id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(cycle.app_run_id, run_id);
+        assert!(!cycle.attached);
+        assert!(cycle.supported);
+
+        let attach_err = invoke(
+            &webview,
+            "attach_flow_run",
+            json!({ "runId": run_id, "runDirectory": "/nonexistent/a2a-canonical" }),
+        )
+        .unwrap_err();
+        assert!(
+            attach_err.get("kind").is_some(),
+            "typed error: {attach_err}"
+        );
+
+        let conclude_err = invoke(
+            &webview,
+            "conclude_flow",
+            json!({ "runId": run_id, "target": "doc-013" }),
+        )
+        .unwrap_err();
+        assert!(
+            conclude_err.get("kind").is_some(),
+            "typed error: {conclude_err}"
+        );
         seeded.cleanup();
     }
 

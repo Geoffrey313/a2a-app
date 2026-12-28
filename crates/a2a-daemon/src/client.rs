@@ -22,12 +22,12 @@ use reqwest::Client;
 
 use crate::agents_store::ProfileInput;
 use crate::dto::{
-    ApiError, AttachedSpec, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage,
-    FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome,
-    NewVersionRequest, PreflightView, ResolvedSpec, SessionHandshake, SessionLogView, SkillDetail,
-    SkillSummary, SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
-    WorktreeRemoveRequest,
+    ApiError, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest, ConcludeOutcome,
+    ConcludeRequest, EngineProfileDto, EventsPage, FlowLaunchRequest, FlowRunView, HostView,
+    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
+    ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
+    SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest,
+    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
 use crate::tickets_store::{TicketInput, TicketPatch};
@@ -733,6 +733,49 @@ pub async fn flow_launch(
 /// List the launched flows for the Active Flows view.
 pub async fn list_flows(client: &Client, base: &str) -> Result<Vec<FlowRunView>, ClientError> {
     let resp = client.get(format!("{base}/api/v1/flows")).send().await?;
+    decode_json(resp).await
+}
+
+/// Bind an application flow to a canonical harness run directory.
+pub async fn attach_run(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+    request: &AttachRequest,
+) -> Result<ReviewCycleView, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/flows/{run_id}/attach"))
+        .json(request)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// The single review cycle of a run.
+pub async fn flow_cycle(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<ReviewCycleView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/cycle"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Conclude a run, naming the authorized writeback target.
+pub async fn conclude_flow(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+    request: &ConcludeRequest,
+) -> Result<ConcludeOutcome, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/flows/{run_id}/conclude"))
+        .json(request)
+        .send()
+        .await?;
     decode_json(resp).await
 }
 

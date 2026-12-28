@@ -15,3 +15,18 @@ pub use model::{
 pub use store::{
     HostPolicy, ProjectInput, ProjectPatch, ProjectRegistry, ProjectStore, WorktreeInput,
 };
+
+use std::path::Path;
+use std::time::Duration;
+
+/// Resolve a revision to its canonical commit id in `repo`, or `None` when it
+/// does not resolve. Exposes the internal Git helper so the review subsystem
+/// can confirm a submitted or audited commit is a real object in the run's
+/// repository, returning the full canonical SHA rather than the reference text.
+pub fn resolve_commit(
+    repo: &Path,
+    rev: &str,
+    timeout: Duration,
+) -> Result<Option<String>, ProjectError> {
+    git::resolve_commit(repo, rev, timeout)
+}

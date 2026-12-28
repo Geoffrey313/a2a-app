@@ -87,6 +87,73 @@ function tauriStub(fixture) {
   let tickets = (fixture.tickets ?? []).map((t) => ({ ...t }));
   // Launched flows, appended by a successful launch and read by Active flows.
   let flows = (fixture.flows ?? []).map((f) => ({ ...f }));
+  // Runs attached to a canonical review directory, read by flow_cycle.
+  const attachedRuns = new Set();
+  const WRITEBACK_TARGET = 'doc-preview';
+  const reviewCycle = (runId) => {
+    if (!attachedRuns.has(runId)) {
+      return {
+        app_run_id: runId,
+        flow_id: runId,
+        attached: false,
+        review_mode: 'single',
+        decomposition: 'us',
+        supported: true,
+        concluded: false,
+        conclusion_ready: false,
+        writeback: { enabled: true, outcome: 'unknown' },
+      };
+    }
+    const commit = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0';
+    return {
+      app_run_id: runId,
+      flow_id: runId,
+      attached: true,
+      run_directory: '/runs/preview/A2A-US-013',
+      review_mode: 'single',
+      decomposition: 'us',
+      supported: true,
+      concluded: false,
+      conclusion_ready: true,
+      phases: [
+        { phase: 'plan', status: 'done' },
+        { phase: 'review', status: 'done' },
+        {
+          phase: 'implementation',
+          status: 'done',
+          evidence: [
+            {
+              phase: 'implementation',
+              kind: 'implementation',
+              iteration: 1,
+              commit,
+              request_event_id: 'evt-code-req',
+              report_ref: 'implementation.md',
+              stale: false,
+            },
+          ],
+        },
+        {
+          phase: 'audit',
+          status: 'done',
+          evidence: [
+            {
+              phase: 'audit',
+              kind: 'code_approved',
+              iteration: 1,
+              commit,
+              approved: true,
+              auditor: 'a2a-us-013-codex',
+              report_ref: 'audits/code-i1.md',
+              stale: false,
+            },
+          ],
+        },
+        { phase: 'writeback', status: 'in_progress' },
+      ],
+      writeback: { enabled: true, authorized_target: WRITEBACK_TARGET, outcome: 'pending' },
+    };
+  };
   const requiredRoles = (mode) =>
     mode === 'multi' ? ['implementer', 'a1', 'a2', 'arbitrator'] : ['implementer', 'auditor'];
   const preflightOf = (request) => {
@@ -391,6 +458,22 @@ function tauriStub(fixture) {
         }
         case 'list_flows':
           return flows.slice();
+        case 'flow_cycle':
+          return reviewCycle(args.runId);
+        case 'attach_flow_run': {
+          const dir = (args.runDirectory ?? '').trim();
+          if (dir === '') throw 'path_not_allowed: choose the canonical run directory';
+          attachedRuns.add(args.runId);
+          return reviewCycle(args.runId);
+        }
+        case 'conclude_flow': {
+          if (args.target !== WRITEBACK_TARGET) {
+            throw 'writeback_target_unauthorized: not the authorized Outline document';
+          }
+          // The harness has not published the writeback yet, so the run cannot
+          // conclude: the app reflects the wait rather than inventing a result.
+          throw 'writeback_pending: the harness has not published the writeback yet';
+        }
         default:
           return null;
       }
@@ -842,6 +925,59 @@ async function main() {
       await expectText(page.getByRole('heading', { name: 'Active flows', level: 2 }), 'Active flows');
       await expectText(page.getByText('preview-run-1'), 'preview-run-1');
       await capture(page, `activeflows-${colorScheme}.png`);
+      await context.close();
+    }
+
+    // Single review parcours: launch a single/us flow, open its Run details from
+    // Active flows (CA-UI), attach it to a canonical run, read the five-phase
+    // timeline derived from correlated evidence (no verdict input), and see the
+    // writeback refused because the harness has not published it yet
+    // (CA-03). Light and dark.
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, fixture);
+      const page = await context.newPage();
+      await page.goto(url);
+
+      // Launch a flow so Active flows lists a run to open.
+      await page.getByRole('button', { name: 'New flow', exact: true }).click();
+      await page.getByLabel('Project').selectOption('demo');
+      await page.getByLabel('Specification source').fill('spec://demo');
+      await page.getByRole('button', { name: 'Next' }).click();
+      await page.getByLabel('Workflow template').selectOption('wf-review');
+      await page.getByLabel('Revision').waitFor();
+      await page.getByRole('button', { name: 'Next' }).click();
+      await page.getByLabel('implementer').selectOption('eng-claude');
+      await page.getByLabel('auditor').selectOption('eng-claude');
+      await page.getByLabel('Host').selectOption('local');
+      await page.getByRole('button', { name: 'Next' }).click();
+      await page.getByRole('button', { name: 'Dry run' }).click();
+      await expectText(page.getByLabel('Launch verdict'), 'Ready to launch');
+      await page.getByRole('button', { name: 'Start' }).click();
+      await expectText(page.getByRole('heading', { name: 'Active flows', level: 2 }), 'Active flows');
+
+      // Activate the run row to open Run details. The click lands on the run id
+      // cell and bubbles to the row's activation handler.
+      await page.getByText('preview-run-1').click();
+      await expectText(page.getByRole('heading', { name: 'Run details' }), 'Run details');
+      await capture(page, `single-review-detail-${colorScheme}.png`);
+
+      // Attach the canonical run; the five phases then render.
+      await page.getByLabel('Canonical run directory').fill('/runs/preview/A2A-US-013');
+      await page.getByRole('button', { name: 'Attach' }).click();
+      // The phase heading, matched exactly so the "implementation" evidence badge
+      // and the implementation.md reference do not make the locator ambiguous.
+      await expectText(page.getByText('Implementation', { exact: true }), 'Implementation');
+      await capture(page, `single-review-phases-${colorScheme}.png`);
+
+      // Concluding is offered once the guard is satisfied, but the writeback is
+      // still pending at the harness, so the attempt is refused.
+      await page.getByRole('button', { name: 'Conclude' }).click();
+      await expectText(page.getByRole('alert'), 'writeback_pending');
+      await capture(page, `single-review-writeback-pending-${colorScheme}.png`);
       await context.close();
     }
 

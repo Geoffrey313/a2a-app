@@ -583,6 +583,17 @@ impl ProjectRegistry {
         }
     }
 
+    /// Whether `path` resolves under the authorized host root. No configured
+    /// root means nothing is in scope. Symlinks are resolved before the check,
+    /// so this confines read access to a canonical run directory attached to a
+    /// flow the same way worktree paths are confined.
+    pub fn path_in_scope(&self, path: &Path) -> bool {
+        match self.host.allowed_root.as_ref() {
+            Some(root) => path_within(path, root),
+            None => false,
+        }
+    }
+
     /// Persist the candidate list, then adopt it in memory. The in-memory state
     /// never advances past what is durably written.
     fn commit(&mut self, next: Vec<Project>) -> Result<(), ProjectError> {

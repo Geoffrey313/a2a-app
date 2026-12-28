@@ -27,14 +27,15 @@ use a2a_core::workflow::{CommandError, Event};
 
 use crate::agents_store::{ProfileInput, StoreError};
 use crate::dto::{
-    ApiError, AttachedSpecView, CommandRequest, EngineProfileDto, EventsPage, FlowLaunchRequest,
-    ImportWorkflowRequest, NewVersionRequest, ResolvedSpec, SkillDetail, SkillSummary,
-    SpecResolveRequest, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail,
-    WorkflowSummary, WorkflowVersionMeta, WorktreeRemoveRequest,
+    ApiError, AttachRequest, AttachedSpecView, CommandRequest, ConcludeRequest, EngineProfileDto,
+    EventsPage, FlowLaunchRequest, ImportWorkflowRequest, NewVersionRequest, ResolvedSpec,
+    SkillDetail, SkillSummary, SpecResolveRequest, TestProfileRequest, ValidationOutcome,
+    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    WorktreeRemoveRequest,
 };
 use crate::hosts_store::StoreError as HostStoreError;
 use crate::skills_store::{RolesInput, SkillInput, StoreError as SkillStoreError};
-use crate::state::{AppState, ExecError, FlowError, SubmitError};
+use crate::state::{AppState, ExecError, FlowError, ReviewError, SubmitError};
 use crate::templates_store::StoreError as TemplateStoreError;
 use crate::tickets_store::{StoreError as TicketStoreError, TicketInput, TicketPatch};
 
@@ -117,6 +118,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/flow/dry-run", post(post_flow_dry_run))
         .route("/api/v1/flow/launch", post(post_flow_launch))
         .route("/api/v1/flows", get(get_flows))
+        .route("/api/v1/flows/{run_id}/attach", post(post_flow_attach))
+        .route("/api/v1/flows/{run_id}/cycle", get(get_flow_cycle))
+        .route("/api/v1/flows/{run_id}/conclude", post(post_flow_conclude))
         .with_state(state)
 }
 
@@ -643,6 +647,101 @@ async fn post_flow_launch(
 
 async fn get_flows(State(app): State<AppState>) -> Response {
     (StatusCode::OK, Json(app.list_flows())).into_response()
+}
+
+async fn post_flow_attach(
+    State(app): State<AppState>,
+    Path(run_id): Path<String>,
+    body: Result<Json<AttachRequest>, JsonRejection>,
+) -> Response {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match blocking(move || app.attach_run(&run_id, &req.run_directory)).await {
+        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(Err(e)) => review_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_flow_cycle(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
+    match blocking(move || app.flow_cycle(&run_id)).await {
+        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(Err(e)) => review_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn post_flow_conclude(
+    State(app): State<AppState>,
+    Path(run_id): Path<String>,
+    body: Result<Json<ConcludeRequest>, JsonRejection>,
+) -> Response {
+    let req = match parse_body(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match blocking(move || app.conclude_flow(&run_id, &req.target)).await {
+        Ok(Ok(outcome)) => (StatusCode::OK, Json(outcome)).into_response(),
+        Ok(Err(e)) => review_error(e),
+        Err(resp) => resp,
+    }
+}
+
+fn review_error(e: ReviewError) -> Response {
+    match e {
+        ReviewError::UnknownRun => error(StatusCode::NOT_FOUND, "unknown_run", "no such run"),
+        ReviewError::NotAttached => error(
+            StatusCode::CONFLICT,
+            "not_attached",
+            "the flow is not attached to a canonical run",
+        ),
+        ReviewError::UnsupportedTopology => error(
+            StatusCode::CONFLICT,
+            "unsupported_topology",
+            "the single review cycle is only available for single/us runs",
+        ),
+        ReviewError::AttachMismatch(m) => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, "attach_mismatch", &m)
+        }
+        ReviewError::PathNotAllowed => error(
+            StatusCode::FORBIDDEN,
+            "path_not_allowed",
+            "the run directory is outside the authorized root",
+        ),
+        ReviewError::Canonical(m) => {
+            error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_artifact", &m)
+        }
+        ReviewError::CannotConclude(blocks) => {
+            let codes = blocks
+                .iter()
+                .map(|b| b.code())
+                .collect::<Vec<_>>()
+                .join(", ");
+            error(StatusCode::CONFLICT, "cannot_conclude", &codes)
+        }
+        ReviewError::WritebackUnauthorized => error(
+            StatusCode::FORBIDDEN,
+            "writeback_target_unauthorized",
+            "the named target is not the run's authorized writeback target",
+        ),
+        ReviewError::WritebackPending => error(
+            StatusCode::CONFLICT,
+            "writeback_pending",
+            "the required writeback has not produced a verified result yet",
+        ),
+        ReviewError::WritebackFailed => error(
+            StatusCode::CONFLICT,
+            "writeback_failed",
+            "the canonical writeback result is a failure or inconsistent with the policy",
+        ),
+        ReviewError::Persist(err) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "persist_failed",
+            &err.to_string(),
+        ),
+    }
 }
 
 fn flow_error(e: FlowError) -> Response {
