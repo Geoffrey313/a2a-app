@@ -4121,11 +4121,13 @@ mod review_tests {
     #[tokio::test]
     async fn projections_publish_only_qualified_artifact_references() {
         // An audit reference is published only when it correlates to a review
-        // request of this run: the verdict's family, that request's revision or
-        // iteration, and the request event id. A free-text name, a canonical name
-        // whose request id is present but is the wrong request kind, and a
-        // canonical name with the wrong iteration must all be omitted from the
-        // Events projection and the index, while the nominal report stays.
+        // request of this run: the verdict's author (the pinned auditor), its
+        // family, that request's revision or iteration, and a well-formed request
+        // event id. A free-text name, a wrong request kind, a wrong iteration, a
+        // verdict from a non-auditor, and an out-of-format request id must all be
+        // omitted from the Events projection and the index, while the nominal
+        // report stays. The pinned identities are IMPL "impl-agent" and auditor
+        // "aud-agent".
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);
         Fixture::complete(&repo, &body).write(&dir, &repo);
@@ -4133,27 +4135,54 @@ mod review_tests {
         // 1. A free-text name under audits/ on a lifecycle event.
         let freetext = serde_json::json!({
             "event_id": "evt-free", "type": "ENVIRONMENT_READY", "run_id": RUN_ID,
-            "from": "impl", "to": "auditor", "timestamp": "2026-12-28T00:00:00Z",
+            "from": "aud-agent", "to": IMPL, "timestamp": "2026-12-28T00:00:00Z",
             "artifact": "audits/leak-SYNTH-NAME-LEAK.md",
         });
         // 2. A code verdict whose in_reply_to is a real event of the run, but a
-        // PLAN request rather than a code review request: the id is present yet
-        // does not correlate to the cited report.
+        // PLAN request rather than a code review request.
         let wrong_kind = serde_json::json!({
             "event_id": "evt-wrongkind", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
-            "from": "auditor", "to": "impl", "in_reply_to": "evt-plan-req",
+            "from": "aud-agent", "to": IMPL, "in_reply_to": "evt-plan-req",
             "timestamp": "2026-12-28T00:00:01Z", "artifact": "audits/code-i1-evt-plan-req.md",
         });
         // 3. A code verdict correlated to the real code request but citing the
         // wrong iteration in the name.
         let wrong_iter = serde_json::json!({
             "event_id": "evt-wrongiter", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
-            "from": "auditor", "to": "impl", "in_reply_to": "evt-code-req",
+            "from": "aud-agent", "to": IMPL, "in_reply_to": "evt-code-req",
             "iteration": 7, "timestamp": "2026-12-28T00:00:02Z",
             "artifact": "audits/code-i7-evt-code-req.md",
         });
+        // 4. A verdict with the correct name and request, but from a non-auditor:
+        // the role that cited the report is not attested.
+        let bad_author = serde_json::json!({
+            "event_id": "evt-badauthor", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
+            "from": "intruder-agent", "to": IMPL, "in_reply_to": "evt-code-req",
+            "iteration": 1, "timestamp": "2026-12-28T00:00:03Z",
+            "artifact": "audits/code-i1-evt-code-req.md",
+        });
+        // 5. A request whose own event id is out of format, and a well-formed
+        // auditor verdict citing the name derived from it.
+        let bad_id_req = serde_json::json!({
+            "event_id": "evt-SYNTH-IDFORM-LEAK!", "type": "CODE_REVIEW_REQUEST", "run_id": RUN_ID,
+            "from": IMPL, "to": "aud-agent", "iteration": 2,
+            "timestamp": "2026-12-28T00:00:04Z", "artifact": "implementation.md",
+        });
+        let bad_id_verdict = serde_json::json!({
+            "event_id": "evt-badidverdict", "type": "CODE_CHANGES_REQUESTED", "run_id": RUN_ID,
+            "from": "aud-agent", "to": IMPL, "in_reply_to": "evt-SYNTH-IDFORM-LEAK!",
+            "iteration": 2, "timestamp": "2026-12-28T00:00:05Z",
+            "artifact": "audits/code-i2-evt-SYNTH-IDFORM-LEAK!.md",
+        });
         let mut journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        for e in [&freetext, &wrong_kind, &wrong_iter] {
+        for e in [
+            &freetext,
+            &wrong_kind,
+            &wrong_iter,
+            &bad_author,
+            &bad_id_req,
+            &bad_id_verdict,
+        ] {
             journal.push_str(&serde_json::to_string(e).unwrap());
             journal.push('\n');
         }
@@ -4164,17 +4193,25 @@ mod review_tests {
         let events_json = serde_json::to_string(&events).unwrap();
         let artifacts = app.flow_artifacts(&run_id).unwrap();
         let artifacts_json = serde_json::to_string(&artifacts).unwrap();
-        // None of the three uncorrelated references reaches either response.
+        // None of the uncorrelated references reaches either response.
         for bad in [
             "SYNTH-NAME-LEAK",
             "audits/code-i1-evt-plan-req.md",
             "audits/code-i7-evt-code-req.md",
+            "SYNTH-IDFORM-LEAK",
         ] {
             assert!(!events_json.contains(bad), "{bad} must not be projected");
             assert!(!artifacts_json.contains(bad), "{bad} must not be indexed");
         }
         // Each uncorrelated verdict is still projected, but with no reference.
-        for id in ["evt-free", "evt-wrongkind", "evt-wrongiter"] {
+        // evt-badauthor cites the nominal name, so it is checked per-event only.
+        for id in [
+            "evt-free",
+            "evt-wrongkind",
+            "evt-wrongiter",
+            "evt-badauthor",
+            "evt-badidverdict",
+        ] {
             let e = events
                 .events
                 .iter()

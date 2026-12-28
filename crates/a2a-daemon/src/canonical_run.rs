@@ -560,8 +560,19 @@ impl CanonicalRun {
     /// published. No Git access: the correlation is from journal metadata only.
     fn cited_audit_ref<'a>(&self, verdict: &'a Envelope) -> Option<&'a str> {
         let artifact = verdict.artifact.as_deref()?;
+        // The citing verdict must come from this run's pinned auditor, so a
+        // reference is attested by the role the workflow authorizes to review.
+        if verdict.from.as_deref() != Some(self.auditor()?) {
+            return None;
+        }
         let req = self.request_for(verdict)?;
         let req_id = req.event_id.as_deref()?;
+        // The request id is incorporated into the published name; bound its form
+        // exactly as the event-id and in_reply_to fields are bounded, so an
+        // out-of-format journal string cannot reach a client through the name.
+        if !safe_identifier(req_id) {
+            return None;
+        }
         let expected = match verdict.kind.as_str() {
             "PLAN_APPROVED" | "PLAN_CHANGES_REQUESTED" if req.kind == "PLAN_REVIEW_REQUEST" => {
                 format!("audits/plan-r{}-{}.md", req.plan_revision?, req_id)
