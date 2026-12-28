@@ -16,10 +16,14 @@
 //! a regular file and bounded in size, so a crafted journal cannot make the
 //! daemon read outside the run or block on a non-regular file.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use a2a_core::multi_audit::{
+    ArbitrationFacts, LeafAuditReport, LeafVerdict, MultiAudit, MultiAuditRound, RoundKind,
+};
 use a2a_core::projects;
 use a2a_core::review_cycle::{
     AuditFacts, ChainKey, CycleInputs, ImplFacts, PlanFacts, ReviewFacts, WritebackPolicy,
@@ -55,13 +59,37 @@ pub struct LauncherOutline {
     pub revision: Option<u32>,
 }
 
-/// The assigned agents recorded in the harness launcher.
+/// The assigned agents recorded in the harness launcher. In a multi-audit
+/// topology `auditor` is the arbiter (the sole outer-verdict sender, equal to
+/// `arbitrator`), `auditors` maps each leaf role id to its agent name, and the
+/// arbiter is both of them.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LauncherAgents {
     #[serde(default)]
     pub implementer: Option<String>,
     #[serde(default)]
     pub auditor: Option<String>,
+    #[serde(default)]
+    pub auditors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub arbitrator: Option<String>,
+}
+
+/// A pinned review role's identity and scope, from the launcher `agent_roles`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RoleSpec {
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The default decomposition when the launcher omits the field. Legacy manifests
+/// that predate ticket decomposition omit it and mean `us` (protocol section 11).
+fn default_decomposition() -> String {
+    "us".to_string()
 }
 
 /// The subset of `launcher.json` the reader needs.
@@ -77,7 +105,11 @@ pub struct RunLauncher {
     #[serde(default)]
     pub agents: LauncherAgents,
     pub review_mode: String,
+    /// Omitted by legacy manifests, which mean `us` (protocol section 11).
+    #[serde(default = "default_decomposition")]
     pub decomposition: String,
+    #[serde(default)]
+    pub agent_roles: BTreeMap<String, RoleSpec>,
     #[serde(default)]
     pub outline_auto_writeback: bool,
 }
@@ -222,6 +254,43 @@ struct Envelope {
     // the submission's report bytes can be checked against what was submitted.
     #[serde(default)]
     artifact_sha256: Option<String>,
+    // Multi-audit child correlation (protocol section 10): the outer request a
+    // leaf child envelope belongs to, and the leaf role it was dispatched to.
+    #[serde(default)]
+    parent_request_id: Option<String>,
+    #[serde(default)]
+    review_role: Option<String>,
+}
+
+/// One leaf entry of a review-local journal (`review.json.children[role]`): the
+/// arbiter's child request to the leaf, the leaf's response and the SHA-256 of
+/// the leaf's immutable report. The journal's `delivery` bookkeeping is ignored:
+/// a present, correlated response is the handoff evidence the reader relies on.
+#[derive(Debug, Clone, Deserialize)]
+struct ReviewChild {
+    #[serde(default)]
+    request: Option<Envelope>,
+    #[serde(default)]
+    response: Option<Envelope>,
+    #[serde(default)]
+    report_sha256: Option<String>,
+}
+
+/// A review-local journal (`review.json`), the arbiter's private record for one
+/// outer request: the outer request and verdict envelopes, the status, and each
+/// expected leaf role's child request, response and report digest (section 10).
+#[derive(Debug, Clone, Deserialize)]
+struct ReviewJournal {
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    parent_request: Option<Envelope>,
+    #[serde(default)]
+    final_response: Option<Envelope>,
+    #[serde(default)]
+    children: BTreeMap<String, ReviewChild>,
 }
 
 /// A canonical harness run opened read-only.
@@ -278,6 +347,44 @@ impl CanonicalRun {
     /// Whether the run's topology is single/us.
     pub fn is_single_us(&self) -> bool {
         self.launcher.review_mode == "single" && self.launcher.decomposition == "us"
+    }
+
+    /// Whether the run's topology is multi/us.
+    pub fn is_multi_us(&self) -> bool {
+        self.launcher.review_mode == "multi" && self.launcher.decomposition == "us"
+    }
+
+    /// Whether the run is us-decomposed (single or multi), the topologies the
+    /// review features support attaching. Tickets decomposition stays out of scope.
+    pub fn is_us(&self) -> bool {
+        self.launcher.decomposition == "us"
+            && (self.launcher.review_mode == "single" || self.launcher.review_mode == "multi")
+    }
+
+    /// The pinned review mode, for the attach topology-equality check.
+    pub fn review_mode(&self) -> &str {
+        &self.launcher.review_mode
+    }
+
+    /// The pinned decomposition, resolved to its `us` default when the launcher
+    /// omitted it, for the attach topology-equality check.
+    pub fn decomposition(&self) -> &str {
+        &self.launcher.decomposition
+    }
+
+    /// The pinned arbiter in a multi topology: the sole outer-verdict sender. It
+    /// equals `agents.auditor` by the protocol; prefer the explicit `arbitrator`.
+    fn arbitrator(&self) -> Option<&str> {
+        self.launcher
+            .agents
+            .arbitrator
+            .as_deref()
+            .or(self.launcher.agents.auditor.as_deref())
+    }
+
+    /// The pinned leaf roles, sorted, each with its agent name.
+    fn expected_roles(&self) -> Vec<String> {
+        self.launcher.agents.auditors.keys().cloned().collect()
     }
 
     /// The pinned writeback policy.
@@ -954,6 +1061,446 @@ impl CanonicalRun {
         }
     }
 
+    /// Project the multi-audit review (protocol section 10) for this run: the
+    /// current plan round and the current code round, each derived from the outer
+    /// request in the global journal, the review-local `review.json` journal and
+    /// the immutable leaf and arbitration reports. Leaf requests and responses are
+    /// read from `review.json.children`, never from the global journal, and each
+    /// leaf report is re-hashed against its recorded digest. Returns an empty
+    /// projection for a run that pins no leaf roles.
+    pub fn multi_audit(&self, repository: &Path) -> Result<MultiAudit, CanonicalError> {
+        if self.expected_roles().is_empty() || self.arbitrator().is_none() {
+            return Ok(MultiAudit::from_rounds(Vec::new()));
+        }
+        let mut rounds = Vec::new();
+        if let Some(round) = self.plan_round()? {
+            rounds.push(round);
+        }
+        if let Some(round) = self.code_round(repository)? {
+            rounds.push(round);
+        }
+        Ok(MultiAudit::from_rounds(rounds))
+    }
+
+    /// The current plan round, keyed by the implementer's outer plan-review
+    /// request for the current chain. `None` before any plan review was requested.
+    fn plan_round(&self) -> Result<Option<MultiAuditRound>, CanonicalError> {
+        let chain = self.current_chain();
+        let Some(outer) = self.outer_request("PLAN_REVIEW_REQUEST", None) else {
+            return Ok(None);
+        };
+        let outer_id = outer.event_id.clone().unwrap_or_default();
+        let dir = format!(
+            "audits/plan/revision-{:02}/{}",
+            chain.plan_revision, outer_id
+        );
+        self.build_round(
+            RoundKind::Plan,
+            chain.plan_revision,
+            outer,
+            &dir,
+            None,
+            None,
+        )
+    }
+
+    /// The current code round, keyed by the implementer's outer code-review
+    /// request for the current submission. `None` before any submission.
+    fn code_round(&self, repository: &Path) -> Result<Option<MultiAuditRound>, CanonicalError> {
+        let Some(commit) = self.current_commit(repository)? else {
+            return Ok(None);
+        };
+        let iter = self.state.code.iteration;
+        let Some(outer) = self.outer_request("CODE_REVIEW_REQUEST", Some((repository, &commit)))
+        else {
+            return Ok(None);
+        };
+        let outer_id = outer.event_id.clone().unwrap_or_default();
+        let dir = format!("audits/code/iteration-{iter:02}/{outer_id}");
+        self.build_round(
+            RoundKind::Code,
+            iter,
+            outer,
+            &dir,
+            Some(commit.clone()),
+            Some((repository, commit)),
+        )
+    }
+
+    /// The implementer's outer review request to the arbiter for the current
+    /// chain. For a code round, `commit` also pins the submission's iteration and
+    /// resolved commit.
+    fn outer_request(&self, kind: &str, commit: Option<(&Path, &str)>) -> Option<&Envelope> {
+        let chain = self.current_chain();
+        let implementer = self.implementer();
+        let arbitrator = self.arbitrator();
+        self.events.iter().find(|e| {
+            e.kind == kind
+                && implementer.is_some()
+                && e.from.as_deref() == implementer
+                && e.to.as_deref() == arbitrator
+                && self.belongs(e)
+                && e.requirements_sha256.as_deref() == Some(chain.requirements_sha256.as_str())
+                && e.plan_sha256.as_deref() == Some(chain.plan_sha256.as_str())
+                && e.plan_revision == Some(chain.plan_revision)
+                && match commit {
+                    None => true,
+                    Some((repo, want)) => {
+                        e.iteration == Some(self.state.code.iteration)
+                            && e.commit_sha
+                                .as_deref()
+                                .and_then(|c| resolve_opt(repo, c))
+                                .as_deref()
+                                == Some(want)
+                    }
+                }
+        })
+    }
+
+    /// Build a round from its review-local journal. When the journal is missing or
+    /// does not correspond to the outer request, the round is reported as still
+    /// collecting with no leaves, so an in-progress review is still visible.
+    fn build_round(
+        &self,
+        kind: RoundKind,
+        index: u32,
+        outer: &Envelope,
+        dir: &str,
+        commit: Option<String>,
+        verify_commit: Option<(&Path, String)>,
+    ) -> Result<Option<MultiAuditRound>, CanonicalError> {
+        let chain = self.current_chain();
+        let expected = self.expected_roles();
+        let outer_kind = match kind {
+            RoundKind::Plan => "PLAN_REVIEW_REQUEST",
+            RoundKind::Code => "CODE_REVIEW_REQUEST",
+        };
+        let outer_id = outer.event_id.as_deref().unwrap_or_default();
+
+        // Default to a still-collecting round, then fill it in when a trustworthy
+        // review journal for this exact outer request is present.
+        let mut status = "COLLECTING".to_string();
+        let mut leaves = Vec::new();
+        let mut arbitration = None;
+
+        if let Some(text) =
+            self.confined_read_opt(Path::new(&format!("{dir}/review.json")), Some("audits"))?
+        {
+            if let Ok(journal) = serde_json::from_str::<ReviewJournal>(&text) {
+                // The journal must be this review's: its recorded outer request
+                // must be the exact event logged globally for this round (every
+                // authoritative field, not merely the id/peers/kind), and the
+                // journal's run id, when recorded, must be this run's.
+                let run_id_ok = journal
+                    .run_id
+                    .as_deref()
+                    .is_none_or(|id| Some(id) == self.launcher.run_id.as_deref());
+                let parent_ok = run_id_ok
+                    && journal
+                        .parent_request
+                        .as_ref()
+                        .is_some_and(|p| authoritative_match(p, outer));
+                if parent_ok {
+                    status = journal
+                        .status
+                        .clone()
+                        .unwrap_or_else(|| "COLLECTING".to_string());
+                    let commit_ref = verify_commit.as_ref().map(|(r, c)| (*r, c.as_str()));
+                    for role in &expected {
+                        if let Some(child) = journal.children.get(role) {
+                            if let Some(leaf) =
+                                self.leaf_report(role, outer, outer_kind, dir, child, commit_ref)?
+                            {
+                                leaves.push(leaf);
+                            }
+                        }
+                    }
+                    arbitration = self.arbitration_facts(&journal, outer, outer_kind, dir)?;
+                }
+            }
+        }
+
+        Ok(Some(MultiAuditRound {
+            kind,
+            index,
+            outer_request_id: outer_id.to_string(),
+            chain,
+            commit,
+            expected_roles: expected,
+            journal_status: status,
+            leaves,
+            arbitration,
+        }))
+    }
+
+    /// Validate and read one leaf from the review journal: the child request and
+    /// response correlate through `review.json`, carry the pinned role, peers and
+    /// version fields, the response's verdict type belongs to the round's phase,
+    /// and the immutable report re-hashes to the recorded digest and embeds a
+    /// response envelope equal to the recorded one on every authoritative field.
+    /// A leaf that fails any correlation check, or whose report is missing, is
+    /// dropped. An identified report that only exceeds the read bound is returned
+    /// unverified, with its reference and the recorded digest, so it is shown but
+    /// never counts as reconciled evidence.
+    fn leaf_report(
+        &self,
+        role: &str,
+        outer: &Envelope,
+        outer_kind: &str,
+        dir: &str,
+        child: &ReviewChild,
+        commit: Option<(&Path, &str)>,
+    ) -> Result<Option<LeafAuditReport>, CanonicalError> {
+        let outer_id = outer.event_id.as_deref().unwrap_or_default();
+        let (Some(req), Some(resp)) = (child.request.as_ref(), child.response.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(name) = self.launcher.agents.auditors.get(role).map(String::as_str) else {
+            return Ok(None);
+        };
+        let arbitrator = self.arbitrator();
+
+        // The child request: dispatched by the arbiter to this leaf, for this
+        // outer request and role, over the exact immutable scope of the external
+        // request (requirements, plan, revision, iteration, base and commit).
+        let request_ok = req.parent_request_id.as_deref() == Some(outer_id)
+            && req.review_role.as_deref() == Some(role)
+            && req.from.as_deref() == arbitrator
+            && req.to.as_deref() == Some(name)
+            && req.kind == outer_kind
+            && scope_matches(req, outer)
+            && self.commit_fields_ok(req, commit);
+        if !request_ok {
+            return Ok(None);
+        }
+
+        // The child response: from this leaf to the arbiter, replying to its own
+        // child request, carrying a leaf verdict of the round's phase, this outer
+        // id and role, and the same immutable scope as the external request.
+        let Some(verdict) = leaf_verdict(&resp.kind) else {
+            return Ok(None);
+        };
+        let response_ok = verdict_matches_phase(&resp.kind, outer_kind)
+            && resp.in_reply_to.as_deref() == req.event_id.as_deref()
+            && resp.from.as_deref() == Some(name)
+            && resp.to.as_deref() == arbitrator
+            && resp.parent_request_id.as_deref() == Some(outer_id)
+            && resp.review_role.as_deref() == Some(role)
+            && resp.event_id.is_some()
+            && resp.event_id != req.event_id
+            && scope_matches(resp, outer)
+            && self.commit_fields_ok(resp, commit);
+        if !response_ok {
+            return Ok(None);
+        }
+
+        // The immutable report: in this review's directory, named for the role
+        // and its engine. Its reference and digest are established from the
+        // correlated response before any read, so an identified report that only
+        // exceeds the read bound is still surfaced (unverified) by reference.
+        let Some(report_ref) = resp.artifact.as_deref() else {
+            return Ok(None);
+        };
+        let engine = self
+            .launcher
+            .agent_roles
+            .get(role)
+            .and_then(|r| r.engine.clone());
+        if !leaf_report_path_ok(report_ref, dir, role, engine.as_deref()) {
+            return Ok(None);
+        }
+        let focus = self
+            .launcher
+            .agent_roles
+            .get(role)
+            .and_then(|r| r.focus.clone());
+        let recorded = child.report_sha256.clone().unwrap_or_default();
+
+        match read_confined_report(&self.root, Path::new(report_ref))? {
+            // Absent: the report is not reconciled, so the leaf is not surfaced.
+            ReportRead::Missing => Ok(None),
+            // Identified but out of bound: keep the reference and recorded digest
+            // with an explicit unverified state, outside the verified evidence.
+            ReportRead::Oversize => Ok(Some(LeafAuditReport {
+                role: role.to_string(),
+                auditor: name.to_string(),
+                engine,
+                focus,
+                verdict,
+                report_ref: report_ref.to_string(),
+                report_sha256: recorded,
+                verified: false,
+                body: None,
+            })),
+            // Present: re-hash to the recorded digest and confirm the embedded
+            // response envelope equals the recorded one on every authoritative
+            // field. A tampered or mismatched report drops the leaf.
+            ReportRead::Present(body) => {
+                let sha = content_hash(&body);
+                if Some(sha.as_str()) != child.report_sha256.as_deref() {
+                    return Ok(None);
+                }
+                let Some(embedded) = report_envelope(&body) else {
+                    return Ok(None);
+                };
+                if !authoritative_match(&embedded, resp) {
+                    return Ok(None);
+                }
+                Ok(Some(LeafAuditReport {
+                    role: role.to_string(),
+                    auditor: name.to_string(),
+                    engine,
+                    focus,
+                    verdict,
+                    report_ref: report_ref.to_string(),
+                    report_sha256: sha,
+                    verified: true,
+                    body: Some(body),
+                }))
+            }
+        }
+    }
+
+    /// Validate and read the arbitration from the review journal's final
+    /// response: the outer verdict from the arbiter to the implementer, of the
+    /// round's phase, replying to the outer request, backed by `arbitration.md`
+    /// which embeds an outer response envelope equal to the recorded one on every
+    /// authoritative field. `covered_roles` are only the leaves whose recorded
+    /// report digest the arbitration body actually cites. `processed` is true
+    /// only when the exact outer verdict is logged in the run journal and carried
+    /// in the run's processed events, so a local decision is never shown as
+    /// confirmed. An identified-but-oversize arbitration is surfaced by reference
+    /// with no verified body, covering nothing and unprocessed.
+    fn arbitration_facts(
+        &self,
+        journal: &ReviewJournal,
+        outer: &Envelope,
+        outer_kind: &str,
+        dir: &str,
+    ) -> Result<Option<ArbitrationFacts>, CanonicalError> {
+        let outer_id = outer.event_id.as_deref().unwrap_or_default();
+        let Some(fr) = journal.final_response.as_ref() else {
+            return Ok(None);
+        };
+        let Some(verdict) = leaf_verdict(&fr.kind) else {
+            return Ok(None);
+        };
+        let arbitrator = self.arbitrator();
+        let report_ref = format!("{dir}/arbitration.md");
+        // The outer verdict replies to the external request, of its phase, and
+        // carries the exact immutable scope of that request (requirements, plan,
+        // revision, iteration, base and commit), so the decision provably bears
+        // on the same submission that was reviewed.
+        let outer_ok = verdict_matches_phase(&fr.kind, outer_kind)
+            && fr.from.as_deref() == arbitrator
+            && fr.to.as_deref() == self.implementer()
+            && fr.in_reply_to.as_deref() == Some(outer_id)
+            && fr.artifact.as_deref() == Some(report_ref.as_str())
+            && scope_matches(fr, outer);
+        if !outer_ok {
+            return Ok(None);
+        }
+
+        // The outer verdict is confirmed only when the exact envelope recorded in
+        // the review journal is also logged globally (from the arbiter, to the
+        // implementer, replying to the outer request) and carried in the run's
+        // processed events. Either alone is a local decision, not a received one.
+        let logged = fr
+            .event_id
+            .as_deref()
+            .and_then(|id| {
+                self.events
+                    .iter()
+                    .find(|e| e.event_id.as_deref() == Some(id))
+            })
+            .is_some_and(|e| authoritative_match(e, fr));
+        let in_processed = fr
+            .event_id
+            .as_deref()
+            .is_some_and(|id| self.state.processed_event_ids.iter().any(|p| p == id));
+        let processed = logged && in_processed;
+
+        let arbitrator_name = arbitrator.unwrap_or_default().to_string();
+
+        match read_confined_report(&self.root, Path::new(&report_ref))? {
+            ReportRead::Missing => Ok(None),
+            // Identified but out of bound: the body cannot be verified, so the
+            // arbitration covers no leaf and is not confirmed, yet its reference
+            // is kept with an explicit unavailable state.
+            ReportRead::Oversize => Ok(Some(ArbitrationFacts {
+                arbitrator: arbitrator_name,
+                verdict,
+                report_ref,
+                report_sha256: String::new(),
+                covered_roles: Vec::new(),
+                processed: false,
+                body: None,
+            })),
+            ReportRead::Present(body) => {
+                let Some(embedded) = report_envelope(&body) else {
+                    return Ok(None);
+                };
+                if !authoritative_match(&embedded, fr) {
+                    return Ok(None);
+                }
+
+                // A leaf is covered only when one citation entry of the
+                // arbitration body pairs the leaf's report file with its recorded
+                // digest. The arbiter writes one entry per leaf (one line: the
+                // role report name, relative to the round directory, beside its
+                // digest), so the pair is read within a single line. Both present
+                // but in separate entries (crossed citations, a file beside the
+                // wrong digest) does not cover the role: a digest found under
+                // another file never counts.
+                let covered_roles = journal
+                    .children
+                    .iter()
+                    .filter(|(_, c)| {
+                        let digest = c.report_sha256.as_deref().map(str::trim).unwrap_or("");
+                        let name = c
+                            .response
+                            .as_ref()
+                            .and_then(|r| r.artifact.as_deref())
+                            .map(report_file_name)
+                            .unwrap_or("");
+                        !digest.is_empty()
+                            && !name.is_empty()
+                            && body
+                                .lines()
+                                .any(|line| line.contains(name) && line.contains(digest))
+                    })
+                    .map(|(role, _)| role.clone())
+                    .collect();
+
+                Ok(Some(ArbitrationFacts {
+                    arbitrator: arbitrator_name,
+                    verdict,
+                    report_ref,
+                    report_sha256: content_hash(&body),
+                    covered_roles,
+                    processed,
+                    body: Some(body),
+                }))
+            }
+        }
+    }
+
+    /// Whether an envelope's iteration and commit, where a code round pins them,
+    /// match the current submission. Plan rounds pin neither.
+    fn commit_fields_ok(&self, e: &Envelope, commit: Option<(&Path, &str)>) -> bool {
+        match commit {
+            None => true,
+            Some((repo, want)) => {
+                e.iteration == Some(self.state.code.iteration)
+                    && e.commit_sha
+                        .as_deref()
+                        .and_then(|c| resolve_opt(repo, c))
+                        .as_deref()
+                        == Some(want)
+            }
+        }
+    }
+
     /// Read a report reference, confined to the run's `audits/` directory.
     fn confined_read_report(&self, report_ref: &str) -> Result<String, CanonicalError> {
         self.confined_read(Path::new(report_ref), Some("audits"))
@@ -1007,6 +1554,95 @@ fn xcheck(opt: Option<&str>, expected: &str) -> bool {
     opt.is_none_or(|v| v == expected)
 }
 
+/// Map a verdict envelope type to the phase-independent leaf verdict.
+fn leaf_verdict(kind: &str) -> Option<LeafVerdict> {
+    match kind {
+        "PLAN_APPROVED" | "CODE_APPROVED" => Some(LeafVerdict::Approved),
+        "PLAN_CHANGES_REQUESTED" | "CODE_CHANGES_REQUESTED" => Some(LeafVerdict::ChangesRequested),
+        "BLOCKED" => Some(LeafVerdict::Blocked),
+        _ => None,
+    }
+}
+
+/// Whether a verdict type belongs to the phase of its outer request: a plan
+/// round carries plan verdicts, a code round carries code verdicts, and BLOCKED
+/// is valid in either. A code verdict in a plan round, or the reverse, is refused
+/// so a leaf or arbiter cannot be read under the wrong phase.
+fn verdict_matches_phase(kind: &str, outer_kind: &str) -> bool {
+    match outer_kind {
+        "PLAN_REVIEW_REQUEST" => {
+            matches!(kind, "PLAN_APPROVED" | "PLAN_CHANGES_REQUESTED" | "BLOCKED")
+        }
+        "CODE_REVIEW_REQUEST" => {
+            matches!(kind, "CODE_APPROVED" | "CODE_CHANGES_REQUESTED" | "BLOCKED")
+        }
+        _ => false,
+    }
+}
+
+/// Whether two envelopes agree on every authoritative field: identity, peers,
+/// correlation, the frozen requirements and plan digests and revision, and the
+/// submission's iteration, base and commit. The journal's `summary` and other
+/// non-authoritative fields are not compared, matching the documented tolerance
+/// for the historical journal. Used to tie a journal-recorded envelope to the
+/// exact event logged globally and to the envelope embedded in its report.
+/// Whether an envelope carries the same immutable review scope as the external
+/// request: the frozen requirements and plan digests and revision, and the
+/// submission's iteration, base and commit, under this run and user story. Leaf
+/// responses and the arbitral verdict are tied to the external request through
+/// this, so a report cannot be read under a scope the request did not set. Peer
+/// and correlation fields, which legitimately differ per message, are not here.
+fn scope_matches(e: &Envelope, outer: &Envelope) -> bool {
+    e.run_id == outer.run_id
+        && e.user_story == outer.user_story
+        && e.requirements_sha256 == outer.requirements_sha256
+        && e.plan_sha256 == outer.plan_sha256
+        && e.plan_revision == outer.plan_revision
+        && e.iteration == outer.iteration
+        && e.base_sha == outer.base_sha
+        && e.commit_sha == outer.commit_sha
+}
+
+/// The final path component of a report reference, the role report's name as the
+/// arbitration body cites it (a reference relative to the round directory).
+fn report_file_name(report_ref: &str) -> &str {
+    report_ref.rsplit('/').next().unwrap_or(report_ref)
+}
+
+fn authoritative_match(a: &Envelope, b: &Envelope) -> bool {
+    a.event_id == b.event_id
+        && a.kind == b.kind
+        && a.from == b.from
+        && a.to == b.to
+        && a.in_reply_to == b.in_reply_to
+        && a.run_id == b.run_id
+        && a.user_story == b.user_story
+        && a.requirements_sha256 == b.requirements_sha256
+        && a.plan_sha256 == b.plan_sha256
+        && a.plan_revision == b.plan_revision
+        && a.iteration == b.iteration
+        && a.base_sha == b.base_sha
+        && a.commit_sha == b.commit_sha
+        && a.artifact == b.artifact
+        && a.parent_request_id == b.parent_request_id
+        && a.review_role == b.review_role
+}
+
+/// Whether a leaf report reference lives directly in this review's directory and,
+/// when the engine is pinned, is named `auditor-<role>-<engine>.md`. Without a
+/// pinned engine the name is only required to be a markdown file in the directory.
+fn leaf_report_path_ok(report_ref: &str, dir: &str, role: &str, engine: Option<&str>) -> bool {
+    match engine {
+        Some(engine) => report_ref == format!("{dir}/auditor-{role}-{engine}.md"),
+        None => {
+            let prefix = format!("{dir}/");
+            report_ref.starts_with(&prefix)
+                && report_ref.ends_with(".md")
+                && !report_ref[prefix.len()..].contains('/')
+        }
+    }
+}
+
 /// Resolve a revision to a canonical SHA, or `None` when it does not resolve, so
 /// a single bad reference excludes a candidate rather than failing the read.
 fn resolve_opt(repository: &Path, rev: &str) -> Option<String> {
@@ -1015,8 +1651,14 @@ fn resolve_opt(repository: &Path, rev: &str) -> Option<String> {
         .flatten()
 }
 
-/// Parse the last JSON object line of a report as an envelope, if any.
+/// Parse a report's embedded response envelope. The harness embeds it as a
+/// fenced ```json block, usually pretty-printed across several lines, so that is
+/// tried first (the last such block wins). A single-line JSON object on its own
+/// line is accepted as a fallback, which keeps older single-line reports valid.
 fn report_envelope(text: &str) -> Option<Envelope> {
+    if let Some(e) = last_fenced_envelope(text) {
+        return Some(e);
+    }
     for line in text.lines().rev() {
         let line = line.trim();
         if line.starts_with('{') && line.ends_with('}') {
@@ -1026,6 +1668,36 @@ fn report_envelope(text: &str) -> Option<Envelope> {
         }
     }
     None
+}
+
+/// The last fenced ```json block that parses as an envelope. Fences are matched
+/// on their own line (```json to open, ``` to close), and the block's content
+/// may span multiple lines.
+fn last_fenced_envelope(text: &str) -> Option<Envelope> {
+    let mut found = None;
+    let mut buffer: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        match buffer.as_mut() {
+            None => {
+                if trimmed.starts_with("```json") {
+                    buffer = Some(String::new());
+                }
+            }
+            Some(acc) => {
+                if trimmed == "```" {
+                    if let Ok(e) = serde_json::from_str::<Envelope>(acc) {
+                        found = Some(e);
+                    }
+                    buffer = None;
+                } else {
+                    acc.push_str(line);
+                    acc.push('\n');
+                }
+            }
+        }
+    }
+    found
 }
 
 fn resolve(repository: &Path, rev: &str) -> Result<String, CanonicalError> {
@@ -1045,11 +1717,24 @@ fn resolve(repository: &Path, rev: &str) -> Result<String, CanonicalError> {
 /// must stay under the root and the required prefix, and the target must be a
 /// regular file within the size bound. A missing target is `Ok(None)`. This one
 /// gate guards every artifact, including the launcher, state and journal.
-fn read_confined(
+/// The outcome of reading a leaf or arbitral report: present with its text,
+/// absent, or identified on disk but beyond the read bound. The oversize case is
+/// kept distinct so the reader can surface the canonical reference with an
+/// explicit unavailable state instead of dropping an identified report.
+enum ReportRead {
+    Present(String),
+    Missing,
+    Oversize,
+}
+
+/// Resolve a confined artifact path to its canonical location, performing the
+/// path-escape, required-prefix and containment checks. `Ok(None)` means the
+/// artifact does not exist.
+fn resolve_confined(
     root: &Path,
     rel: &Path,
     require_prefix: Option<&str>,
-) -> Result<Option<String>, CanonicalError> {
+) -> Result<Option<PathBuf>, CanonicalError> {
     if rel.is_absolute()
         || rel.components().any(|c| {
             matches!(
@@ -1097,6 +1782,17 @@ fn read_confined(
             )));
         }
     }
+    Ok(Some(resolved))
+}
+
+fn read_confined(
+    root: &Path,
+    rel: &Path,
+    require_prefix: Option<&str>,
+) -> Result<Option<String>, CanonicalError> {
+    let Some(resolved) = resolve_confined(root, rel, require_prefix)? else {
+        return Ok(None);
+    };
     // Open and read through the shared bounded reader: it inspects the opened
     // descriptor (a FIFO, device or directory is rejected, not blocked on) and
     // bounds the read on that same descriptor, so neither the type check nor the
@@ -1121,6 +1817,44 @@ fn read_confined(
     Ok(Some(text))
 }
 
+/// Read a report, classifying an identified-but-oversize file distinctly from a
+/// missing one. A file that exists and is a regular file but exceeds the read
+/// bound is `Oversize`; a genuinely absent file is `Missing`. Any other
+/// descriptor problem (a FIFO, device or directory) is still an error.
+fn read_confined_report(root: &Path, rel: &Path) -> Result<ReportRead, CanonicalError> {
+    let Some(resolved) = resolve_confined(root, rel, Some("audits"))? else {
+        return Ok(ReportRead::Missing);
+    };
+    match a2a_core::bounded_read::read_file_bounded(&resolved, MAX_ARTIFACT_BYTES) {
+        Ok(Some(bytes)) => {
+            let text = String::from_utf8(bytes).map_err(|e| {
+                CanonicalError::Malformed(format!(
+                    "artifact is not valid UTF-8: {}: {e}",
+                    rel.display()
+                ))
+            })?;
+            Ok(ReportRead::Present(text))
+        }
+        Ok(None) => Ok(ReportRead::Missing),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            // An oversize regular file is identified but out of bound. A
+            // non-regular descriptor stays an error.
+            let oversize = std::fs::metadata(&resolved)
+                .map(|m| m.is_file() && m.len() > MAX_ARTIFACT_BYTES)
+                .unwrap_or(false);
+            if oversize {
+                Ok(ReportRead::Oversize)
+            } else {
+                Err(CanonicalError::Malformed(format!(
+                    "artifact is not a bounded regular file: {}: {e}",
+                    rel.display()
+                )))
+            }
+        }
+        Err(e) => Err(CanonicalError::Io(e)),
+    }
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(text: &str, what: &str) -> Result<T, CanonicalError> {
     serde_json::from_str(text).map_err(|e| CanonicalError::Malformed(format!("{what}: {e}")))
 }
@@ -1135,9 +1869,594 @@ fn parse_events(text: &Option<String>) -> Result<Vec<Envelope>, CanonicalError> 
         if line.is_empty() {
             continue;
         }
-        let e: Envelope = serde_json::from_str(line)
-            .map_err(|e| CanonicalError::Malformed(format!("event journal: {e}")))?;
-        events.push(e);
+        events.push(envelope_from_journal_line(line)?);
     }
     Ok(events)
+}
+
+/// Read one journal line as an envelope, accepting both forms the harness
+/// produces: an envelope wrapped as `{"event": {...}, "direction": ...,
+/// "logged_at": ...}` (the real runtime form), and a bare envelope object (the
+/// form existing fixtures use). Only the envelope itself is read; the surrounding
+/// bookkeeping fields are ignored.
+fn envelope_from_journal_line(line: &str) -> Result<Envelope, CanonicalError> {
+    let mut value: serde_json::Value = serde_json::from_str(line)
+        .map_err(|e| CanonicalError::Malformed(format!("event journal: {e}")))?;
+    let inner = match value.get_mut("event") {
+        Some(event) if event.is_object() => event.take(),
+        _ => value,
+    };
+    serde_json::from_value(inner)
+        .map_err(|e| CanonicalError::Malformed(format!("event journal: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    const RUN: &str = "qsc-us-900-abcd";
+    const US: &str = "QSC-US-900";
+    const IMPL: &str = "impl-agent";
+    const ARB: &str = "arb-agent";
+    const A1: &str = "leaf-one";
+    const A2: &str = "leaf-two";
+    const DOC: &str = "doc-900";
+
+    /// Knobs for building a synthetic multi/us plan round on disk, in the exact
+    /// section 10 shapes (child envelopes in review.json, fenced report
+    /// envelopes), so the reader is exercised against real forms without a harness.
+    struct MultiFixture {
+        decomposition: Option<&'static str>,
+        wrapped_journal: bool,
+        a1_kind: &'static str,
+        a2_kind: &'static str,
+        arb_kind: &'static str,
+        processed: bool,
+        corrupt_a1_digest: bool,
+        a1_bad_version: bool,
+        a1_divergent_scope: bool,
+        omit_final_event: bool,
+        arb_skip_a2_citation: bool,
+        arb_cross_citations: bool,
+    }
+
+    impl MultiFixture {
+        fn plan_changes() -> Self {
+            Self {
+                decomposition: Some("us"),
+                wrapped_journal: true,
+                a1_kind: "PLAN_APPROVED",
+                a2_kind: "PLAN_CHANGES_REQUESTED",
+                arb_kind: "PLAN_CHANGES_REQUESTED",
+                processed: true,
+                corrupt_a1_digest: false,
+                a1_bad_version: false,
+                a1_divergent_scope: false,
+                omit_final_event: false,
+                arb_skip_a2_citation: false,
+                arb_cross_citations: false,
+            }
+        }
+
+        fn write(&self, dir: &Path) {
+            let req_body = "# Requirements\n\nFrozen.\n";
+            let plan_body = "# Plan\n\nRevision one.\n";
+            let req_sha = content_hash(req_body);
+            let plan_sha = content_hash(plan_body);
+            let outer_id = "evt-outer";
+            let final_id = "evt-final";
+            let round_dir = "audits/plan/revision-01/evt-outer";
+            std::fs::create_dir_all(dir.join(round_dir)).unwrap();
+            std::fs::write(dir.join("requirements.md"), req_body).unwrap();
+            std::fs::write(dir.join("plan.md"), plan_body).unwrap();
+
+            let mut agents = json!({
+                "implementer": IMPL,
+                "auditor": ARB,
+                "arbitrator": ARB,
+                "auditors": { "a1": A1, "a2": A2 },
+            });
+            let mut launcher = json!({
+                "run_id": RUN,
+                "user_story": US,
+                "project": "Demo",
+                "repository": dir.to_string_lossy(),
+                "base_branch": "main",
+                "outline": { "document_id": DOC },
+                "agents": agents.take(),
+                "review_mode": "multi",
+                "agent_roles": {
+                    "a1": { "engine": "claude", "focus": "functional_correctness" },
+                    "a2": { "engine": "codex", "focus": "architecture_robustness" },
+                },
+                "outline_auto_writeback": false,
+            });
+            if let Some(d) = self.decomposition {
+                launcher["decomposition"] = json!(d);
+            }
+            std::fs::write(
+                dir.join("launcher.json"),
+                serde_json::to_vec_pretty(&launcher).unwrap(),
+            )
+            .unwrap();
+
+            let processed: Vec<&str> = if self.processed {
+                vec![final_id]
+            } else {
+                vec![]
+            };
+            let state = json!({
+                "status": "REVIEWING",
+                "requirements": { "sha256": req_sha, "snapshot": "requirements.md", "document_id": DOC },
+                "git": { "base_sha": "base" },
+                "plan": { "revision": 1, "sha256": plan_sha },
+                "code": { "iteration": 0 },
+                "processed_event_ids": processed,
+            });
+            std::fs::write(
+                dir.join("state.json"),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            )
+            .unwrap();
+
+            let outer = json!({
+                "event_id": outer_id, "type": "PLAN_REVIEW_REQUEST",
+                "run_id": RUN, "from": IMPL, "to": ARB, "user_story": US,
+                "requirements_sha256": req_sha, "plan_revision": 1, "plan_sha256": plan_sha,
+            });
+            // The outer verdict the arbiter decides and logs globally. It is the
+            // same envelope the review journal records as its final response, so
+            // the reader can tie the two together on every authoritative field.
+            let final_env = json!({
+                "event_id": final_id, "type": self.arb_kind,
+                "run_id": RUN, "from": ARB, "to": IMPL, "in_reply_to": outer_id,
+                "user_story": US, "requirements_sha256": req_sha,
+                "plan_revision": 1, "plan_sha256": plan_sha,
+                "artifact": format!("{round_dir}/arbitration.md"),
+            });
+            // The outer request is logged in the enveloped form (per the knob) and
+            // the outer verdict in the flat form, so the integration reader is
+            // exercised against both journal shapes at once.
+            let outer_line = if self.wrapped_journal {
+                json!({ "logged_at": "2026-12-28T00:00:00Z", "direction": "outbound", "event": outer.clone() })
+            } else {
+                outer.clone()
+            };
+            let journal_lines = if self.omit_final_event {
+                format!("{}\n", serde_json::to_string(&outer_line).unwrap())
+            } else {
+                format!(
+                    "{}\n{}\n",
+                    serde_json::to_string(&outer_line).unwrap(),
+                    serde_json::to_string(&final_env).unwrap(),
+                )
+            };
+            std::fs::write(dir.join("events.jsonl"), journal_lines).unwrap();
+
+            // Leaf a1. Its response may carry a mismatched plan digest or a
+            // user story that diverges from the external request, to prove the
+            // reader refuses a leaf whose scope does not match the external one.
+            let a1_plan_sha = if self.a1_bad_version {
+                "wrong-plan-sha".to_string()
+            } else {
+                plan_sha.clone()
+            };
+            let a1_user_story = if self.a1_divergent_scope {
+                "QSC-US-OTHER"
+            } else {
+                US
+            };
+            let (a1_resp, a1_sha) = self.write_leaf(
+                dir,
+                round_dir,
+                "a1",
+                A1,
+                "auditor-a1-claude.md",
+                outer_id,
+                self.a1_kind,
+                &req_sha,
+                &a1_plan_sha,
+                a1_user_story,
+            );
+            let a1_stored = if self.corrupt_a1_digest {
+                "deadbeef".to_string()
+            } else {
+                a1_sha
+            };
+            // Leaf a2.
+            let (a2_resp, a2_sha) = self.write_leaf(
+                dir,
+                round_dir,
+                "a2",
+                A2,
+                "auditor-a2-codex.md",
+                outer_id,
+                self.a2_kind,
+                &req_sha,
+                &plan_sha,
+                US,
+            );
+
+            // Arbitration. Each citation entry (one line) pairs a leaf's report
+            // file with its recorded digest. A knob omits the a2 citation to
+            // prove an uncited leaf is uncovered. Another knob crosses the
+            // digests between the two files: both file and both digest strings
+            // are present in the body, but no entry pairs a file with its own
+            // digest, which must not cover either role.
+            let (a1_digest, a2_digest) = if self.arb_cross_citations {
+                (a2_sha.clone(), a1_stored.clone())
+            } else {
+                (a1_stored.clone(), a2_sha.clone())
+            };
+            let a2_citation = if self.arb_skip_a2_citation {
+                String::new()
+            } else {
+                format!("Leaf a2 report auditor-a2-codex.md sha256 {a2_digest}\n")
+            };
+            let arb_body = format!(
+                "# Arbitration\n\nLeaf a1 report auditor-a1-claude.md sha256 {a1_digest}\n{a2_citation}\n```json\n{}\n```\n",
+                serde_json::to_string_pretty(&final_env).unwrap()
+            );
+            std::fs::write(dir.join(round_dir).join("arbitration.md"), &arb_body).unwrap();
+
+            let a1_req = child_request("a1", A1, outer_id, &req_sha, &plan_sha, self.a1_kind);
+            let a2_req = child_request("a2", A2, outer_id, &req_sha, &plan_sha, self.a2_kind);
+            let review = json!({
+                "run_id": RUN,
+                "status": "DECIDED",
+                "parent_request": outer,
+                "final_response": final_env,
+                "children": {
+                    "a1": { "request": a1_req, "delivery": "SENT", "response": a1_resp, "report_sha256": a1_stored },
+                    "a2": { "request": a2_req, "delivery": "SENT", "response": a2_resp, "report_sha256": a2_sha },
+                },
+            });
+            std::fs::write(
+                dir.join(round_dir).join("review.json"),
+                serde_json::to_vec_pretty(&review).unwrap(),
+            )
+            .unwrap();
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn write_leaf(
+            &self,
+            dir: &Path,
+            round_dir: &str,
+            role: &str,
+            name: &str,
+            file: &str,
+            outer_id: &str,
+            kind: &str,
+            req_sha: &str,
+            plan_sha: &str,
+            user_story: &str,
+        ) -> (Value, String) {
+            let resp = json!({
+                "event_id": format!("evt-{role}-resp"), "type": kind,
+                "run_id": RUN, "from": name, "to": ARB,
+                "in_reply_to": format!("evt-{role}-req"),
+                "parent_request_id": outer_id, "review_role": role,
+                "user_story": user_story, "requirements_sha256": req_sha,
+                "plan_revision": 1, "plan_sha256": plan_sha,
+                "artifact": format!("{round_dir}/{file}"),
+            });
+            let body = fenced_report(&format!("Leaf {role}"), &resp);
+            std::fs::write(dir.join(round_dir).join(file), &body).unwrap();
+            let sha = content_hash(&body);
+            (resp, sha)
+        }
+    }
+
+    fn child_request(
+        role: &str,
+        name: &str,
+        outer_id: &str,
+        req_sha: &str,
+        plan_sha: &str,
+        _kind: &str,
+    ) -> Value {
+        json!({
+            "event_id": format!("evt-{role}-req"), "type": "PLAN_REVIEW_REQUEST",
+            "run_id": RUN, "from": ARB, "to": name,
+            "parent_request_id": outer_id, "review_role": role,
+            "user_story": US, "requirements_sha256": req_sha,
+            "plan_revision": 1, "plan_sha256": plan_sha,
+        })
+    }
+
+    /// A report whose embedded response envelope is a pretty-printed fenced
+    /// ```json block, the real harness form.
+    fn fenced_report(title: &str, envelope: &Value) -> String {
+        format!(
+            "# {title}\n\nFindings and rationale.\n\n```json\n{}\n```\n",
+            serde_json::to_string_pretty(envelope).unwrap()
+        )
+    }
+
+    fn temp_run() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("a2a-multi-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_multi_plan_round_projects_two_independent_leaves_and_arbitration() {
+        let dir = temp_run();
+        MultiFixture::plan_changes().write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        assert!(run.is_multi_us());
+        let multi = run.multi_audit(&dir).unwrap();
+        assert_eq!(multi.rounds().len(), 1, "one plan round");
+        let round = &multi.rounds()[0];
+        assert_eq!(round.leaves.len(), 2, "two independent leaf reports");
+        // Identity and scope come from the pinned roles, not report prose.
+        let a1 = round.leaves.iter().find(|l| l.role == "a1").unwrap();
+        assert_eq!(a1.auditor, A1);
+        assert_eq!(a1.engine.as_deref(), Some("claude"));
+        assert_eq!(a1.focus.as_deref(), Some("functional_correctness"));
+        assert!(a1.body.as_ref().unwrap().contains("Leaf a1"));
+        // Divergent leaf verdicts are reported as diverged; arbitration present.
+        assert_eq!(round.comparison().code(), "diverged");
+        assert!(round.arbitration.is_some());
+        assert_eq!(round.status().code(), "processed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn same_verdict_type_with_different_findings_keeps_both_reports() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        // Both leaves request changes (on different findings, carried in their
+        // bodies); the arbiter resolves with justification.
+        fx.a1_kind = "PLAN_CHANGES_REQUESTED";
+        fx.a2_kind = "PLAN_CHANGES_REQUESTED";
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        assert_eq!(round.leaves.len(), 2);
+        assert_eq!(round.comparison().code(), "converged");
+        // Both report bodies are available so the reader surfaces the differing
+        // findings and the arbiter's resolution (the full trace, not a summary).
+        assert!(round.leaves.iter().all(|l| l.body.is_some()));
+        assert!(round.arbitration.as_ref().unwrap().body.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_leaf_whose_report_digest_mismatches_is_dropped() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        fx.corrupt_a1_digest = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        // Only the leaf whose bytes match its recorded digest survives.
+        assert_eq!(round.leaves.len(), 1);
+        assert_eq!(round.leaves[0].role, "a2");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unprocessed_outer_verdict_is_decided_local_not_confirmed() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        fx.processed = false;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        assert_eq!(round.status().code(), "decided_local");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_leaf_whose_response_version_mismatches_is_dropped() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        fx.a1_bad_version = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        // The leaf whose response carries the wrong plan digest is refused, even
+        // though its report re-hashes, so a mismatched version cannot slip in.
+        assert_eq!(round.leaves.len(), 1);
+        assert_eq!(round.leaves[0].role, "a2");
+        assert_eq!(round.status().code(), "collecting");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_leaf_whose_scope_diverges_from_the_external_request_is_dropped() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        // The a1 response carries a user story the external request did not set:
+        // its scope diverges from the external request, so it is refused.
+        fx.a1_divergent_scope = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        assert_eq!(round.leaves.len(), 1);
+        assert_eq!(round.leaves[0].role, "a2");
+        assert_eq!(round.status().code(), "collecting");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_outer_verdict_absent_from_the_global_journal_is_not_confirmed() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        // The id is in processed_event_ids, but the verdict is not logged
+        // globally: a local decision, never a received and confirmed one.
+        fx.omit_final_event = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        assert!(!round.arbitration.as_ref().unwrap().processed);
+        assert_eq!(round.status().code(), "decided_local");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_arbitration_not_citing_a_leaf_does_not_cover_it() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        fx.arb_skip_a2_citation = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        let arb = round.arbitration.as_ref().unwrap();
+        // Coverage comes from the body citing each leaf's digest, not the journal
+        // keys, so the uncited leaf is not covered and the round is not confirmed.
+        assert!(arb.covered_roles.contains(&"a1".to_string()));
+        assert!(!arb.covered_roles.contains(&"a2".to_string()));
+        assert_ne!(round.status().code(), "processed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn crossed_citations_pairing_a_file_with_the_wrong_digest_cover_no_role() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        // Both file names and both digests appear in the body, but each entry
+        // pairs a file with the other leaf's digest. No entry binds a report to
+        // its own digest, so neither role is covered and the round is unconfirmed.
+        fx.arb_cross_citations = true;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        let arb = round.arbitration.as_ref().unwrap();
+        assert!(arb.covered_roles.is_empty());
+        assert_ne!(round.status().code(), "processed");
+        assert!(round
+            .consolidation()
+            .unwrap_err()
+            .contains(&a2a_core::multi_audit::MultiAuditBlock::ArbitrationNotCoveringAllLeaves));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_manifest_without_decomposition_defaults_to_us() {
+        let dir = temp_run();
+        let mut fx = MultiFixture::plan_changes();
+        fx.decomposition = None;
+        fx.write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        assert_eq!(run.decomposition(), "us");
+        assert!(run.is_multi_us());
+        // The round still reads intact from the historical manifest.
+        assert_eq!(run.multi_audit(&dir).unwrap().rounds().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn both_enveloped_and_flat_journal_lines_are_parsed() {
+        let outer = json!({
+            "event_id": "evt-x", "type": "PLAN_REVIEW_REQUEST", "from": IMPL, "to": ARB,
+        });
+        let wrapped = json!({ "logged_at": "t", "direction": "outbound", "event": outer.clone() });
+        let from_wrapped =
+            envelope_from_journal_line(&serde_json::to_string(&wrapped).unwrap()).unwrap();
+        let from_flat =
+            envelope_from_journal_line(&serde_json::to_string(&outer).unwrap()).unwrap();
+        assert_eq!(from_wrapped.event_id.as_deref(), Some("evt-x"));
+        assert_eq!(from_wrapped.kind, "PLAN_REVIEW_REQUEST");
+        assert_eq!(from_flat.event_id.as_deref(), Some("evt-x"));
+        assert_eq!(from_flat.kind, "PLAN_REVIEW_REQUEST");
+    }
+
+    #[test]
+    fn report_envelope_reads_fenced_and_single_line_forms() {
+        let env = json!({ "event_id": "evt-y", "type": "PLAN_APPROVED", "from": ARB });
+        let fenced = fenced_report("Leaf", &env);
+        assert_eq!(
+            report_envelope(&fenced).unwrap().event_id.as_deref(),
+            Some("evt-y")
+        );
+        let single = format!("# R\n\n{}\n", serde_json::to_string(&env).unwrap());
+        assert_eq!(
+            report_envelope(&single).unwrap().event_id.as_deref(),
+            Some("evt-y")
+        );
+    }
+
+    // Compatibility against a run the harness actually produced, read in place.
+    // Ignored in CI (the autonomous suite above stands alone on synthetic
+    // fixtures); the bounded compatibility recette runs it with `--ignored` in
+    // an environment that has such a run, pointing A2A_REAL_MULTI_SAMPLE at it.
+    #[test]
+    #[ignore = "requires a real harness multi run; run in the compatibility recette"]
+    fn a_real_harness_multi_run_reads_in_place() {
+        let sample = std::env::var("A2A_REAL_MULTI_SAMPLE")
+            .unwrap_or_else(|_| "/home/dimtech/Desktop/Geoffrey/.a2a/qsc/QSC-US-130".to_string());
+        let dir = PathBuf::from(&sample);
+        let run = CanonicalRun::load(&dir).expect("load real sample");
+        assert!(
+            run.is_multi_us(),
+            "sample is multi/us (decomposition defaulted)"
+        );
+        // The reader binds to the run's real repository, exactly as the daemon
+        // does, so the code round's submitted commit resolves. Read it from the
+        // sample's own manifest.
+        let launcher: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("launcher.json")).unwrap())
+                .unwrap();
+        let repo = PathBuf::from(launcher["repository"].as_str().expect("repository"));
+        let multi = run.multi_audit(&repo).expect("project the real run");
+        // The reader projects the current chain's rounds. Both the plan and the
+        // code round of this run decided; each carries two independent leaf
+        // reports whose bytes match their recorded digests (a mismatch drops the
+        // leaf, so two present means two validated) and an arbitral report that
+        // covers both roles and is readable in full.
+        for kind in ["plan", "code"] {
+            let round = multi
+                .rounds()
+                .iter()
+                .find(|r| r.kind.code() == kind)
+                .unwrap_or_else(|| panic!("a {kind} round"));
+            assert_eq!(round.leaves.len(), 2, "{kind}: two independent leaves");
+            assert!(
+                matches!(round.comparison().code(), "converged" | "diverged"),
+                "{kind}: a recognized verdict comparison"
+            );
+            assert!(
+                round.leaves.iter().all(|l| l.body.is_some()),
+                "{kind}: both leaf reports readable"
+            );
+            let a = round
+                .arbitration
+                .as_ref()
+                .unwrap_or_else(|| panic!("{kind}: arbitration present"));
+            assert!(a.body.is_some(), "{kind}: arbitral report readable in full");
+            assert!(
+                a.covered_roles.contains(&"a1".to_string())
+                    && a.covered_roles.contains(&"a2".to_string()),
+                "{kind}: the arbiter covers both leaves"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrapped_outer_request_is_located_and_names_the_round_directory() {
+        // The enveloped journal form must still let the reader find the outer
+        // request and derive the review-local directory from its event id.
+        let dir = temp_run();
+        MultiFixture::plan_changes().write(&dir);
+        let run = CanonicalRun::load(&dir).unwrap();
+        let multi = run.multi_audit(&dir).unwrap();
+        let round = &multi.rounds()[0];
+        assert_eq!(round.outer_request_id, "evt-outer");
+        assert_eq!(round.kind.code(), "plan");
+        assert_eq!(round.index, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

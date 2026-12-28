@@ -3,11 +3,12 @@
 // so the browser preview and tests work without a daemon. The cycle is read
 // only: no endpoint accepts a verdict, so the UI cannot approve its own run.
 import { invoke } from './bridge';
-import type { ConcludeOutcome, ReviewCycleView } from './types';
+import type { ConcludeOutcome, MultiAuditView, ReviewCycleView } from './types';
 
 // Bind a launched flow to the canonical run directory that carries its review
 // evidence. The binding is verified by the daemon (content, repository, base,
-// topology, confinement); a mismatch is refused.
+// exact topology, confinement); a single flow cannot bind a multi run or the
+// reverse. Serves both the single cycle and the multi-audit projection.
 export function attachFlowRun(
   runId: string,
   runDirectory: string,
@@ -19,6 +20,14 @@ export function attachFlowRun(
 // unattached; an unsupported topology reads supported:false.
 export function flowCycle(runId: string): Promise<ReviewCycleView> {
   return invoke<ReviewCycleView>('flow_cycle', { runId });
+}
+
+// Read the derived multi-audit projection for a run (protocol section 10).
+// Before any attachment it reads as unattached; a run that is not multi/us
+// reads supported:false. The projection is read only: the daemon posts no
+// verdict and consolidates nothing itself.
+export function flowAudits(runId: string): Promise<MultiAuditView> {
+  return invoke<MultiAuditView>('flow_audits', { runId });
 }
 
 // Conclude a run against its authorized writeback target. The daemon never

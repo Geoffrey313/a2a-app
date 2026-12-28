@@ -17,6 +17,7 @@ use a2a_core::hosts::{
     health_from_probe, is_stale, Executor, Host, HostHealth, HostInput, HostKind, HostPatch,
     ProbeOutcome,
 };
+use a2a_core::multi_audit::MultiAuditRound;
 use a2a_core::preferences::{Preferences, PreferencesPatch};
 use a2a_core::projects::{
     HostPolicy, LaunchIntent, Project, ProjectError, ProjectInput, ProjectPatch, ProjectRegistry,
@@ -41,10 +42,11 @@ use crate::agents_store::AgentsStore;
 use crate::canonical_run::{CanonicalError, CanonicalRun};
 use crate::config::DaemonConfig;
 use crate::dto::{
-    AgentExport, AttachedSpec, ConcludeOutcome, DiagnosticsReport, EvidenceView, FlowExport,
-    FlowLaunchRequest, FlowRunView, HostDiagnostic, HostView, LaunchOutcome, PreflightView,
-    ReviewCycleView, ReviewPhaseView, SessionHandshake, SessionLogView, StateView, TemplateExport,
-    WorkspaceExport, WritebackStateView, PROTOCOL_VERSION,
+    AgentExport, ArbitrationReportView, AttachedSpec, AuditRoundView, ConcludeOutcome,
+    DiagnosticsReport, EvidenceView, FlowExport, FlowLaunchRequest, FlowRunView, HostDiagnostic,
+    HostView, LaunchOutcome, LeafReportView, MultiAuditView, PreflightView, ReviewCycleView,
+    ReviewPhaseView, SessionHandshake, SessionLogView, StateView, TemplateExport, WorkspaceExport,
+    WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
 use crate::herdr::{
@@ -1071,6 +1073,18 @@ impl AppState {
         manifest.review_mode == ReviewMode::Single && manifest.decomposition == Decomposition::Us
     }
 
+    fn is_multi_us(manifest: &LaunchManifest) -> bool {
+        manifest.review_mode == ReviewMode::Multi && manifest.decomposition == Decomposition::Us
+    }
+
+    /// Whether the flow is us-decomposed (single or multi), the topologies the
+    /// review features attach. Tickets decomposition stays out of scope.
+    fn is_us(manifest: &LaunchManifest) -> bool {
+        manifest.decomposition == Decomposition::Us
+            && (manifest.review_mode == ReviewMode::Single
+                || manifest.review_mode == ReviewMode::Multi)
+    }
+
     /// Bind an application flow to a canonical harness run directory. The
     /// binding is verified by content: the run's frozen requirements snapshot
     /// must re-hash to the launch-pinned `spec_sha256`, and the canonical
@@ -1085,7 +1099,9 @@ impl AppState {
         let record = self
             .committed_flow(app_run_id)
             .ok_or(ReviewError::UnknownRun)?;
-        if !Self::is_single_us(&record.manifest) {
+        // Only us-decomposed flows attach, in single or multi mode. Tickets
+        // decomposition stays out of scope.
+        if !Self::is_us(&record.manifest) {
             return Err(ReviewError::UnsupportedTopology);
         }
         let root = std::fs::canonicalize(run_directory).map_err(|_| ReviewError::PathNotAllowed)?;
@@ -1100,8 +1116,17 @@ impl AppState {
                 .map(|p| p.name.clone())
         };
         let run = CanonicalRun::load(&root)?;
-        if !run.is_single_us() {
+        if !run.is_us() {
             return Err(ReviewError::UnsupportedTopology);
+        }
+        // The flow and the canonical run must share the exact topology, so a flow
+        // launched single is never bound to a multi run or the reverse.
+        if run.review_mode() != record.manifest.review_mode.as_str()
+            || run.decomposition() != record.manifest.decomposition.as_str()
+        {
+            return Err(ReviewError::AttachMismatch(
+                "review topology differs".into(),
+            ));
         }
         let src = &record.manifest.source;
         let launcher = run.launcher();
@@ -1142,6 +1167,11 @@ impl AppState {
         // So a refused candidate never replaces the attachment or drops a trace.
         let repo = Path::new(&record.manifest.source.repository);
         run.cycle_inputs(repo)?;
+        // A multi run must also read as a multi-audit projection before any
+        // durable effect, so a malformed review-local journal is refused here.
+        if run.is_multi_us() {
+            run.multi_audit(repo)?;
+        }
 
         // Re-pointing a flow at a different canonical run is refused, not silently
         // swapped. The store compares and inserts under one lock, so the decision
@@ -1281,6 +1311,47 @@ impl AppState {
             published_document,
         };
         Ok(cycle_view)
+    }
+
+    /// Derive the multi-audit projection of a run from its attached canonical
+    /// run (protocol section 10). An unsupported topology (not multi/us) or an
+    /// unattached flow returns a view that says so rather than an error, so the
+    /// Reviews section can offer its own attach affordance and guide the user.
+    pub fn flow_audits(&self, app_run_id: &str) -> Result<MultiAuditView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        let view = self.flow_run_view(&record);
+        let supported = Self::is_multi_us(&record.manifest);
+        let attachment = self.inner.reviews.attachment(app_run_id);
+
+        let mut audit_view = MultiAuditView {
+            app_run_id: app_run_id.to_string(),
+            flow_id: view.flow_id.clone(),
+            attached: false,
+            run_directory: None,
+            review_mode: view.review_mode,
+            decomposition: view.decomposition,
+            supported,
+            rounds: Vec::new(),
+        };
+
+        let (Some(att), true) = (attachment, supported) else {
+            return Ok(audit_view);
+        };
+
+        let run = self.reopen_attached(&att)?;
+        // The attached run's topology must still be multi/us.
+        if !run.is_multi_us() {
+            return Ok(audit_view);
+        }
+        let repo = Path::new(&record.manifest.source.repository);
+        let multi = run.multi_audit(repo)?;
+
+        audit_view.attached = true;
+        audit_view.run_directory = Some(att.run_directory.clone());
+        audit_view.rounds = multi.rounds().iter().map(build_audit_round_view).collect();
+        Ok(audit_view)
     }
 
     /// Conclude a run by verifying the canonical writeback result and recording
@@ -2223,6 +2294,53 @@ fn non_empty(s: &str) -> Option<String> {
 }
 
 /// Build the per-phase timeline, with the evidence read from the canonical run.
+/// Project one validated multi-audit round into its wire view, computing the
+/// verdict comparison, the processing status and the consolidation blocks from
+/// the pure `multi_audit` module.
+fn build_audit_round_view(round: &MultiAuditRound) -> AuditRoundView {
+    let blocks = match round.consolidation() {
+        Ok(_) => Vec::new(),
+        Err(bs) => bs.iter().map(|b| b.code().to_string()).collect(),
+    };
+    let leaves = round
+        .leaves
+        .iter()
+        .map(|l| LeafReportView {
+            role: l.role.clone(),
+            auditor: l.auditor.clone(),
+            engine: l.engine.clone(),
+            focus: l.focus.clone(),
+            verdict: l.verdict.code().to_string(),
+            report_ref: l.report_ref.clone(),
+            report_sha256: l.report_sha256.clone(),
+            available: l.body.is_some(),
+            body: l.body.clone(),
+        })
+        .collect();
+    let arbitration = round.arbitration.as_ref().map(|a| ArbitrationReportView {
+        arbitrator: a.arbitrator.clone(),
+        verdict: a.verdict.code().to_string(),
+        report_ref: a.report_ref.clone(),
+        report_sha256: a.report_sha256.clone(),
+        processed: a.processed,
+        covered_roles: a.covered_roles.clone(),
+        available: a.body.is_some(),
+        body: a.body.clone(),
+    });
+    AuditRoundView {
+        kind: round.kind.code().to_string(),
+        index: round.index,
+        outer_request_id: round.outer_request_id.clone(),
+        status: round.status().code().to_string(),
+        comparison: round.comparison().code().to_string(),
+        commit: round.commit.clone(),
+        expected_roles: round.expected_roles.clone(),
+        leaves,
+        arbitration,
+        blocks,
+    }
+}
+
 fn build_phase_views(cycle: &ReviewCycle, wb: &WritebackOutcome) -> Vec<ReviewPhaseView> {
     let inputs = cycle.inputs();
     Phase::ORDER
@@ -2404,6 +2522,7 @@ pub mod test_support {
             role_files: BTreeMap::from([
                 ("implementer".to_string(), "implementer.md".to_string()),
                 ("auditor".to_string(), "auditor.md".to_string()),
+                ("arbitrator".to_string(), "arbitrator.md".to_string()),
             ]),
             protocol_file: "protocol.md".to_string(),
             parameters,
@@ -2417,6 +2536,7 @@ pub mod test_support {
             ("protocol.md".to_string(), "protocol".to_string()),
             ("implementer.md".to_string(), "impl".to_string()),
             ("auditor.md".to_string(), "audit".to_string()),
+            ("arbitrator.md".to_string(), "arbitrate".to_string()),
         ])
     }
 
@@ -2471,6 +2591,26 @@ pub mod test_support {
                 template_revision: 1,
                 manifest_sha256: self.manifest_sha.clone(),
                 roles,
+                tracker: None,
+                writeback: false,
+                prepared_source: prepared,
+            }
+        }
+
+        /// A multi/us launch request for the seeded facts. Multi review resolves
+        /// the implementer, two independent auditors and the arbitrator from the
+        /// global engine preferences the seeding assigns.
+        pub fn request_multi(&self, prepared: Option<ResolvedSource>) -> FlowLaunchRequest {
+            FlowLaunchRequest {
+                project_id: self.project_id.clone(),
+                spec_source: self.spec_path.clone(),
+                review_mode: ReviewMode::Multi,
+                decomposition: Decomposition::Us,
+                host_id: self.host_id.clone(),
+                template_id: self.template_id.clone(),
+                template_revision: 1,
+                manifest_sha256: self.manifest_sha.clone(),
+                roles: BTreeMap::new(),
                 tracker: None,
                 writeback: false,
                 prepared_source: prepared,
@@ -2561,9 +2701,15 @@ pub mod test_support {
             let p2 = agents
                 .create_profile(profile("aud", EngineKind::Codex))
                 .unwrap();
+            // Assign every product role an engine, so a multi launch (which needs
+            // A1, A2 and the arbitrator in addition to the single roles) resolves
+            // from the global preferences just as a single launch does.
             let by_role = BTreeMap::from([
                 (Role::Implementer, p1.id.clone()),
                 (Role::Auditor, p2.id.clone()),
+                (Role::A1, p1.id.clone()),
+                (Role::A2, p2.id.clone()),
+                (Role::Arbitrator, p2.id.clone()),
             ]);
             agents.set_assignments(RoleAssignments { by_role }).unwrap();
         }
@@ -3087,21 +3233,232 @@ mod review_tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    // Launch a committed multi/us flow and return the run id, the resolved spec
+    // body whose hash the launch pinned, the workspace base and the repository,
+    // mirroring `launched()` for the single topology.
+    async fn launched_multi() -> (AppState, String, String, PathBuf, PathBuf) {
+        let s = seeded();
+        let dry = s.app.preflight_flow(s.request_multi(None)).await.unwrap();
+        assert!(dry.ok, "multi dry run: {:?}", dry.failures);
+        let outcome = s
+            .app
+            .launch_flow(s.request_multi(Some(dry.resolved_source.clone())))
+            .await
+            .unwrap();
+        let run_id = outcome.run.expect("launched").run_id;
+        let base = s.dir.parent().unwrap().to_path_buf();
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        (s.app, run_id, body, base, s.repo.clone())
+    }
+
+    // Write a complete multi/us canonical run (protocol section 10) that binds to
+    // the launched flow: a review-local journal with two independent leaf reports
+    // and an arbitral decision whose body cites each leaf's digest, the outer
+    // request and verdict logged globally, and a frozen snapshot that reproduces
+    // the launch-pinned spec hash. Returns the review-local directory.
+    fn write_multi_run(dir: &Path, repo: &Path, body: &str) {
+        const ARB: &str = "arb-agent";
+        const A1: &str = "leaf-one";
+        const A2: &str = "leaf-two";
+        const CANON: &str = "canon-multi-019";
+        const US: &str = "A2A-US-019";
+        let round_dir = "audits/plan/revision-01/evt-outer";
+        std::fs::create_dir_all(dir.join(round_dir)).unwrap();
+        std::fs::write(dir.join("requirements.md"), body).unwrap();
+        std::fs::write(dir.join("plan.md"), PLAN_BODY).unwrap();
+        let req_sha = content_hash(body);
+        let plan_sha = content_hash(PLAN_BODY);
+        let base = head_sha(repo);
+
+        let launcher = serde_json::json!({
+            "run_id": CANON,
+            "user_story": US,
+            "project": "Demo",
+            "repository": repo.to_string_lossy(),
+            "base_branch": "main",
+            "outline": { "document_id": DOC },
+            "agents": {
+                "implementer": IMPL, "auditor": ARB, "arbitrator": ARB,
+                "auditors": { "a1": A1, "a2": A2 },
+            },
+            "review_mode": "multi",
+            "decomposition": "us",
+            "agent_roles": {
+                "a1": { "engine": "claude", "focus": "functional_correctness" },
+                "a2": { "engine": "codex", "focus": "architecture_robustness" },
+            },
+            "outline_auto_writeback": false,
+        });
+        std::fs::write(
+            dir.join("launcher.json"),
+            serde_json::to_vec_pretty(&launcher).unwrap(),
+        )
+        .unwrap();
+
+        let state = serde_json::json!({
+            "status": "REVIEWING",
+            "requirements": { "sha256": req_sha, "snapshot": "requirements.md", "document_id": DOC },
+            "git": { "base_sha": base },
+            "plan": { "revision": 1, "sha256": plan_sha },
+            "code": { "iteration": 0 },
+            "processed_event_ids": ["evt-final"],
+        });
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        let outer = serde_json::json!({
+            "event_id": "evt-outer", "type": "PLAN_REVIEW_REQUEST",
+            "run_id": CANON, "from": IMPL, "to": ARB, "user_story": US,
+            "requirements_sha256": req_sha, "plan_revision": 1, "plan_sha256": plan_sha,
+        });
+        let final_env = serde_json::json!({
+            "event_id": "evt-final", "type": "PLAN_CHANGES_REQUESTED",
+            "run_id": CANON, "from": ARB, "to": IMPL, "in_reply_to": "evt-outer",
+            "user_story": US, "requirements_sha256": req_sha,
+            "plan_revision": 1, "plan_sha256": plan_sha,
+            "artifact": format!("{round_dir}/arbitration.md"),
+        });
+        let wrapped_outer = serde_json::json!({
+            "logged_at": "2026-12-28T00:00:00Z", "direction": "outbound", "event": outer.clone(),
+        });
+        std::fs::write(
+            dir.join("events.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&wrapped_outer).unwrap(),
+                serde_json::to_string(&final_env).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        // One leaf: its response, immutable report embedding that exact response,
+        // and the digest the journal records. Returns (response, child, digest).
+        let leaf = |role: &str, name: &str, file: &str, kind: &str| {
+            let resp = serde_json::json!({
+                "event_id": format!("evt-{role}-resp"), "type": kind,
+                "run_id": CANON, "from": name, "to": ARB,
+                "in_reply_to": format!("evt-{role}-req"),
+                "parent_request_id": "evt-outer", "review_role": role,
+                "user_story": US, "requirements_sha256": req_sha,
+                "plan_revision": 1, "plan_sha256": plan_sha,
+                "artifact": format!("{round_dir}/{file}"),
+            });
+            let report = format!(
+                "# Leaf {role}\n\nFindings and rationale.\n\n```json\n{}\n```\n",
+                serde_json::to_string_pretty(&resp).unwrap()
+            );
+            std::fs::write(dir.join(round_dir).join(file), &report).unwrap();
+            let request = serde_json::json!({
+                "event_id": format!("evt-{role}-req"), "type": "PLAN_REVIEW_REQUEST",
+                "run_id": CANON, "from": ARB, "to": name,
+                "parent_request_id": "evt-outer", "review_role": role,
+                "user_story": US, "requirements_sha256": req_sha,
+                "plan_revision": 1, "plan_sha256": plan_sha,
+            });
+            let child = serde_json::json!({
+                "request": request, "delivery": "SENT", "response": resp,
+                "report_sha256": content_hash(&report),
+            });
+            (child, content_hash(&report))
+        };
+
+        let (a1_child, a1_sha) = leaf("a1", A1, "auditor-a1-claude.md", "PLAN_APPROVED");
+        let (a2_child, a2_sha) = leaf("a2", A2, "auditor-a2-codex.md", "PLAN_CHANGES_REQUESTED");
+
+        let arb_body = format!(
+            "# Arbitration\n\nLeaf a1 report auditor-a1-claude.md sha256 {a1_sha}\nLeaf a2 report auditor-a2-codex.md sha256 {a2_sha}\n\n```json\n{}\n```\n",
+            serde_json::to_string_pretty(&final_env).unwrap()
+        );
+        std::fs::write(dir.join(round_dir).join("arbitration.md"), &arb_body).unwrap();
+
+        let review = serde_json::json!({
+            "run_id": CANON,
+            "status": "DECIDED",
+            "parent_request": outer,
+            "final_response": final_env,
+            "children": { "a1": a1_child, "a2": a2_child },
+        });
+        std::fs::write(
+            dir.join(round_dir).join("review.json"),
+            serde_json::to_vec_pretty(&review).unwrap(),
+        )
+        .unwrap();
+    }
+
+    // The successful native path for a multi review: a committed multi/us flow is
+    // attached to a canonical multi run, and the multi-audit projection reads
+    // back over the same boundary with two independent leaves and a confirmed
+    // arbitral decision. This exercises attach_run and flow_audits together, not
+    // the round reader alone.
     #[tokio::test]
-    async fn a_multi_canonical_run_is_unsupported() {
+    async fn attach_multi_binds_and_flow_audits_reads_two_leaves_and_a_decision() {
+        let (app, run_id, body, base, repo) = launched_multi().await;
+        let dir = canon_dir(&base);
+        write_multi_run(&dir, &repo, &body);
+
+        // Attach binds the flow to the canonical multi run. The returned single
+        // cycle reads unsupported for a multi topology; the multi projection is
+        // the view that reflects the binding.
+        app.attach_run(&run_id, &dir.to_string_lossy())
+            .expect("attach a multi run");
+
+        let audit = app.flow_audits(&run_id).expect("read the multi projection");
+        assert!(audit.supported && audit.attached);
+        assert_eq!(audit.review_mode, ReviewMode::Multi);
+        assert_eq!(audit.rounds.len(), 1, "one plan round");
+        let round = &audit.rounds[0];
+        assert_eq!(round.leaves.len(), 2, "two independent leaves");
+        assert!(round.leaves.iter().any(|l| l.role == "a1" && l.available));
+        assert!(round.leaves.iter().any(|l| l.role == "a2" && l.available));
+        assert_eq!(round.comparison, "diverged");
+        let arb = round.arbitration.as_ref().expect("an arbitral decision");
+        assert!(arb.available, "the arbitral report is readable in full");
+        assert!(
+            arb.covered_roles.contains(&"a1".to_string())
+                && arb.covered_roles.contains(&"a2".to_string()),
+            "the decision covers both leaves"
+        );
+        // The verdict is logged globally and processed, so it reads as confirmed.
+        assert!(arb.processed);
+        assert_eq!(round.status, "processed");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn attach_refuses_a_topology_the_flow_does_not_share() {
+        // The launched flow is single/us. A tickets-decomposed run is out of
+        // scope entirely; a multi run is us-decomposed but the wrong review mode,
+        // so it is refused as a topology mismatch rather than bound to a single
+        // flow.
         let (app, run_id, body, base, repo) = launched().await;
-        for mode in ["multi", "us-tickets"] {
-            let dir = canon_dir(&base);
-            let mut fx = Fixture::complete(&repo, &body);
-            if mode == "multi" {
-                fx.review_mode = "multi".into();
-            } else {
-                fx.decomposition = "tickets".into();
-            }
-            fx.write(&dir, &repo);
-            let err = app.attach_run(&run_id, &dir.to_string_lossy()).unwrap_err();
-            assert!(matches!(err, ReviewError::UnsupportedTopology), "{err:?}");
-        }
+
+        let tickets_dir = canon_dir(&base);
+        let mut tickets = Fixture::complete(&repo, &body);
+        tickets.decomposition = "tickets".into();
+        tickets.write(&tickets_dir, &repo);
+        let err = app
+            .attach_run(&run_id, &tickets_dir.to_string_lossy())
+            .unwrap_err();
+        assert!(matches!(err, ReviewError::UnsupportedTopology), "{err:?}");
+
+        let multi_dir = canon_dir(&base);
+        let mut multi = Fixture::complete(&repo, &body);
+        multi.review_mode = "multi".into();
+        multi.write(&multi_dir, &repo);
+        let err = app
+            .attach_run(&run_id, &multi_dir.to_string_lossy())
+            .unwrap_err();
+        assert!(matches!(err, ReviewError::AttachMismatch(_)), "{err:?}");
+
         std::fs::remove_dir_all(&base).ok();
     }
 

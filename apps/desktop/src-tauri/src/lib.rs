@@ -37,10 +37,10 @@ use a2a_daemon::config::{DaemonConfig, EnvInputs};
 use a2a_daemon::dto::{
     AttachRequest, AttachedSpec, AttachedSpecView, ConcludeOutcome, ConcludeRequest,
     DiagnosticsReport, EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView,
-    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
-    ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary, StateView,
-    ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
-    WorkspaceExport,
+    ImportWorkflowRequest, LaunchOutcome, MultiAuditView, NewVersionRequest, PreflightView,
+    ResolvedSpec, ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
+    StateView, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary,
+    WorkflowVersionMeta, WorkspaceExport,
 };
 use a2a_daemon::skills_store::SkillInput;
 use a2a_daemon::tickets_store::{TicketInput, TicketPatch};
@@ -697,6 +697,16 @@ async fn flow_cycle(
 }
 
 #[tauri::command]
+async fn flow_audits(
+    state: State<'_, DesktopState>,
+    run_id: String,
+) -> Result<MultiAuditView, CommandError> {
+    client::flow_audits(&state.client, &state.base, &run_id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 async fn conclude_flow(
     state: State<'_, DesktopState>,
     run_id: String,
@@ -1149,6 +1159,7 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             list_flows,
             attach_flow_run,
             flow_cycle,
+            flow_audits,
             conclude_flow,
             confirm_workspace_folder,
             add_worktree,
@@ -1488,6 +1499,17 @@ mod tests {
         assert_eq!(cycle.app_run_id, run_id);
         assert!(!cycle.attached);
         assert!(cycle.supported);
+
+        // The multi-audit projection crosses the same boundary: this run is
+        // single/us, so it reads as unattached and not multi-supported.
+        let audits: MultiAuditView = serde_json::from_value(body_json(
+            invoke(&webview, "flow_audits", json!({ "runId": run_id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(audits.app_run_id, run_id);
+        assert!(!audits.attached);
+        assert!(!audits.supported);
+        assert!(audits.rounds.is_empty());
 
         let attach_err = invoke(
             &webview,

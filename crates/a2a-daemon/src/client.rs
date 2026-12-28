@@ -25,10 +25,11 @@ use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest, ConcludeOutcome,
     ConcludeRequest, DiagnosticsReport, EngineProfileDto, EventsPage, FlowLaunchRequest,
-    FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView,
-    ResolvedSpec, ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
-    SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest,
-    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorkspaceExport, WorktreeRemoveRequest,
+    FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome, MultiAuditView, NewVersionRequest,
+    PreflightView, ResolvedSpec, ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail,
+    SkillSummary, SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome,
+    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorkspaceExport,
+    WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
 use crate::tickets_store::{TicketInput, TicketPatch};
@@ -803,6 +804,19 @@ pub async fn flow_cycle(
 ) -> Result<ReviewCycleView, ClientError> {
     let resp = client
         .get(format!("{base}/api/v1/flows/{run_id}/cycle"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// The multi-audit projection of a run.
+pub async fn flow_audits(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<MultiAuditView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/audits"))
         .send()
         .await?;
     decode_json(resp).await

@@ -2,7 +2,10 @@ import { useState } from 'react';
 import { Badge, Button, Card, Input, StatusIndicator } from '../primitives';
 import type { Status } from '../primitives';
 import type { SingleReview } from './useSingleReview';
+import { MultiAuditReviews } from '../reviews/MultiAuditReviews';
+import type { FlowReviews } from '../reviews/useFlowReviews';
 import type {
+  MultiAuditView,
   PhaseStatus,
   ReviewCycleView,
   ReviewPhase,
@@ -89,7 +92,41 @@ function PhaseRow({ phase }: { phase: ReviewPhaseView }) {
 
 /// The attached run's context, shown in the shell inspector beside the
 /// timeline (DD9): where the canonical run lives and its authorized target.
-export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
+/// The panel follows the run's active mode: for a multi review it reads the
+/// multi-audit projection, so its attach state never contradicts the Reviews
+/// section shown in the centre. For a single review it reads the single cycle.
+export function RunContextBody({
+  cycle,
+  audit,
+}: {
+  cycle: ReviewCycleView | null;
+  audit?: MultiAuditView | null;
+}) {
+  if (audit && audit.supported) {
+    if (!audit.attached) {
+      return (
+        <p className={styles.help}>
+          Attach a canonical run to see its context here.
+        </p>
+      );
+    }
+    return (
+      <dl className={styles.context}>
+        <dt>Flow</dt>
+        <dd className={styles.mono}>{audit.flow_id}</dd>
+        <dt>Topology</dt>
+        <dd>
+          {audit.review_mode} · {audit.decomposition}
+        </dd>
+        {audit.run_directory && (
+          <>
+            <dt>Run directory</dt>
+            <dd className={styles.mono}>{audit.run_directory}</dd>
+          </>
+        )}
+      </dl>
+    );
+  }
   if (!cycle || !cycle.attached) {
     return (
       <p className={styles.help}>
@@ -136,19 +173,36 @@ export function RunContextBody({ cycle }: { cycle: ReviewCycleView | null }) {
 export interface SingleReviewScreenProps {
   runId: string;
   review: SingleReview;
+  // The multi-audit projection for the same run. Rendered in place of the
+  // single cycle when the run is a multi review; carries its own attach
+  // affordance, so multi attachment is reachable from Run details.
+  reviews?: FlowReviews;
   onClose?: () => void;
 }
 
-export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScreenProps) {
+export function SingleReviewScreen({ runId, review, reviews, onClose }: SingleReviewScreenProps) {
   const { cycle, loadError, actionError, busy, reload, attach, conclude } = review;
   const [directory, setDirectory] = useState('');
+  const isMulti = cycle?.review_mode === 'multi';
+
+  // Refresh reloads the projection the active mode actually shows. The single
+  // cycle is always reloaded (it carries the run's mode); for a multi review
+  // the multi-audit projection is reloaded too, so a verdict that arrives while
+  // this page stays open becomes visible without reopening the run.
+  const refreshing = busy || (isMulti && reviews ? reviews.busy : false);
+  const handleRefresh = () => {
+    void reload();
+    if (isMulti && reviews) {
+      void reviews.reload();
+    }
+  };
 
   return (
     <div className={styles.screen}>
       <header className={styles.header}>
         <h2 className={styles.heading}>Run details</h2>
         <span className={styles.mono}>{runId}</span>
-        <Button variant="default" onClick={() => void reload()} loading={busy}>
+        <Button variant="default" onClick={handleRefresh} loading={refreshing}>
           Refresh
         </Button>
         {onClose && (
@@ -169,7 +223,9 @@ export function SingleReviewScreen({ runId, review, onClose }: SingleReviewScree
         </p>
       )}
 
-      {cycle && !cycle.supported && (
+      {cycle && isMulti && reviews && <MultiAuditReviews reviews={reviews} />}
+
+      {cycle && !cycle.supported && !isMulti && (
         <Card>
           <p role="alert" className={styles.error}>
             The single-review cycle is unavailable for this topology.
