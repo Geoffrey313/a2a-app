@@ -6,17 +6,21 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type { Project } from '../projects/types';
 import type {
+  ActionItem,
+  ArtifactReadView,
   EngineProfileDto,
   EngineType,
   ExecSession,
   Failure,
   FlowLaunchRequest,
   FlowRunView,
+  FlowState,
   HostInput,
   HostView,
   ImportWorkflowRequest,
   LaunchOutcome,
   NewVersionRequest,
+  OverviewView,
   PipelineStage,
   PreflightView,
   ProfileInput,
@@ -24,6 +28,9 @@ import type {
   ReviewCycleView,
   Role,
   RoleAssignments,
+  RunArtifactsView,
+  RunEventsView,
+  RunRefView,
   SessionHandshake,
   SessionLogView,
   SkillDetail,
@@ -199,6 +206,165 @@ function previewReviewCycle(runId: string): ReviewCycleView {
       { phase: 'writeback', status: 'in_progress' },
     ],
     writeback: { enabled: true, authorized_target: PREVIEW_WRITEBACK_TARGET, outcome: 'pending' },
+  };
+}
+
+// --- A2A-US-014 preview: Overview aggregate and run reads ---
+
+function previewRunRef(f: FlowRunView): RunRefView {
+  return {
+    run_id: f.run_id,
+    project_id: f.project_id,
+    state: f.state,
+    launched_at_ms: f.launched_at_ms,
+  };
+}
+
+function previewOverview(): OverviewView {
+  const counts = { total: fixtureFlows.length, idle: 0, running: 0, paused: 0, stopped: 0 };
+  for (const f of fixtureFlows) {
+    const state: FlowState = f.state;
+    if (state === 'running') counts.running += 1;
+    else if (state === 'paused') counts.paused += 1;
+    else if (state === 'stopped') counts.stopped += 1;
+    else counts.idle += 1;
+  }
+  // An attached preview run is shown as needing a correction, so the Overview
+  // demonstrates the needs-attention path.
+  const action: ActionItem[] = [...attachedPreviewRuns]
+    .map((id) => fixtureFlows.find((f) => f.run_id === id))
+    .filter((f): f is FlowRunView => !!f)
+    .map((f) => ({
+      run_id: f.run_id,
+      project_id: f.project_id,
+      reason: 'changes_requested',
+      status_label: 'FIXING',
+    }));
+  const inProgress = fixtureFlows.filter((f) => f.state === 'running').map(previewRunRef);
+  const recent = [...fixtureFlows]
+    .sort((a, b) => b.launched_at_ms - a.launched_at_ms)
+    .slice(0, 8)
+    .map(previewRunRef);
+  return {
+    flows: counts,
+    action_required: action,
+    in_progress: inProgress,
+    recent,
+    hosts: {
+      total: fixtureHosts.length,
+      connected: fixtureHosts.filter((h) => h.health === 'connected').length,
+      unreachable: fixtureHosts.filter((h) => h.health === 'offline' || h.health === 'unreachable').length,
+      stale: fixtureHosts.filter((h) => h.stale).length,
+    },
+    sessions_working: fixtureHosts
+      .flatMap((h) => previewScopedSessions(h))
+      .filter((s) => s.state === 'working').length,
+    edition: {
+      name: 'Local',
+      mode: 'local-first',
+      integrated: true,
+      note: 'Local execution. “Integrated” does not mean deployed.',
+    },
+  };
+}
+
+function previewRunEvents(runId: string): RunEventsView {
+  if (!attachedPreviewRuns.has(runId)) {
+    return { app_run_id: runId, attached: false, events: [], truncated: false };
+  }
+  const commit = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0';
+  return {
+    app_run_id: runId,
+    attached: true,
+    events: [
+      {
+        event_type: 'PLAN_REVIEW_REQUEST',
+        event_id: 'evt-plan-req',
+        from: 'impl',
+        to: 'auditor',
+        plan_revision: 5,
+        timestamp: '2026-12-28T00:00:00Z',
+        artifact: 'plan.md',
+      },
+      {
+        event_type: 'PLAN_APPROVED',
+        event_id: 'evt-plan',
+        in_reply_to: 'evt-plan-req',
+        from: 'auditor',
+        to: 'impl',
+        plan_revision: 5,
+        timestamp: '2026-12-28T00:05:00Z',
+        artifact: 'audits/plan-r5.md',
+      },
+      {
+        event_type: 'CODE_APPROVED',
+        event_id: 'evt-code',
+        in_reply_to: 'evt-code-req',
+        from: 'auditor',
+        to: 'impl',
+        iteration: 1,
+        commit,
+        timestamp: '2026-12-28T00:20:00Z',
+        artifact: 'audits/code-i1.md',
+      },
+    ],
+    truncated: false,
+  };
+}
+
+function previewRunArtifacts(runId: string): RunArtifactsView {
+  if (!attachedPreviewRuns.has(runId)) {
+    return { app_run_id: runId, attached: false, items: [] };
+  }
+  return {
+    app_run_id: runId,
+    attached: true,
+    items: [
+      { artifact_ref: 'launcher.json', label: 'Launcher manifest', category: 'structured', kind: 'fields', exists: true },
+      { artifact_ref: 'state.json', label: 'Workflow state', category: 'structured', kind: 'fields', exists: true },
+      { artifact_ref: 'requirements.md', label: 'Frozen requirements', category: 'report', kind: 'unavailable', exists: true },
+      { artifact_ref: 'plan.md', label: 'Plan', category: 'report', kind: 'unavailable', exists: true },
+      { artifact_ref: 'implementation.md', label: 'Implementation report', category: 'report', kind: 'unavailable', exists: true },
+      { artifact_ref: 'audits/code-i1.md', label: 'code-i1.md', category: 'report', kind: 'unavailable', exists: true },
+    ],
+  };
+}
+
+function previewReadArtifact(runId: string, ref: string): ArtifactReadView {
+  if (ref === 'state.json') {
+    return {
+      app_run_id: runId,
+      artifact_ref: ref,
+      label: 'Workflow state',
+      kind: 'fields',
+      fields: [
+        { label: 'Status', value: 'CODE_APPROVED' },
+        { label: 'Plan revision', value: '5' },
+        { label: 'Code iteration', value: '1' },
+      ],
+    };
+  }
+  if (ref === 'launcher.json') {
+    return {
+      app_run_id: runId,
+      artifact_ref: ref,
+      label: 'Launcher manifest',
+      kind: 'fields',
+      fields: [
+        { label: 'User story', value: 'A2A-US-013' },
+        { label: 'Project', value: 'Demo' },
+        { label: 'Review mode', value: 'single' },
+        { label: 'Decomposition', value: 'us' },
+      ],
+    };
+  }
+  return {
+    app_run_id: runId,
+    artifact_ref: ref,
+    label: ref,
+    kind: 'unavailable',
+    reason:
+      'free-form content has no safe preview representation; the reference is kept, the body is not transmitted',
   };
 }
 
@@ -1157,6 +1323,16 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       const runId = args?.runId as string;
       return Promise.resolve(previewReviewCycle(runId) as unknown as T);
     }
+    case 'overview':
+      return Promise.resolve(previewOverview() as unknown as T);
+    case 'flow_events':
+      return Promise.resolve(previewRunEvents(args?.runId as string) as unknown as T);
+    case 'flow_artifacts':
+      return Promise.resolve(previewRunArtifacts(args?.runId as string) as unknown as T);
+    case 'read_artifact':
+      return Promise.resolve(
+        previewReadArtifact(args?.runId as string, args?.artifactRef as string) as unknown as T,
+      );
     case 'attach_flow_run': {
       const runId = args?.runId as string;
       const dir = (args?.runDirectory as string) ?? '';

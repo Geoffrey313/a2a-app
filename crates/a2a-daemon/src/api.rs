@@ -58,6 +58,13 @@ struct CursorQuery {
     cursor: Option<u64>,
 }
 
+/// The artifact reference to open, named by the `ref` query parameter.
+#[derive(Deserialize)]
+struct ArtifactReadQuery {
+    #[serde(rename = "ref")]
+    reference: String,
+}
+
 /// Build the HTTP router exposed by the daemon.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -117,9 +124,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/flow/preflight", post(post_flow_preflight))
         .route("/api/v1/flow/dry-run", post(post_flow_dry_run))
         .route("/api/v1/flow/launch", post(post_flow_launch))
+        .route("/api/v1/overview", get(get_overview))
         .route("/api/v1/flows", get(get_flows))
         .route("/api/v1/flows/{run_id}/attach", post(post_flow_attach))
         .route("/api/v1/flows/{run_id}/cycle", get(get_flow_cycle))
+        .route("/api/v1/flows/{run_id}/events", get(get_flow_events))
+        .route("/api/v1/flows/{run_id}/artifacts", get(get_flow_artifacts))
+        .route(
+            "/api/v1/flows/{run_id}/artifacts/read",
+            get(get_flow_artifact_read),
+        )
         .route("/api/v1/flows/{run_id}/conclude", post(post_flow_conclude))
         .with_state(state)
 }
@@ -667,6 +681,43 @@ async fn post_flow_attach(
 
 async fn get_flow_cycle(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
     match blocking(move || app.flow_cycle(&run_id)).await {
+        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(Err(e)) => review_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_overview(State(app): State<AppState>) -> Response {
+    // Reads attached runs' canonical status off the async workers; it never
+    // resolves Git on this frequent path (A014-06).
+    match blocking(move || app.overview()).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_flow_events(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
+    match blocking(move || app.flow_events(&run_id)).await {
+        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(Err(e)) => review_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_flow_artifacts(State(app): State<AppState>, Path(run_id): Path<String>) -> Response {
+    match blocking(move || app.flow_artifacts(&run_id)).await {
+        Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(Err(e)) => review_error(e),
+        Err(resp) => resp,
+    }
+}
+
+async fn get_flow_artifact_read(
+    State(app): State<AppState>,
+    Path(run_id): Path<String>,
+    Query(q): Query<ArtifactReadQuery>,
+) -> Response {
+    match blocking(move || app.read_artifact(&run_id, &q.reference)).await {
         Ok(Ok(view)) => (StatusCode::OK, Json(view)).into_response(),
         Ok(Err(e)) => review_error(e),
         Err(resp) => resp,

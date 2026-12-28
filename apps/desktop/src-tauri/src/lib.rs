@@ -33,11 +33,12 @@ use a2a_daemon::agents_store::ProfileInput;
 use a2a_daemon::client::{self, ClientError};
 use a2a_daemon::config::{DaemonConfig, EnvInputs};
 use a2a_daemon::dto::{
-    AttachRequest, AttachedSpec, AttachedSpecView, ConcludeOutcome, ConcludeRequest,
-    EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest,
-    LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec, ReviewCycleView,
-    SessionHandshake, SessionLogView, SkillDetail, SkillSummary, StateView, ValidationOutcome,
-    WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    ArtifactReadView, AttachRequest, AttachedSpec, AttachedSpecView, ConcludeOutcome,
+    ConcludeRequest, EngineProfileDto, FlowLaunchRequest, FlowRunView, HostView,
+    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, OverviewView, PreflightView,
+    ResolvedSpec, ReviewCycleView, RunArtifactsView, RunEventsView, SessionHandshake,
+    SessionLogView, SkillDetail, SkillSummary, StateView, ValidationOutcome, WorkflowBodyRequest,
+    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
 };
 use a2a_daemon::skills_store::SkillInput;
 use a2a_daemon::tickets_store::{TicketInput, TicketPatch};
@@ -609,6 +610,44 @@ async fn conclude_flow(
 }
 
 #[tauri::command]
+async fn overview(state: State<'_, DesktopState>) -> Result<OverviewView, CommandError> {
+    client::overview(&state.client, &state.base)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn flow_events(
+    state: State<'_, DesktopState>,
+    run_id: String,
+) -> Result<RunEventsView, CommandError> {
+    client::flow_events(&state.client, &state.base, &run_id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn flow_artifacts(
+    state: State<'_, DesktopState>,
+    run_id: String,
+) -> Result<RunArtifactsView, CommandError> {
+    client::flow_artifacts(&state.client, &state.base, &run_id)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+async fn read_artifact(
+    state: State<'_, DesktopState>,
+    run_id: String,
+    artifact_ref: String,
+) -> Result<ArtifactReadView, CommandError> {
+    client::read_artifact(&state.client, &state.base, &run_id, &artifact_ref)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 async fn add_worktree(
     state: State<'_, DesktopState>,
     session_id: String,
@@ -1042,6 +1081,10 @@ pub fn configure<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             attach_flow_run,
             flow_cycle,
             conclude_flow,
+            overview,
+            flow_events,
+            flow_artifacts,
+            read_artifact,
             confirm_workspace_folder,
             add_worktree,
             remove_worktree,
@@ -1400,6 +1443,40 @@ mod tests {
             conclude_err.get("kind").is_some(),
             "typed error: {conclude_err}"
         );
+
+        // A2A-US-014: the Overview and run-read commands cross the IPC boundary.
+        // The launched run is openable from the Overview; before attachment the
+        // run reads are empty or unavailable, never a panic (CA-02/CA-03).
+        let overview: OverviewView = serde_json::from_value(body_json(
+            invoke(&webview, "overview", json!({})).unwrap(),
+        ))
+        .unwrap();
+        assert!(overview.recent.iter().any(|r| r.run_id == run_id));
+        assert_eq!(overview.edition.name, "Local");
+
+        let events: RunEventsView = serde_json::from_value(body_json(
+            invoke(&webview, "flow_events", json!({ "runId": run_id })).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(events.app_run_id, run_id);
+        assert!(!events.attached);
+
+        let artifacts: RunArtifactsView = serde_json::from_value(body_json(
+            invoke(&webview, "flow_artifacts", json!({ "runId": run_id })).unwrap(),
+        ))
+        .unwrap();
+        assert!(!artifacts.attached);
+
+        let read: ArtifactReadView = serde_json::from_value(body_json(
+            invoke(
+                &webview,
+                "read_artifact",
+                json!({ "runId": run_id, "artifactRef": "state.json" }),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(read.kind, "unavailable");
         seeded.cleanup();
     }
 

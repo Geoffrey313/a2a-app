@@ -40,9 +40,10 @@ use crate::agents_store::AgentsStore;
 use crate::canonical_run::{CanonicalError, CanonicalRun};
 use crate::config::DaemonConfig;
 use crate::dto::{
-    AttachedSpec, ConcludeOutcome, EvidenceView, FlowLaunchRequest, FlowRunView, HostView,
-    LaunchOutcome, PreflightView, ReviewCycleView, ReviewPhaseView, SessionHandshake,
-    SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
+    ActionItem, ArtifactReadView, AttachedSpec, ConcludeOutcome, EditionView, EvidenceView,
+    FlowCounts, FlowLaunchRequest, FlowRunView, HostSummary, HostView, LaunchOutcome, OverviewView,
+    PreflightView, ReviewCycleView, ReviewPhaseView, RunArtifactsView, RunEventsView, RunRefView,
+    SessionHandshake, SessionLogView, StateView, WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
 use crate::herdr::{
@@ -1178,6 +1179,221 @@ impl AppState {
         Ok(cycle_view)
     }
 
+    /// The projected event journal of an attached run (A2A-US-014, L3). An
+    /// unattached or unsupported flow returns an empty, `attached: false` view
+    /// rather than an error, so the UI can say so. A directory moved out of
+    /// scope, reused by another run, or re-pointed at another target is refused
+    /// through [`Self::reopen_attached`].
+    pub fn flow_events(&self, app_run_id: &str) -> Result<RunEventsView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        let (Some(att), true) = (
+            self.inner.reviews.attachment(app_run_id),
+            Self::is_single_us(&record.manifest),
+        ) else {
+            return Ok(RunEventsView {
+                app_run_id: app_run_id.to_string(),
+                attached: false,
+                events: Vec::new(),
+                truncated: false,
+            });
+        };
+        let run = self.reopen_attached(&att)?;
+        Ok(run.run_events(app_run_id))
+    }
+
+    /// The curated artifact index of an attached run (A2A-US-014, L3). Behaves
+    /// like [`Self::flow_events`] for an unattached or unsupported flow.
+    pub fn flow_artifacts(&self, app_run_id: &str) -> Result<RunArtifactsView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        let (Some(att), true) = (
+            self.inner.reviews.attachment(app_run_id),
+            Self::is_single_us(&record.manifest),
+        ) else {
+            return Ok(RunArtifactsView {
+                app_run_id: app_run_id.to_string(),
+                attached: false,
+                items: Vec::new(),
+            });
+        };
+        let run = self.reopen_attached(&att)?;
+        Ok(run.artifacts(app_run_id))
+    }
+
+    /// Open one artifact of an attached run under the per-class content rule
+    /// (A014-03). A flow that is unattached, unsupported, or whose reopen fails
+    /// safely returns an `unavailable` read: no body is ever transmitted.
+    pub fn read_artifact(
+        &self,
+        app_run_id: &str,
+        artifact_ref: &str,
+    ) -> Result<ArtifactReadView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        let (Some(att), true) = (
+            self.inner.reviews.attachment(app_run_id),
+            Self::is_single_us(&record.manifest),
+        ) else {
+            return Ok(unavailable_artifact(
+                app_run_id,
+                artifact_ref,
+                "the flow is not attached to a canonical run",
+            ));
+        };
+        match self.reopen_attached(&att) {
+            Ok(run) => Ok(run.read_artifact(app_run_id, artifact_ref)),
+            Err(ReviewError::Canonical(_))
+            | Err(ReviewError::AttachMismatch(_))
+            | Err(ReviewError::PathNotAllowed) => Ok(unavailable_artifact(
+                app_run_id,
+                artifact_ref,
+                "the attached run cannot be opened safely",
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The Overview aggregate (A2A-US-014, L1). Composed from flow records and
+    /// cheap per-run canonical status reads. This frequent path never resolves
+    /// Git: the action-required signal comes from the attached run's canonical
+    /// `status` read through [`Self::reopen_attached`] (attachment, confinement
+    /// and bounds reused, but no `cycle_inputs`), so an Overview refresh is
+    /// bounded to the attached runs and a handful of bounded file reads each
+    /// (A014-06).
+    pub fn overview(&self) -> OverviewView {
+        let engine_state = self
+            .inner
+            .engine
+            .lock()
+            .expect("engine mutex poisoned")
+            .state();
+        let records: Vec<FlowRecord> = self
+            .inner
+            .flows
+            .runs()
+            .into_iter()
+            .filter(|r| self.launch_committed(r))
+            .collect();
+        let views: Vec<FlowRunView> = records
+            .iter()
+            .map(|r| self.flow_run_view_with_state(r, engine_state))
+            .collect();
+
+        let mut flows = FlowCounts {
+            total: views.len() as u32,
+            ..Default::default()
+        };
+        for v in &views {
+            match v.state {
+                FlowState::Idle => flows.idle += 1,
+                FlowState::Running => flows.running += 1,
+                FlowState::Paused => flows.paused += 1,
+                FlowState::Stopped => flows.stopped += 1,
+            }
+        }
+
+        // Action required: a canonical actionable status of an attached run, read
+        // cheaply (no Git). An attached run that will not reopen needs attention.
+        let mut action_required: Vec<ActionItem> = Vec::new();
+        for v in &views {
+            let Some(att) = self.inner.reviews.attachment(&v.run_id) else {
+                continue;
+            };
+            match self.reopen_attached(&att) {
+                Ok(run) => {
+                    let status = run.status();
+                    let reason = match status {
+                        "BLOCKED" => Some("blocked"),
+                        "FIXING" => Some("changes_requested"),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        action_required.push(ActionItem {
+                            run_id: v.run_id.clone(),
+                            project_id: v.project_id.clone(),
+                            reason: reason.to_string(),
+                            status_label: status.to_string(),
+                        });
+                    }
+                }
+                Err(_) => action_required.push(ActionItem {
+                    run_id: v.run_id.clone(),
+                    project_id: v.project_id.clone(),
+                    reason: "unavailable".to_string(),
+                    status_label: String::new(),
+                }),
+            }
+        }
+        // A paused engine surfaces one paused item for the most recent committed
+        // flow not already flagged, so pause is visible without marking every
+        // historical run paused (the engine state is shared, not per-run).
+        if engine_state == FlowState::Paused {
+            if let Some(v) = views.iter().max_by_key(|v| v.launched_at_ms) {
+                if !action_required.iter().any(|a| a.run_id == v.run_id) {
+                    action_required.push(ActionItem {
+                        run_id: v.run_id.clone(),
+                        project_id: v.project_id.clone(),
+                        reason: "paused".to_string(),
+                        status_label: "PAUSED".to_string(),
+                    });
+                }
+            }
+        }
+
+        let in_progress: Vec<RunRefView> = views
+            .iter()
+            .filter(|v| v.state == FlowState::Running)
+            .map(run_ref)
+            .collect();
+        let mut recent_src = views.clone();
+        recent_src.sort_by_key(|a| std::cmp::Reverse(a.launched_at_ms));
+        let recent: Vec<RunRefView> =
+            recent_src.iter().take(OVERVIEW_RECENT).map(run_ref).collect();
+
+        let host_views = self.list_host_views();
+        let mut hosts = HostSummary {
+            total: host_views.len() as u32,
+            ..Default::default()
+        };
+        for h in &host_views {
+            match h.host.health {
+                a2a_core::hosts::HostHealth::Connected => hosts.connected += 1,
+                a2a_core::hosts::HostHealth::Unreachable | a2a_core::hosts::HostHealth::Offline => {
+                    hosts.unreachable += 1
+                }
+                _ => {}
+            }
+            if h.stale {
+                hosts.stale += 1;
+            }
+        }
+
+        let sessions_working = self
+            .list_sessions()
+            .iter()
+            .filter(|s| s.state == a2a_core::sessions::SessionState::Working)
+            .count() as u32;
+
+        OverviewView {
+            flows,
+            action_required,
+            in_progress,
+            recent,
+            hosts,
+            sessions_working,
+            edition: EditionView {
+                name: "Local".to_string(),
+                mode: "local-first".to_string(),
+                integrated: true,
+                note: "Exécution locale. « Integrated » n'implique aucun déploiement.".to_string(),
+            },
+        }
+    }
+
     /// Conclude a run by verifying the canonical writeback result and recording
     /// a local trace. The daemon never publishes to Outline: the harness
     /// is the sole executor. A required-but-absent writeback is pending and is
@@ -1934,6 +2150,32 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The most runs the Overview "recent" list carries.
+const OVERVIEW_RECENT: usize = 8;
+
+/// Project a flow view into an openable Overview run reference.
+fn run_ref(v: &FlowRunView) -> RunRefView {
+    RunRefView {
+        run_id: v.run_id.clone(),
+        project_id: v.project_id.clone(),
+        state: v.state,
+        launched_at_ms: v.launched_at_ms,
+    }
+}
+
+/// An `unavailable` artifact read assembled without opening a canonical run, for
+/// a flow that is unattached or cannot be reopened. No body is transmitted.
+fn unavailable_artifact(app_run_id: &str, artifact_ref: &str, reason: &str) -> ArtifactReadView {
+    ArtifactReadView {
+        app_run_id: app_run_id.to_string(),
+        artifact_ref: artifact_ref.to_string(),
+        label: artifact_ref.to_string(),
+        kind: "unavailable".to_string(),
+        fields: Vec::new(),
+        reason: Some(reason.to_string()),
+    }
 }
 
 /// Open the journal under the configured data directory, replay it and build
@@ -3519,6 +3761,86 @@ mod review_tests {
     }
 
     #[tokio::test]
+    async fn overview_events_and_artifact_reads_run_over_http() {
+        use crate::dto::AttachRequest;
+
+        let s = seeded();
+        let base_dir = s.dir.parent().unwrap().to_path_buf();
+        let (url, _server) = serve_app(s.app.clone()).await;
+        let client = reqwest::Client::new();
+
+        let session = client::open_session(&client, &url).await.unwrap();
+        let pre = client::flow_preflight(&client, &url, &s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let launch_req = s.request(BTreeMap::new(), Some(pre.resolved_source.clone()));
+        let outcome = client::flow_launch(&client, &url, &session.session_id, &launch_req)
+            .await
+            .unwrap();
+        let run_id = outcome.run.expect("launched").run_id;
+
+        let spec_body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let dir = canon_dir(&base_dir);
+        let mut fx = Fixture::complete(&s.repo, &spec_body);
+        fx.status = "FIXING".into();
+        fx.write(&dir, &s.repo);
+        let secret = "the staging passphrase is correct-horse-battery-HTTP";
+        std::fs::write(
+            dir.join("implementation.md"),
+            format!("# Implementation\n\nNote: {secret}.\n"),
+        )
+        .unwrap();
+        client::attach_run(
+            &client,
+            &url,
+            &run_id,
+            &AttachRequest {
+                run_directory: dir.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Overview: the FIXING run needs attention and is openable as recent.
+        let ov = client::overview(&client, &url).await.unwrap();
+        assert!(ov
+            .action_required
+            .iter()
+            .any(|a| a.run_id == run_id && a.reason == "changes_requested"));
+        assert!(ov.recent.iter().any(|r| r.run_id == run_id));
+        assert_eq!(ov.edition.name, "Local");
+
+        // Events: projected and attached.
+        let events = client::flow_events(&client, &url, &run_id).await.unwrap();
+        assert!(events.attached && !events.events.is_empty());
+
+        // A structured artifact opens on fields; a known prose report transmits
+        // no body and the secret never crosses the HTTP boundary (CA-03).
+        let state_view = client::read_artifact(&client, &url, &run_id, "state.json")
+            .await
+            .unwrap();
+        assert_eq!(state_view.kind, "fields");
+        let prose = client::read_artifact(&client, &url, &run_id, "implementation.md")
+            .await
+            .unwrap();
+        assert_eq!(prose.kind, "unavailable");
+        let prose_json = serde_json::to_string(&prose).unwrap();
+        assert!(!prose_json.contains("correct-horse-battery-HTTP"));
+
+        // An out-of-index reference is unavailable, not an error.
+        let bad = client::read_artifact(&client, &url, &run_id, "../escape.md")
+            .await
+            .unwrap();
+        assert_eq!(bad.kind, "unavailable");
+        std::fs::remove_dir_all(&base_dir).ok();
+    }
+
+    #[tokio::test]
     async fn a_run_before_its_first_plan_submission_shows_the_plan_pending() {
         let (app, run_id, body, base, repo) = launched().await;
         let dir = canon_dir(&base);
@@ -3541,6 +3863,197 @@ mod review_tests {
         let plan = view.phases.iter().find(|p| p.phase == "plan").unwrap();
         assert_eq!(plan.status, "pending");
         assert!(!view.conclusion_ready);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A2A-US-014 L1/L3 — Overview aggregate, run event projection and artifact
+    // reads (CA-01/02/03).
+
+    #[tokio::test]
+    async fn overview_derives_action_required_from_canonical_status() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        let mut fx = Fixture::complete(&repo, &body);
+        // An auditor-requested correction leaves the run in FIXING: a canonical
+        // actionable state that must surface in Overview (A014-04).
+        fx.status = "FIXING".into();
+        fx.write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+
+        let ov = app.overview();
+        assert_eq!(ov.flows.total, 1);
+        let item = ov
+            .action_required
+            .iter()
+            .find(|a| a.run_id == run_id)
+            .expect("the FIXING run needs attention");
+        assert_eq!(item.reason, "changes_requested");
+        assert_eq!(item.status_label, "FIXING");
+        // The run is openable from the recent list even without a prior action.
+        assert!(ov.recent.iter().any(|r| r.run_id == run_id));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn overview_aggregate_never_resolves_git() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        // A default run is CODE_APPROVED: no action required, but listed as recent.
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+
+        // The cycle resolves commits, so it needs the repository.
+        assert!(app.flow_cycle(&run_id).is_ok());
+
+        // Remove the repository: any Git resolution now fails. The cycle fails,
+        // proving it needs Git; the Overview still succeeds and still lists the
+        // run, proving the frequent aggregate path resolves no commit (A014-06).
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(app.flow_cycle(&run_id).is_err());
+        let ov = app.overview();
+        assert!(ov.recent.iter().any(|r| r.run_id == run_id));
+        assert!(ov.action_required.iter().all(|a| a.reason != "unavailable"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn read_artifact_projects_structured_fields_and_hides_prose_bodies() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        // A confidential datum written as an ordinary sentence in a known prose
+        // report. It has no credential-looking form (A014-03).
+        let secret = "the staging passphrase is correct-horse-battery-SYNTH";
+        std::fs::write(
+            dir.join("implementation.md"),
+            format!("# Implementation\n\nNote: {secret}.\n"),
+        )
+        .unwrap();
+        // A value placed in a launcher field outside the whitelist.
+        let launcher_secret = "LAUNCHER-FIELD-SYNTH-TOKEN";
+        let raw = std::fs::read_to_string(dir.join("launcher.json")).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value["notes"] = serde_json::json!(launcher_secret);
+        std::fs::write(
+            dir.join("launcher.json"),
+            serde_json::to_vec_pretty(&value).unwrap(),
+        )
+        .unwrap();
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+
+        // A structured artifact opens on controlled fields.
+        let state_view = app.read_artifact(&run_id, "state.json").unwrap();
+        assert_eq!(state_view.kind, "fields");
+        assert!(state_view.fields.iter().any(|f| f.label == "Status"));
+
+        // The launcher projection carries only the whitelist; the extra field is
+        // never emitted, at the daemon response.
+        let launcher_view = app.read_artifact(&run_id, "launcher.json").unwrap();
+        assert_eq!(launcher_view.kind, "fields");
+        let launcher_json = serde_json::to_string(&launcher_view).unwrap();
+        assert!(!launcher_json.contains(launcher_secret));
+
+        // A known prose report transmits no body: unavailable, and the secret
+        // never appears in the daemon response.
+        let prose = app.read_artifact(&run_id, "implementation.md").unwrap();
+        assert_eq!(prose.kind, "unavailable");
+        assert!(prose.fields.is_empty());
+        assert!(prose.reason.is_some());
+        let prose_json = serde_json::to_string(&prose).unwrap();
+        assert!(!prose_json.contains("correct-horse-battery-SYNTH"));
+
+        // The journal and an out-of-index reference are both unavailable.
+        assert_eq!(
+            app.read_artifact(&run_id, "events.jsonl").unwrap().kind,
+            "unavailable"
+        );
+        assert_eq!(
+            app.read_artifact(&run_id, "../escape.md").unwrap().kind,
+            "unavailable"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn run_events_projection_omits_unsafe_commit_and_path() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        // Append an event carrying an unsafe artifact path and a non-hex commit.
+        let bad = serde_json::json!({
+            "event_id": "evt-bad", "type": "NOTE", "run_id": RUN_ID,
+            "from": "x", "to": "y", "timestamp": "2026-12-28T00:00:00Z",
+            "commit_sha": "not-a-commit", "artifact": "/etc/passwd",
+        });
+        let mut journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        journal.push_str(&serde_json::to_string(&bad).unwrap());
+        journal.push('\n');
+        std::fs::write(dir.join("events.jsonl"), journal).unwrap();
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+
+        let view = app.flow_events(&run_id).unwrap();
+        assert!(view.attached);
+        let note = view
+            .events
+            .iter()
+            .find(|e| e.event_type == "NOTE")
+            .expect("the note event is projected");
+        assert!(note.commit.is_none(), "a non-hex commit is omitted");
+        assert!(note.artifact.is_none(), "an unsafe path is omitted");
+        // A real verdict keeps its confined report reference and hex commit.
+        let code = view
+            .events
+            .iter()
+            .find(|e| e.event_type == "CODE_APPROVED")
+            .expect("the code verdict is projected");
+        assert_eq!(code.artifact.as_deref(), Some("audits/code-i1.md"));
+        assert!(code.commit.is_some());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn flow_artifacts_indexes_known_files_and_cited_reports() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+
+        let view = app.flow_artifacts(&run_id).unwrap();
+        assert!(view.attached);
+        let launcher = view
+            .items
+            .iter()
+            .find(|i| i.artifact_ref == "launcher.json")
+            .unwrap();
+        assert_eq!(launcher.kind, "fields");
+        assert!(launcher.exists);
+        let prose = view
+            .items
+            .iter()
+            .find(|i| i.artifact_ref == "implementation.md")
+            .unwrap();
+        assert_eq!(prose.kind, "unavailable");
+        // An audit report the journal cites is indexed as a kept reference.
+        assert!(view
+            .items
+            .iter()
+            .any(|i| i.artifact_ref == "audits/code-i1.md" && i.kind == "unavailable"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn run_reads_on_an_unattached_flow_are_empty_or_unavailable() {
+        let (app, run_id, _body, base, _repo) = launched().await;
+        // No attachment is created.
+        let events = app.flow_events(&run_id).unwrap();
+        assert!(!events.attached);
+        assert!(events.events.is_empty());
+        let artifacts = app.flow_artifacts(&run_id).unwrap();
+        assert!(!artifacts.attached);
+        assert!(artifacts.items.is_empty());
+        let read = app.read_artifact(&run_id, "state.json").unwrap();
+        assert_eq!(read.kind, "unavailable");
+        assert!(read.reason.is_some());
         std::fs::remove_dir_all(&base).ok();
     }
 }

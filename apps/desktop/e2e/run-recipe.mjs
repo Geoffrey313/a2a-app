@@ -200,6 +200,132 @@ function tauriStub(fixture) {
     return set.some((t) => visit(t.id));
   };
   const normRun = (v) => (v && String(v).trim() !== '' ? String(v).trim() : null);
+
+  // A2A-US-014 live reads. The artifact index and the event list grow after a
+  // fixed delay, with no user action, so the periodic re-read proves CA-01: a
+  // newly available artifact and a new event appear without a click. The reveal
+  // is wall-clock based so the transition is deterministic in the recipe.
+  const stubStart = Date.now();
+  const REVEAL_AT_MS = stubStart + 3000;
+  const toRef = (f) => ({
+    run_id: f.run_id,
+    project_id: f.project_id,
+    state: f.state,
+    launched_at_ms: f.launched_at_ms,
+  });
+  const overviewView = () => {
+    const counts = { total: flows.length, idle: 0, running: 0, paused: 0, stopped: 0 };
+    for (const f of flows) {
+      if (f.state === 'running') counts.running += 1;
+      else if (f.state === 'paused') counts.paused += 1;
+      else if (f.state === 'stopped') counts.stopped += 1;
+      else counts.idle += 1;
+    }
+    const hostsArr = fixture.hosts ?? [];
+    const sessionsArr = Object.values(fixture.sessions ?? {}).flat();
+    const recent = flows
+      .slice()
+      .sort((a, b) => b.launched_at_ms - a.launched_at_ms)
+      .slice(0, 8)
+      .map(toRef);
+    return {
+      flows: counts,
+      action_required: fixture.overviewAction ?? [],
+      in_progress: flows.filter((f) => f.state === 'running').map(toRef),
+      recent,
+      hosts: {
+        total: hostsArr.length,
+        connected: hostsArr.filter((h) => h.health === 'connected').length,
+        unreachable: hostsArr.filter((h) => h.health === 'offline' || h.health === 'unreachable')
+          .length,
+        stale: hostsArr.filter((h) => h.stale).length,
+      },
+      sessions_working: sessionsArr.filter((s) => s.state === 'working').length,
+      edition: {
+        name: 'Local',
+        mode: 'local-first',
+        integrated: true,
+        note: 'Local execution. \u201cIntegrated\u201d does not mean deployed.',
+      },
+    };
+  };
+  const runEvents = (runId) => {
+    if (!attachedRuns.has(runId)) {
+      return { app_run_id: runId, attached: false, events: [], truncated: false };
+    }
+    const events = [
+      {
+        event_type: 'PLAN_APPROVED',
+        event_id: 'evt-plan',
+        from: 'auditor',
+        to: 'impl',
+        plan_revision: 1,
+        timestamp: '2026-12-28T00:00:00Z',
+        artifact: 'audits/plan-r1.md',
+      },
+    ];
+    if (Date.now() >= REVEAL_AT_MS) {
+      events.push({
+        event_type: 'CODE_APPROVED',
+        event_id: 'evt-code',
+        from: 'auditor',
+        to: 'impl',
+        iteration: 1,
+        commit: 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0',
+        timestamp: '2026-12-28T00:20:00Z',
+        artifact: 'audits/code-i1.md',
+      });
+    }
+    return { app_run_id: runId, attached: true, events, truncated: false };
+  };
+  const runArtifacts = (runId) => {
+    if (!attachedRuns.has(runId)) {
+      return { app_run_id: runId, attached: false, items: [] };
+    }
+    const items = [
+      { artifact_ref: 'state.json', label: 'Workflow state', category: 'structured', kind: 'fields', exists: true },
+      {
+        artifact_ref: 'implementation.md',
+        label: 'Implementation report',
+        category: 'report',
+        kind: 'unavailable',
+        exists: true,
+      },
+    ];
+    if (Date.now() >= REVEAL_AT_MS) {
+      items.push({
+        artifact_ref: 'audits/code-i1.md',
+        label: 'code-i1.md',
+        category: 'report',
+        kind: 'unavailable',
+        exists: true,
+      });
+    }
+    return { app_run_id: runId, attached: true, items };
+  };
+  const readArtifact = (runId, ref) => {
+    if (ref === 'state.json') {
+      return {
+        app_run_id: runId,
+        artifact_ref: ref,
+        label: 'Workflow state',
+        kind: 'fields',
+        fields: [
+          { label: 'Status', value: 'CODE_APPROVED' },
+          { label: 'Plan revision', value: '1' },
+        ],
+      };
+    }
+    // Every prose body is unavailable: the reference is kept, no body is sent.
+    return {
+      app_run_id: runId,
+      artifact_ref: ref,
+      label: ref,
+      kind: 'unavailable',
+      reason: 'free-form content has no safe preview; the body is not transmitted',
+    };
+  };
+
   window.__TAURI_INTERNALS__ = {
     transformCallback(cb) {
       const id = (nextId += 1);
@@ -458,6 +584,16 @@ function tauriStub(fixture) {
         }
         case 'list_flows':
           return flows.slice();
+        case 'overview':
+          return overviewView();
+        case 'flow_events':
+          return runEvents(args.runId);
+        case 'flow_artifacts':
+          return runArtifacts(args.runId);
+        case 'read_artifact':
+          return readArtifact(args.runId, args.artifactRef);
+        case 'list_sessions':
+          return Object.values(fixture.sessions ?? {}).flat();
         case 'flow_cycle':
           return reviewCycle(args.runId);
         case 'attach_flow_run': {
@@ -738,6 +874,49 @@ async function main() {
       await context.close();
     }
 
+    // Overview parcours (A2A-US-014 L1): the default view aggregates flows,
+    // needs-attention, hosts and an honest Edition card ("Integrated" is not
+    // deployed, D2); a run that needs attention opens Run details (CA-UI).
+    const overviewFixture = {
+      ...fixture,
+      flows: [
+        {
+          run_id: 'ov-run-1',
+          flow_id: 'local',
+          state: 'running',
+          project_id: 'demo',
+          review_mode: 'single',
+          decomposition: 'us',
+          host_id: 'local',
+          template_id: 'wf-review',
+          template_revision: 2,
+          launched_at_ms: 5,
+        },
+      ],
+      overviewAction: [
+        { run_id: 'ov-run-1', project_id: 'demo', reason: 'changes_requested', status_label: 'FIXING' },
+      ],
+    };
+    for (const colorScheme of ['light', 'dark']) {
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 860 },
+        colorScheme,
+      });
+      await context.addInitScript(tauriStub, overviewFixture);
+      const page = await context.newPage();
+      await page.goto(url);
+      // Overview is the default view, with no navigation.
+      await expectText(page.getByRole('heading', { name: 'Overview', level: 2 }), 'Overview');
+      await expectText(page.getByText('changes requested'), 'changes requested');
+      await expectText(page.getByText(/does not mean deployed/), 'does not mean deployed');
+      await capture(page, `overview-${colorScheme}.png`);
+
+      // Opening the needs-attention run lands on Run details.
+      await page.getByRole('button', { name: /ov-run-1/ }).first().click();
+      await expectText(page.getByRole('heading', { name: 'Run details' }), 'Run details');
+      await context.close();
+    }
+
     // Tickets parcours: the seeded catalog, dependency graph and execution
     // table render; a ticket is created and changes state with its real badge
     // asserted (CA-01); the dependency cell and detail criterion are read; a
@@ -978,6 +1157,30 @@ async function main() {
       await page.getByRole('button', { name: 'Conclude' }).click();
       await expectText(page.getByRole('alert'), 'writeback_pending');
       await capture(page, `single-review-writeback-pending-${colorScheme}.png`);
+
+      // Events tab: the run's events render. A later event the backend appended
+      // after launch is surfaced by the live re-read, with no action on it
+      // (CA-01).
+      await page.getByRole('tab', { name: 'Events' }).click();
+      await expectText(page.getByText('PLAN_APPROVED'), 'PLAN_APPROVED');
+      await expect(page.getByText('CODE_APPROVED')).toBeVisible({ timeout: 9000 });
+      await capture(page, `single-review-events-${colorScheme}.png`);
+
+      // Artifacts tab (CA-03): a structured artifact opens on controlled fields;
+      // a prose report opens as unavailable with no body transmitted.
+      await page.getByRole('tab', { name: 'Artifacts' }).click();
+      await page.getByRole('button', { name: /Workflow state/ }).click();
+      await expectText(page.getByRole('dialog'), 'CODE_APPROVED');
+      await capture(page, `single-review-artifact-fields-${colorScheme}.png`);
+      await page.keyboard.press('Escape');
+
+      await page.getByRole('button', { name: /Implementation report/ }).click();
+      await expectText(page.getByRole('dialog'), 'the body is not transmitted');
+      await capture(page, `single-review-artifact-unavailable-${colorScheme}.png`);
+      await page.keyboard.press('Escape');
+
+      // A newly available artifact is surfaced by the live re-read, no click.
+      await expect(page.getByRole('button', { name: /code-i1\.md/ })).toBeVisible({ timeout: 9000 });
       await context.close();
     }
 

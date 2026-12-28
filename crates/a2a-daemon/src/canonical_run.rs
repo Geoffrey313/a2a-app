@@ -28,6 +28,14 @@ use a2a_core::review_cycle::{
 use a2a_core::skills::content_hash;
 use serde::Deserialize;
 
+use crate::dto::{
+    ArtifactField, ArtifactRefView, ArtifactReadView, RunArtifactsView, RunEventView,
+    RunEventsView,
+};
+
+/// The most events the projection serves for one run.
+const MAX_RUN_EVENTS: usize = 500;
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most any single run artifact may be before the reader refuses it.
 const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
@@ -205,6 +213,8 @@ struct Envelope {
     #[serde(default)]
     in_reply_to: Option<String>,
     #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
     requirements_sha256: Option<String>,
     #[serde(default)]
     plan_revision: Option<u32>,
@@ -273,6 +283,184 @@ impl CanonicalRun {
     /// The run's own canonical id, for the attachment identity check.
     pub fn run_id(&self) -> Option<&str> {
         self.launcher.run_id.as_deref()
+    }
+
+    /// Project this run's event journal into safe, display-ready entries
+    /// (A2A-US-014, L3). Only envelopes that belong to this run are projected,
+    /// and each field is published only when its type, format or provenance
+    /// makes it safe (see [`RunEventView`]); no free text is passed through. The
+    /// list keeps journal order (oldest first) and is bounded to the newest
+    /// `MAX_RUN_EVENTS`.
+    pub fn run_events(&self, app_run_id: &str) -> RunEventsView {
+        let mut events: Vec<RunEventView> = self
+            .events
+            .iter()
+            .filter(|e| self.belongs(e))
+            .map(project_event)
+            .collect();
+        let truncated = events.len() > MAX_RUN_EVENTS;
+        if truncated {
+            let drop = events.len() - MAX_RUN_EVENTS;
+            events.drain(0..drop);
+        }
+        RunEventsView {
+            app_run_id: app_run_id.to_string(),
+            attached: true,
+            events,
+            truncated,
+        }
+    }
+
+    /// The curated index of this run's artifacts (A2A-US-014, L3). The set is a
+    /// fixed list of known files plus the audit reports this run's own events
+    /// reference (never a directory scan). Each entry carries the preview class
+    /// an open would return: `fields` for a known-schema structured artifact,
+    /// `unavailable` for everything else. Presence is checked without reading the
+    /// body.
+    pub fn artifacts(&self, app_run_id: &str) -> RunArtifactsView {
+        // (reference, label, category, kind)
+        let fixed: [(&str, &str, &str, &str); 7] = [
+            ("launcher.json", "Launcher manifest", "structured", "fields"),
+            ("state.json", "Workflow state", "structured", "fields"),
+            ("events.jsonl", "Event journal", "journal", "unavailable"),
+            (
+                "requirements.md",
+                "Frozen requirements",
+                "report",
+                "unavailable",
+            ),
+            ("plan.md", "Plan", "report", "unavailable"),
+            (
+                "implementation.md",
+                "Implementation report",
+                "report",
+                "unavailable",
+            ),
+            ("completion.md", "Completion report", "report", "unavailable"),
+        ];
+        let mut items: Vec<ArtifactRefView> = fixed
+            .iter()
+            .map(|(r, label, category, kind)| ArtifactRefView {
+                artifact_ref: (*r).to_string(),
+                label: (*label).to_string(),
+                category: (*category).to_string(),
+                kind: (*kind).to_string(),
+                exists: self.confined_exists(Path::new(r)),
+            })
+            .collect();
+
+        // The audit reports this run cites in its own journal. Collected from
+        // events, confined to audits/, deduplicated, kept in first-seen order.
+        for e in self.events.iter().filter(|e| self.belongs(e)) {
+            let Some(reference) = e.artifact.as_deref() else {
+                continue;
+            };
+            if !is_safe_relative(reference) || !reference.starts_with("audits/") {
+                continue;
+            }
+            if items.iter().any(|i| i.artifact_ref == reference) {
+                continue;
+            }
+            let label = reference
+                .rsplit('/')
+                .next()
+                .unwrap_or(reference)
+                .to_string();
+            items.push(ArtifactRefView {
+                artifact_ref: reference.to_string(),
+                label,
+                category: "report".to_string(),
+                kind: "unavailable".to_string(),
+                exists: self.confined_exists(Path::new(reference)),
+            });
+        }
+
+        RunArtifactsView {
+            app_run_id: app_run_id.to_string(),
+            attached: true,
+            items,
+        }
+    }
+
+    /// Open one artifact under the per-class content rule (A014-03). A reference
+    /// outside the curated index, a known-schema artifact that is present, or any
+    /// other reference each map to exactly one of two classes: a structured
+    /// `fields` projection whose values are controlled by type, format or
+    /// provenance, or `unavailable`, which transmits no body and states why. A
+    /// free-form prose body is never transmitted.
+    pub fn read_artifact(&self, app_run_id: &str, artifact_ref: &str) -> ArtifactReadView {
+        let index = self.artifacts(app_run_id);
+        let Some(item) = index
+            .items
+            .iter()
+            .find(|i| i.artifact_ref == artifact_ref)
+        else {
+            return unavailable_read(
+                app_run_id,
+                artifact_ref,
+                artifact_ref,
+                "the reference is not in the run's artifact index",
+            );
+        };
+        if !item.exists {
+            return unavailable_read(app_run_id, artifact_ref, &item.label, "the artifact is not present");
+        }
+        // Structured artifacts are projected from the already-parsed, typed
+        // launcher and state, never from their raw bytes, so a value placed in a
+        // field outside the whitelist is never emitted.
+        let fields = match (item.category.as_str(), artifact_ref) {
+            ("structured", "launcher.json") => vec![
+                field("User story", &self.launcher.user_story),
+                field("Project", &self.launcher.project),
+                field("Review mode", &self.launcher.review_mode),
+                field("Decomposition", &self.launcher.decomposition),
+            ],
+            ("structured", "state.json") => vec![
+                field("Status", &self.state.status),
+                field("Plan revision", &self.state.plan.revision.to_string()),
+                field("Code iteration", &self.state.code.iteration.to_string()),
+            ],
+            _ => {
+                return unavailable_read(
+                    app_run_id,
+                    artifact_ref,
+                    &item.label,
+                    "free-form content has no safe preview representation; the reference is kept, the body is not transmitted",
+                );
+            }
+        };
+        ArtifactReadView {
+            app_run_id: app_run_id.to_string(),
+            artifact_ref: artifact_ref.to_string(),
+            label: item.label.clone(),
+            kind: "fields".to_string(),
+            fields,
+            reason: None,
+        }
+    }
+
+    /// Whether a run-relative path resolves to a present regular file within the
+    /// run directory, without reading its body.
+    fn confined_exists(&self, rel: &Path) -> bool {
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return false;
+        }
+        match std::fs::canonicalize(self.root.join(rel)) {
+            Ok(resolved) => {
+                resolved.starts_with(&self.root)
+                    && std::fs::metadata(&resolved)
+                        .map(|m| m.is_file())
+                        .unwrap_or(false)
+            }
+            Err(_) => false,
+        }
     }
 
     /// Whether the run's topology is single/us.
@@ -1005,6 +1193,77 @@ struct Correlated {
 /// field is permitted (an abridged ack); a present, different one is a conflict.
 fn xcheck(opt: Option<&str>, expected: &str) -> bool {
     opt.is_none_or(|v| v == expected)
+}
+
+/// Project one journal envelope into a safe display entry, dropping any field
+/// whose value does not meet its publication rule.
+fn project_event(e: &Envelope) -> RunEventView {
+    RunEventView {
+        event_type: e.kind.clone(),
+        event_id: e.event_id.clone(),
+        in_reply_to: e.in_reply_to.clone(),
+        from: e.from.clone(),
+        to: e.to.clone(),
+        iteration: e.iteration,
+        plan_revision: e.plan_revision,
+        commit: e
+            .commit_sha
+            .as_deref()
+            .filter(|c| looks_like_commit(c))
+            .map(str::to_string),
+        timestamp: e.timestamp.clone(),
+        artifact: e
+            .artifact
+            .as_deref()
+            .filter(|a| is_safe_relative(a))
+            .map(str::to_string),
+    }
+}
+
+/// Whether a string is a plausible Git object name: 7 to 64 hexadecimal digits.
+/// A value that is not is omitted rather than shown as a commit.
+fn looks_like_commit(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether a reference is a run-relative path that cannot climb out of the run
+/// directory: not empty, not absolute, with no parent/root/prefix component.
+fn is_safe_relative(reference: &str) -> bool {
+    if reference.is_empty() {
+        return false;
+    }
+    let rel = Path::new(reference);
+    !rel.is_absolute()
+        && !rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+fn field(label: &str, value: &str) -> ArtifactField {
+    ArtifactField {
+        label: label.to_string(),
+        value: value.to_string(),
+    }
+}
+
+/// Build an `unavailable` read: no body, a reason, the reference kept.
+fn unavailable_read(
+    app_run_id: &str,
+    artifact_ref: &str,
+    label: &str,
+    reason: &str,
+) -> ArtifactReadView {
+    ArtifactReadView {
+        app_run_id: app_run_id.to_string(),
+        artifact_ref: artifact_ref.to_string(),
+        label: label.to_string(),
+        kind: "unavailable".to_string(),
+        fields: Vec::new(),
+        reason: Some(reason.to_string()),
+    }
 }
 
 /// Resolve a revision to a canonical SHA, or `None` when it does not resolve, so

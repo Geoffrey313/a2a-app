@@ -22,12 +22,13 @@ use reqwest::Client;
 
 use crate::agents_store::ProfileInput;
 use crate::dto::{
-    ApiError, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest, ConcludeOutcome,
-    ConcludeRequest, EngineProfileDto, EventsPage, FlowLaunchRequest, FlowRunView, HostView,
-    ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, PreflightView, ResolvedSpec,
-    ReviewCycleView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
-    SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest,
-    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorktreeRemoveRequest,
+    ApiError, ArtifactReadView, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest,
+    ConcludeOutcome, ConcludeRequest, EngineProfileDto, EventsPage, FlowLaunchRequest, FlowRunView,
+    HostView, ImportWorkflowRequest, LaunchOutcome, NewVersionRequest, OverviewView, PreflightView,
+    ResolvedSpec, ReviewCycleView, RunArtifactsView, RunEventsView, SessionHandshake,
+    SessionLogView, SkillDetail, SkillSummary, SpecResolveRequest, StateView, TestProfileRequest,
+    ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary, WorkflowVersionMeta,
+    WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
 use crate::tickets_store::{TicketInput, TicketPatch};
@@ -762,6 +763,66 @@ pub async fn flow_cycle(
         .send()
         .await?;
     decode_json(resp).await
+}
+
+pub async fn overview(client: &Client, base: &str) -> Result<OverviewView, ClientError> {
+    let resp = client.get(format!("{base}/api/v1/overview")).send().await?;
+    decode_json(resp).await
+}
+
+pub async fn flow_events(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<RunEventsView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/events"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+pub async fn flow_artifacts(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<RunArtifactsView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/artifacts"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+pub async fn read_artifact(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+    artifact_ref: &str,
+) -> Result<ArtifactReadView, ClientError> {
+    let resp = client
+        .get(format!(
+            "{base}/api/v1/flows/{run_id}/artifacts/read?ref={}",
+            encode_query(artifact_ref)
+        ))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Percent-encode a query value, keeping only the unreserved set literal. Used
+/// for the artifact reference so a `/` in a report path is carried intact.
+fn encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// Conclude a run, naming the authorized writeback target.

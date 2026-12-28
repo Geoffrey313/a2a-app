@@ -58,22 +58,45 @@ beforeEach(() => {
           state: 'running',
           at_ms: 0,
         });
+      case 'overview':
+        return Promise.resolve(EMPTY_OVERVIEW);
+      case 'list_projects':
+        return Promise.resolve([]);
+      case 'list_flows':
+        return Promise.resolve([]);
       default:
         return Promise.reject(new Error(`unexpected command ${cmd}`));
     }
   });
 });
 
+// Overview is the default view; the flow tests open Flow first.
+const EMPTY_OVERVIEW = {
+  flows: { total: 0, idle: 0, running: 0, paused: 0, stopped: 0 },
+  action_required: [],
+  in_progress: [],
+  recent: [],
+  hosts: { total: 0, connected: 0, unreachable: 0, stale: 0 },
+  sessions_working: 0,
+  edition: { name: 'Local', mode: 'local-first', integrated: true, note: 'Local.' },
+};
+
+function openFlow() {
+  fireEvent.click(screen.getByRole('button', { name: 'Flow' }));
+}
+
 describe('App', () => {
   it('renders the application name and the initial idle state', async () => {
     render(<App />);
     expect(screen.getByRole('heading', { name: APP_NAME })).toBeInTheDocument();
+    openFlow();
     await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('idle'));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('submits a command and reflects the resulting state', async () => {
     render(<App />);
+    openFlow();
     const start = await screen.findByRole('button', { name: 'Start' });
     fireEvent.click(start);
     await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'));
@@ -82,6 +105,7 @@ describe('App', () => {
 
   it('applies a relayed flow-event', async () => {
     render(<App />);
+    openFlow();
     await waitFor(() => expect(h.listener.current).not.toBeNull());
     // Wait for the join to finish so the live path is active.
     await waitFor(() => expect(h.invoke).toHaveBeenCalledWith('events_since', { cursor: 0 }));
@@ -112,12 +136,17 @@ describe('App', () => {
           return catchUpCalls === 1
             ? Promise.reject(new Error('journal_read_failed'))
             : Promise.resolve([]);
+        case 'overview':
+          return Promise.resolve(EMPTY_OVERVIEW);
+        case 'list_projects':
+          return Promise.resolve([]);
         default:
           return Promise.reject(new Error(`unexpected command ${cmd}`));
       }
     });
 
     render(<App />);
+    openFlow();
     // The failed catch-up surfaces an alert while the join is not yet live.
     await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
     // An event arriving during the error is buffered, not dropped.
@@ -139,6 +168,7 @@ describe('App', () => {
     // Browser preview (Vite, no Tauri): the first listen registration rejects.
     h.listenError.current = new Error('window.__TAURI_INTERNALS__ is undefined');
     render(<App />);
+    openFlow();
     // The failure is handled: an alert is shown and the view stays idle, with no
     // unhandled rejection crashing the preview.
     await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
@@ -169,12 +199,17 @@ describe('App', () => {
               ? [{ schema_version: 1, seq: 1, kind: 'started', state: 'running', at_ms: 0 }]
               : [],
           );
+        case 'overview':
+          return Promise.resolve(EMPTY_OVERVIEW);
+        case 'list_projects':
+          return Promise.resolve([]);
         default:
           return Promise.reject(new Error(`unexpected command ${cmd}`));
       }
     });
 
     const first = render(<App />);
+    openFlow();
     await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'));
     first.unmount();
     // The flow-event listener is released on teardown.
@@ -182,6 +217,7 @@ describe('App', () => {
 
     // Reopening mounts a fresh hook that re-subscribes and restores the state.
     render(<App />);
+    openFlow();
     await waitFor(() => expect(h.listener.current).not.toBeNull());
     await waitFor(() => expect(screen.getByTestId('flow-state')).toHaveTextContent('running'));
   });

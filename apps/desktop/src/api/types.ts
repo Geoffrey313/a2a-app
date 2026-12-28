@@ -539,3 +539,111 @@ export interface ConcludeOutcome {
   blocks?: string[];
   refusal?: string;
 }
+
+// --- A2A-US-014: Overview, run events and artifact reads ---
+
+// One projected event-journal entry. Every field is safe by type, format or
+// provenance; a value that is not safe is omitted by the daemon, never shown.
+export interface RunEventView {
+  event_type: string;
+  event_id?: string;
+  in_reply_to?: string;
+  from?: string;
+  to?: string;
+  iteration?: number;
+  plan_revision?: number;
+  commit?: string;
+  timestamp?: string;
+  artifact?: string;
+}
+
+export interface RunEventsView {
+  app_run_id: string;
+  attached: boolean;
+  events?: RunEventView[];
+  truncated: boolean;
+}
+
+// The preview class an artifact opens as: a structured field projection, or
+// explicit unavailability that transmits no body.
+export type ArtifactKind = 'fields' | 'unavailable';
+
+export interface ArtifactRefView {
+  artifact_ref: string;
+  label: string;
+  category: string;
+  kind: ArtifactKind;
+  exists: boolean;
+}
+
+export interface RunArtifactsView {
+  app_run_id: string;
+  attached: boolean;
+  items?: ArtifactRefView[];
+}
+
+export interface ArtifactField {
+  label: string;
+  value: string;
+}
+
+// A read of one artifact. `fields` carries the controlled projection; for
+// `unavailable`, `reason` says why and no body is ever present.
+export interface ArtifactReadView {
+  app_run_id: string;
+  artifact_ref: string;
+  label: string;
+  kind: ArtifactKind;
+  fields?: ArtifactField[];
+  reason?: string;
+}
+
+export interface FlowCounts {
+  total: number;
+  idle: number;
+  running: number;
+  paused: number;
+  stopped: number;
+}
+
+export type ActionReason = 'blocked' | 'changes_requested' | 'paused' | 'unavailable';
+
+export interface ActionItem {
+  run_id: string;
+  project_id: string;
+  reason: ActionReason;
+  status_label: string;
+}
+
+export interface RunRefView {
+  run_id: string;
+  project_id: string;
+  state: FlowState;
+  launched_at_ms: number;
+}
+
+export interface HostSummary {
+  total: number;
+  connected: number;
+  unreachable: number;
+  stale: number;
+}
+
+// The honest local-first edition card. `integrated` never means deployed (D2).
+export interface EditionView {
+  name: string;
+  mode: string;
+  integrated: boolean;
+  note: string;
+}
+
+// The Overview aggregate, composed server-side without Git resolution.
+export interface OverviewView {
+  flows: FlowCounts;
+  action_required?: ActionItem[];
+  in_progress?: RunRefView[];
+  recent?: RunRefView[];
+  hosts: HostSummary;
+  sessions_working: number;
+  edition: EditionView;
+}
