@@ -100,6 +100,45 @@ function tauriStub(fixture) {
   };
   const flowMode = (runId) =>
     flows.find((f) => f.run_id === runId)?.review_mode === 'multi' ? 'multi' : 'single';
+  // Per-run lifecycle state, so pause/resume/cancel and the recovery read
+  // reflect the commands the Run details card drives, with the version the next
+  // command must match.
+  const lifecycleState = new Map();
+  const runLifecycle = (runId) => lifecycleState.get(runId) ?? { state: 'running', cursor: 1 };
+  // Control actions a simulated coordinator has honored with a correlated
+  // receipt. Recovery is Complete, and Resume is authorized, only once the run's
+  // current action is honored, exactly as the daemon requires a coordinator ack.
+  // Attachment alone never settles it; the recipe calls window.__a2aPreviewHonor
+  // to stand in for the coordinator's held receipt.
+  const honoredActions = new Set();
+  const currentAction = (runId) => {
+    const action = runLifecycle(runId).action;
+    if (!action) return undefined;
+    return { ...action, status: honoredActions.has(action.action_id) ? 'succeeded' : action.status };
+  };
+  const recoveryResult = (runId) => {
+    if (!attachedRuns.has(runId)) {
+      return {
+        result: 'unverifiable',
+        resume_condition: 'the run is not attached to a coordinator; attach it before resuming',
+      };
+    }
+    const action = currentAction(runId);
+    if (action && action.status !== 'succeeded') {
+      return {
+        result: 'incomplete',
+        resume_condition:
+          'a published control action awaits the coordinator’s acknowledgment; resume once it is honored',
+      };
+    }
+    return { result: 'complete', resume_condition: undefined };
+  };
+  // A distinct name from the dev-bridge hook: the app bundle's bridge module
+  // also assigns a window honor hook, and it must not clobber this stub's.
+  window.__a2aRecipeHonor = (runId) => {
+    const action = runLifecycle(runId).action;
+    if (action) honoredActions.add(action.action_id);
+  };
   // A multi/us run surfaces through flow_audits, not the single cycle, so its
   // flow_cycle reads supported:false and the Run details screen switches to the
   // Reviews section.
@@ -783,6 +822,76 @@ function tauriStub(fixture) {
           attachedRuns.add(args.runId);
           return reviewCycle(args.runId);
         }
+        case 'flow_lifecycle': {
+          const cur = runLifecycle(args.runId);
+          if (args.expectedVersion !== cur.cursor) {
+            throw `stale: the run has advanced; its current version is ${cur.cursor}`;
+          }
+          if (cur.state === 'stopped') throw 'terminal: the flow is stopped';
+          // The run-scoped Resume route consumes a Complete recovery (D1/D3). It
+          // is Complete only once the run is attached and its published action
+          // has been honored by the coordinator; before the receipt it is
+          // Incomplete, so the route refuses it, matching the daemon.
+          if (args.command === 'resume' && recoveryResult(args.runId).result !== 'complete') {
+            throw 'reconciliation_incomplete: recovery is not complete for this run';
+          }
+          const next =
+            args.command === 'pause'
+              ? 'paused'
+              : args.command === 'resume'
+                ? 'running'
+                : 'stopped';
+          const allowed =
+            (args.command === 'pause' && cur.state === 'running') ||
+            (args.command === 'resume' && cur.state === 'paused') ||
+            args.command === 'cancel';
+          if (!allowed) throw 'invalid_transition: not allowed in the current state';
+          const cursor = cur.cursor + 1;
+          const action = {
+            action_id: `a${cursor}`,
+            command: args.command,
+            applicable_at_cursor: cursor,
+            status: 'accepted',
+          };
+          lifecycleState.set(args.runId, {
+            state: next,
+            cursor,
+            action,
+            cancelledFrom: args.command === 'cancel' ? cur.state : cur.cancelledFrom,
+            cancelReason: args.command === 'cancel' ? (args.reason ?? null) : cur.cancelReason,
+          });
+          return { action_id: action.action_id, status: 'accepted', applicable_at_cursor: cursor, state: next, cursor };
+        }
+        case 'flow_control': {
+          const action = currentAction(args.runId);
+          if (attachedRuns.has(args.runId) && action) {
+            return { run_id: args.runId, canonical_run_id: 'canon-preview', action, no_applicable_action: false };
+          }
+          return { run_id: args.runId, no_applicable_action: true };
+        }
+        case 'flow_recovery': {
+          const cur = runLifecycle(args.runId);
+          const attached = attachedRuns.has(args.runId);
+          const { result, resume_condition } = recoveryResult(args.runId);
+          return {
+            run_id: args.runId,
+            state: cur.state,
+            cursor: cur.cursor,
+            attached,
+            canonical_run_id: attached ? 'canon-preview' : undefined,
+            pending_demand: 'none',
+            journal_repaired_bytes: 0,
+            pending_action: currentAction(args.runId),
+            cancellation:
+              cur.state === 'stopped'
+                ? { reason: cur.cancelReason ?? null, previous_state: cur.cancelledFrom ?? 'running' }
+                : undefined,
+            inventory: 'observed',
+            sessions: [],
+            result,
+            resume_condition,
+          };
+        }
         case 'conclude_flow': {
           if (args.target !== WRITEBACK_TARGET) {
             throw 'writeback_target_unauthorized: not the authorized Outline document';
@@ -1394,13 +1503,49 @@ async function main() {
       await expectText(page.getByRole('heading', { name: 'Run details' }), 'Run details');
       await capture(page, `single-review-detail-${colorScheme}.png`);
 
-      // Attach the canonical run; the five phases then render.
+      // Lifecycle & recovery: pause the run, then resume it. Each is a durable,
+      // versioned intent the card publishes and reflects from the observed
+      // state. The run-scoped Resume consumes a Complete recovery (D1/D3): while
+      // the run is unattached its recovery is Unverifiable, so Resume stays
+      // disabled. After attachment the published Pause still awaits the
+      // coordinator's receipt, so recovery is Incomplete and Resume stays
+      // disabled; it becomes available only once the coordinator honors the
+      // action with a correlated receipt.
+      await expectText(
+        page.getByRole('heading', { name: 'Lifecycle & recovery' }),
+        'Lifecycle & recovery',
+      );
+      await page.getByRole('button', { name: 'Pause' }).click();
+      const resumeBtn = page.getByRole('button', { name: 'Resume' });
+      await resumeBtn.waitFor();
+      // Unattached: recovery is not complete, so the route would refuse Resume
+      // and the card disables it.
+      await expect(resumeBtn).toBeDisabled();
+      await capture(page, `single-review-paused-${colorScheme}.png`);
+
+      // Attach the canonical run; the five phases then render. Recovery is still
+      // Incomplete because the Pause awaits the coordinator's receipt, so a
+      // refresh leaves Resume disabled: attachment alone does not settle it.
       await page.getByLabel('Canonical run directory').fill('/runs/preview/A2A-US-013');
       await page.getByRole('button', { name: 'Attach' }).click();
       // The phase heading, matched exactly so the "implementation" evidence badge
       // and the implementation.md reference do not make the locator ambiguous.
       await expectText(page.getByText('Implementation', { exact: true }), 'Implementation');
       await capture(page, `single-review-phases-${colorScheme}.png`);
+      // Scope the Refresh to the lifecycle card's row (the shell header has its
+      // own). After attachment but before the receipt, Resume stays disabled.
+      const lifecycleRefresh = resumeBtn.locator('..').getByRole('button', { name: 'Refresh' });
+      await lifecycleRefresh.click();
+      await expect(resumeBtn).toBeDisabled();
+
+      // Simulate the coordinator honoring the Pause with a correlated held
+      // receipt. Recovery then settles to Complete and Resume is authorized.
+      await page.evaluate((rid) => window.__a2aRecipeHonor(rid), 'preview-run-1');
+      await lifecycleRefresh.click();
+      await expect(resumeBtn).toBeEnabled();
+      await resumeBtn.click();
+      await page.getByRole('button', { name: 'Pause' }).waitFor();
+      await capture(page, `single-review-resumed-${colorScheme}.png`);
 
       // Concluding is offered once the guard is satisfied, but the writeback is
       // still pending at the harness, so the attempt is refused.
@@ -1431,6 +1576,14 @@ async function main() {
 
       // A newly available artifact is surfaced by the live re-read, no click.
       await expect(page.getByRole('button', { name: /code-i1\.md/ })).toBeVisible({ timeout: 9000 });
+
+      // Cancel is terminal, so it asks for an inline confirmation first; the
+      // card then reflects the stopped run (CA-03: evidence is kept, nothing is
+      // erased by the app).
+      await page.getByRole('button', { name: 'Cancel…' }).click();
+      await page.getByRole('button', { name: 'Confirm cancel' }).click();
+      await expectText(page.getByText('stopped', { exact: false }).first(), 'stopped');
+      await capture(page, `single-review-cancelled-${colorScheme}.png`);
       await context.close();
     }
 

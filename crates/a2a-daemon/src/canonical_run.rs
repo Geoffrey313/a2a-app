@@ -138,6 +138,12 @@ struct StateGit {
     base_sha: Option<String>,
     #[serde(default)]
     submitted_sha: Option<String>,
+    /// The run's own working branch, recorded in its canonical state.
+    #[serde(default)]
+    branch: Option<String>,
+    /// The run's own worktree path, recorded in its canonical state.
+    #[serde(default)]
+    worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -213,6 +219,12 @@ pub struct RunState {
     code: StateCode,
     #[serde(default)]
     processed_event_ids: Vec<String>,
+    /// The event id of the request the run is currently waiting on, when it is
+    /// waiting on one. Additive (A2A-US-015): recovery correlates the pending
+    /// demand to its event; its absence is a legitimate "nothing pending"
+    /// signal. This does not alter the US-013 verdict projection.
+    #[serde(default)]
+    pending_event_id: Option<String>,
     /// The structured writeback result, present once the harness has written it.
     #[serde(default)]
     outline_writeback: Option<StateWriteback>,
@@ -222,6 +234,21 @@ impl RunState {
     /// The base commit the run recorded, for the attach identifier check.
     pub fn git_base_sha(&self) -> Option<&str> {
         self.git.base_sha.as_deref()
+    }
+
+    /// The run's own working branch, recorded in its canonical state.
+    pub fn git_branch(&self) -> Option<&str> {
+        self.git.branch.as_deref()
+    }
+
+    /// The run's own worktree path, recorded in its canonical state.
+    pub fn git_worktree(&self) -> Option<&str> {
+        self.git.worktree.as_deref()
+    }
+
+    /// The event id of the request the run is currently waiting on, if any.
+    pub fn pending_event_id(&self) -> Option<&str> {
+        self.pending_event_id.as_deref()
     }
 }
 
@@ -269,6 +296,16 @@ struct Envelope {
     parent_request_id: Option<String>,
     #[serde(default)]
     review_role: Option<String>,
+    // Lifecycle-control acknowledgment fields (A2A-US-015). Additive and
+    // ignored by every other reader: a `control_ack` event the coordinator
+    // writes correlates its decision to one committed control action by the
+    // action id and the committed version that made it applicable.
+    #[serde(default)]
+    action_id: Option<String>,
+    #[serde(default)]
+    applicable_at_cursor: Option<u64>,
+    #[serde(default)]
+    decision: Option<String>,
 }
 
 /// One leaf entry of a review-local journal (`review.json.children[role]`): the
@@ -300,6 +337,29 @@ struct ReviewJournal {
     final_response: Option<Envelope>,
     #[serde(default)]
     children: BTreeMap<String, ReviewChild>,
+}
+
+/// A lifecycle-control acknowledgment read from a coordinator's canonical
+/// journal. Its fields are the minimal correlation the daemon needs to confirm
+/// one action under the verified run identity: the run it belongs to, the
+/// action id, the committed version that made the action applicable, the
+/// decision, and the author.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlAckRead {
+    pub run_id: Option<String>,
+    pub action_id: String,
+    pub applicable_at_cursor: Option<u64>,
+    pub decision: String,
+    pub from: Option<String>,
+}
+
+/// How a run's recorded pending demand correlates to its journal.
+/// See [`CanonicalRun::pending_demand`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDemandKind {
+    None,
+    Correlated,
+    Uncorrelated,
 }
 
 /// A canonical harness run opened read-only.
@@ -542,6 +602,112 @@ impl CanonicalRun {
             }
             Err(_) => false,
         }
+    }
+
+    /// How the run's recorded pending demand correlates to its journal
+    /// (A2A-US-015 D3). A pending demand is a *request* the run is genuinely
+    /// waiting on: a request-kind envelope (`*_REQUEST`), carrying both roles,
+    /// belonging to this run, and not yet answered by a later reply. Anything
+    /// else a `pending_event_id` might point at, in particular a historical
+    /// verdict such as `CODE_APPROVED`, is not a pending demand and does not let
+    /// recovery read the run as settled.
+    ///
+    /// - `None`: the run records no pending demand. Whether that absence is
+    ///   legitimate is a per-phase decision the recovery verdict makes, not this
+    ///   method.
+    /// - `Correlated`: the recorded id is a genuine, still-open request of this
+    ///   run.
+    /// - `Uncorrelated`: a recorded id that is missing, of the wrong kind or
+    ///   roles, for another run, or already answered.
+    pub fn pending_demand(&self) -> PendingDemandKind {
+        let Some(id) = self.state.pending_event_id.as_deref() else {
+            return PendingDemandKind::None;
+        };
+        let Some(demand) = self
+            .events
+            .iter()
+            .find(|e| e.event_id.as_deref() == Some(id))
+        else {
+            return PendingDemandKind::Uncorrelated;
+        };
+        // The request the current phase expects: its exact type, and the roles it
+        // must run between. A phase that expects no request has no expected type,
+        // so any recorded demand there is Uncorrelated (its legitimate evidence
+        // is absence, which the verdict checks separately).
+        let Some(expected_kind) = self.expected_request_kind() else {
+            return PendingDemandKind::Uncorrelated;
+        };
+        // The demand must name this run: a demand that carries no run id, or a
+        // different one, is not the pending demand of this run even from the
+        // right roles (D3, envelope §5), so it leaves the verdict pending.
+        let belongs = demand
+            .run_id
+            .as_deref()
+            .is_some_and(|r| Some(r) == self.run_id());
+        let kind_ok = demand.kind == expected_kind;
+        // Roles must run from the implementer to the auditor; reversed or absent
+        // roles are not the pending demand this phase awaits.
+        let roles_ok = self.coordinator().is_some()
+            && self.auditor().is_some()
+            && demand.from.as_deref() == self.coordinator()
+            && demand.to.as_deref() == self.auditor();
+        // A request already answered by a later reply is no longer pending.
+        let answered = self
+            .events
+            .iter()
+            .any(|e| e.in_reply_to.as_deref() == Some(id));
+        if belongs && kind_ok && roles_ok && !answered {
+            PendingDemandKind::Correlated
+        } else {
+            PendingDemandKind::Uncorrelated
+        }
+    }
+
+    /// Whether the run's status is one that legitimately awaits a pending
+    /// request (a verdict). At these phases a `Complete` recovery requires a
+    /// correlated pending demand; at any other phase the legitimate evidence is
+    /// the absence of one (A2A-US-015 D3 `required_evidence`).
+    pub fn awaits_pending_request(&self) -> bool {
+        self.expected_request_kind().is_some()
+    }
+
+    /// The exact request type the current phase awaits, or `None` when the phase
+    /// legitimately awaits no request. Plan review awaits a plan-review request;
+    /// code review awaits a code-review request.
+    fn expected_request_kind(&self) -> Option<&'static str> {
+        match self.state.status.as_str() {
+            "PLAN_REVIEW" => Some("PLAN_REVIEW_REQUEST"),
+            "REVIEWING" => Some("CODE_REVIEW_REQUEST"),
+            _ => None,
+        }
+    }
+
+    /// The agent that drives this run, pinned from the launcher. A lifecycle
+    /// acknowledgment is honored only when its author is this coordinator, so a
+    /// receipt with no author or a different author never confirms an action
+    /// (A2A-US-015, §3bis). When the launcher names no driver, no author can be
+    /// verified and no receipt confirms.
+    pub fn coordinator(&self) -> Option<&str> {
+        self.launcher.agents.implementer.as_deref()
+    }
+
+    /// Every lifecycle-control acknowledgment in the journal, read-only and
+    /// additive: this does not touch the verdict-correlation reads US-013
+    /// relies on. A `control_ack` without an action id is skipped.
+    pub fn control_acks(&self) -> Vec<ControlAckRead> {
+        self.events
+            .iter()
+            .filter(|e| e.kind == "control_ack")
+            .filter_map(|e| {
+                e.action_id.as_ref().map(|action_id| ControlAckRead {
+                    run_id: e.run_id.clone(),
+                    action_id: action_id.clone(),
+                    applicable_at_cursor: e.applicable_at_cursor,
+                    decision: e.decision.clone().unwrap_or_default(),
+                    from: e.from.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Whether the run's topology is single/us.

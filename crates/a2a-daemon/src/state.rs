@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,15 +40,20 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::agents_store::AgentsStore;
-use crate::canonical_run::{CanonicalError, CanonicalRun};
+use crate::canonical_run::{CanonicalError, CanonicalRun, PendingDemandKind};
 use crate::config::DaemonConfig;
+use crate::control_store::{
+    AckDecision, ControlAction, ControlCommand, ControlStatus, ControlStore,
+};
 use crate::dto::{
     ActionItem, AgentExport, ArbitrationReportView, ArtifactReadView, AttachedSpec, AuditRoundView,
-    ConcludeOutcome, DiagnosticsReport, EditionView, EvidenceView, FlowCounts, FlowExport,
-    FlowLaunchRequest, FlowRunView, HostDiagnostic, HostSummary, HostView, LaunchOutcome,
-    LeafReportView, MultiAuditView, OverviewView, PreflightView, ReviewCycleView, ReviewPhaseView,
-    RunArtifactsView, RunEventsView, RunRefView, SessionHandshake, SessionLogView, StateView,
-    TemplateExport, WorkspaceExport, WritebackStateView, PROTOCOL_VERSION,
+    CancellationView, ConcludeOutcome, ControlActionView, ControlView, DiagnosticsReport,
+    EditionView, EvidenceView, FlowCounts, FlowExport, FlowLaunchRequest, FlowRunView,
+    HostDiagnostic, HostSummary, HostView, InventoryOutcome, LaunchOutcome, LeafReportView,
+    LifecycleActionView, MultiAuditView, OverviewView, PendingDemand, PreflightView,
+    RecoveryResult, RecoveryView, ReviewCycleView, ReviewPhaseView, RunArtifactsView,
+    RunEventsView, RunRefView, SessionHandshake, SessionLogView, StateView, TemplateExport,
+    WorkspaceExport, WritebackStateView, PROTOCOL_VERSION,
 };
 use crate::flow_store::{FlowRecord, FlowStatus, FlowStore};
 use crate::herdr::{
@@ -79,6 +85,8 @@ const MAX_LOG_BYTES: usize = 256 * 1024;
 
 /// How long a remote TCP reachability probe may take.
 const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Budget for the read-only Git reconciliation a recovery read runs (D3).
+const GIT_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An opened UI session.
 #[derive(Debug, Clone)]
@@ -92,6 +100,54 @@ pub enum SubmitError {
     UnknownSession,
     Rejected(CommandError),
     Persist(io::Error),
+}
+
+/// How a run's required Git evidence stands at a recovery read (A2A-US-015 D3).
+/// `Concordant`: the base pinned at attach still matches the run's current base.
+/// `Divergent`: the base moved since attachment. `Unverifiable`: a required base
+/// is missing, so the context cannot be reconciled at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitEvidence {
+    Concordant,
+    Divergent,
+    Unverifiable,
+}
+
+/// The authoritative control-recovery status of a run, decided under the engine
+/// lock so a concurrent lifecycle commit cannot change the run's latest
+/// committed control between the journal read and the receipt confirmation
+/// (D1/§3bis). The recovery verdict rests on this, not on the projection alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlRecovery {
+    /// The control journal could not be read to the end: nothing may be
+    /// confirmed, and recovery cannot settle on an unverifiable control.
+    Indeterminate,
+    /// The run has no committed control action.
+    Absent,
+    /// The latest committed control action is not yet honored by a receipt.
+    Pending,
+    /// The latest committed control action is honored by a compatible receipt.
+    Honored,
+}
+
+/// Why a run-scoped lifecycle control action (pause/resume/cancel) was refused.
+/// The API layer maps each to a status.
+#[derive(Debug)]
+pub enum LifecycleError {
+    /// The caller's session is not open.
+    UnknownSession,
+    /// No committed launched run has the requested id.
+    UnknownRun,
+    /// The submitted optimistic-lock version is not the run's current cursor.
+    Stale { expected: u64 },
+    /// Resume was refused because reconciliation is not complete for this run.
+    ReconciliationIncomplete,
+    /// The command is not allowed in the current state (or the flow is stopped).
+    Rejected(CommandError),
+    /// The control projection could not be persisted; the action did not commit.
+    Persist,
+    /// The journal append failed; the action did not commit.
+    PersistIo(io::Error),
 }
 
 /// Why an execution host or session operation did not complete.
@@ -139,6 +195,12 @@ struct Inner {
     flows: FlowStore,
     reviews: ReviewStore,
     preferences: PreferencesStore,
+    control: ControlStore,
+    /// Bytes the local event journal dropped repairing a partial tail at open
+    /// (A2A-US-015 D3). Captured by the daemon bootstrap and surfaced in the
+    /// recovery view so the operator sees that a restart repaired the journal.
+    /// Zero in constructors that do not open a durable journal.
+    journal_repaired_bytes: AtomicU64,
 }
 
 impl AppState {
@@ -225,6 +287,7 @@ impl AppState {
             FlowStore::in_memory(),
             ReviewStore::in_memory(),
             PreferencesStore::in_memory(),
+            ControlStore::in_memory(),
         )
     }
 
@@ -245,6 +308,7 @@ impl AppState {
         flows: FlowStore,
         reviews: ReviewStore,
         preferences: PreferencesStore,
+        control: ControlStore,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -266,8 +330,18 @@ impl AppState {
                 flows,
                 reviews,
                 preferences,
+                control,
+                journal_repaired_bytes: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Record the bytes the local journal repaired at open, from the daemon
+    /// bootstrap's `FileEventLog::open` outcome, so recovery can report it.
+    pub fn record_journal_repaired(&self, bytes: u64) {
+        self.inner
+            .journal_repaired_bytes
+            .store(bytes, Ordering::Relaxed);
     }
 
     /// Build state with explicit execution stores and transport, used by tests
@@ -296,6 +370,7 @@ impl AppState {
             FlowStore::in_memory(),
             ReviewStore::in_memory(),
             PreferencesStore::in_memory(),
+            ControlStore::in_memory(),
         )
     }
 
@@ -807,10 +882,21 @@ impl AppState {
     /// it as unreachable and keeps the last known sessions, their last-seen times
     /// frozen, so the refresh reflects the loss without inventing fresh detail.
     pub async fn host_sessions(&self, id: &str) -> Result<Vec<ExecSession>, ExecError> {
+        self.refresh_host_inventory(id).await.map(|(s, _)| s)
+    }
+
+    /// The host's sessions together with the outcome of this call's own
+    /// inventory, so a caller that needs the freshness (a recovery read) learns
+    /// it from the same call rather than from re-reading shared host health a
+    /// concurrent inventory may have advanced.
+    async fn refresh_host_inventory(
+        &self,
+        id: &str,
+    ) -> Result<(Vec<ExecSession>, InventoryOutcome), ExecError> {
         let host = self.inner.hosts.get(id).ok_or(ExecError::UnknownHost)?;
         // Only a local Herdr host has a session inventory transport here.
         if !(host.kind == HostKind::Local && host.executor == Executor::Herdr) {
-            return Ok(self.in_scope_sessions(&host));
+            return Ok((self.in_scope_sessions(&host), InventoryOutcome::NoTransport));
         }
         let herdr = self.inner.herdr.clone();
         let listed = tokio::task::spawn_blocking(move || herdr.list())
@@ -827,7 +913,10 @@ impl AppState {
                 // its last successful observation time, so retained sessions and
                 // capacity read as last known rather than freshly observed.
                 let _ = self.inner.hosts.mark_health(id, HostHealth::Unreachable);
-                return Ok(self.in_scope_sessions(&host));
+                return Ok((
+                    self.in_scope_sessions(&host),
+                    InventoryOutcome::ServedFromCache,
+                ));
             }
         };
         let scope = host.a2a_scope.as_deref();
@@ -848,7 +937,7 @@ impl AppState {
             .inner
             .hosts
             .record_observation(id, HostHealth::Connected, None, now_ms());
-        Ok(reconciled)
+        Ok((reconciled, InventoryOutcome::Observed))
     }
 
     /// A redacted read of a session's visible terminal screen.
@@ -1188,6 +1277,7 @@ impl AppState {
                 run_directory: root.to_string_lossy().into_owned(),
                 canonical_run_id,
                 outline_document_id: run.authorized_target().to_string(),
+                base_sha: run.state().git_base_sha().map(str::to_string),
                 attached_at_ms: now_ms(),
             })
             .map_err(persist_error)?;
@@ -1692,6 +1782,847 @@ impl AppState {
             }),
             Err(_) => false,
         }
+    }
+
+    /// At startup, reconcile the control-action projection against the journal,
+    /// mirroring [`AppState::reconcile_launches`]. The journal, not the
+    /// possibly-unwritten projection, is the authority: a pending record whose
+    /// committing lifecycle event is absent never applied and is marked
+    /// `Aborted`; a pending record whose event is present is committed at the
+    /// event's own sequence; a committed record whose event vanished is aborted.
+    /// Because the projection is always written pending before the append, a
+    /// committed event never lacks a record, so no record is fabricated here.
+    pub fn reconcile_control_actions(&self) {
+        for action in self.inner.control.actions() {
+            match action.status {
+                ControlStatus::Pending
+                | ControlStatus::Accepted
+                | ControlStatus::NeedsReconciliation => {
+                    match self.control_event_seq(&action.action_id) {
+                        Ok(Some(seq)) => {
+                            if action.applicable_at_cursor != Some(seq) {
+                                let _ = self.inner.control.set_committed(&action.action_id, seq);
+                            }
+                        }
+                        Ok(None) => {
+                            // Proven absent by a complete scan: a prepared write
+                            // whose append never happened. At startup no commit is
+                            // in flight, so this abort is safe.
+                            let _ = self
+                                .inner
+                                .control
+                                .set_status(&action.action_id, ControlStatus::Aborted);
+                        }
+                        Err(_) => {
+                            // The journal could not be read to the end: absence is
+                            // not proven, so the durable status is preserved and
+                            // nothing is aborted from a partial read.
+                        }
+                    }
+                }
+                ControlStatus::Succeeded | ControlStatus::Superseded | ControlStatus::Aborted => {}
+            }
+        }
+        // The journal is the authority: a committed lifecycle event whose
+        // projection row is missing (an append that outlived its side write)
+        // must still restore the action and its run binding (D1). The event
+        // carries both the action id and, in launch_id, the run it targets, so
+        // the row is rebuilt and re-reconciled from the commit alone.
+        let _ = self.rebuild_control_actions_from_journal();
+    }
+
+    /// Bring the projection in line with the journal on a read path, without
+    /// ever aborting. Commit any action the journal shows committed, reactivating
+    /// a row an earlier pass wrongly aborted, and rebuild a committed action the
+    /// projection is missing. It never marks an action `Aborted`: proving a
+    /// prepared action never appended is reserved for startup reconciliation,
+    /// where no commit can be in flight, so a concurrent read during a commit
+    /// window can never abort an action whose append then lands (D1/§3bis).
+    /// Returns the journal-read outcome, so a caller can refuse to publish from
+    /// an incomplete read instead of trusting a partial prefix.
+    fn refresh_control_from_journal(&self) -> io::Result<()> {
+        for action in self.inner.control.actions() {
+            if matches!(
+                action.status,
+                ControlStatus::Succeeded | ControlStatus::Superseded
+            ) {
+                continue;
+            }
+            if let Some(seq) = self.control_event_seq(&action.action_id)? {
+                if action.applicable_at_cursor != Some(seq)
+                    || action.status == ControlStatus::Aborted
+                {
+                    let _ = self.inner.control.set_committed(&action.action_id, seq);
+                }
+            }
+        }
+        self.rebuild_control_actions_from_journal()
+    }
+
+    /// Rebuild any committed control action the projection is missing, reading
+    /// the run binding and command from the journal. Idempotent: an action
+    /// already projected is left untouched, so this never double-applies.
+    fn rebuild_control_actions_from_journal(&self) -> io::Result<()> {
+        let mut cursor = 0u64;
+        loop {
+            let events = self.events_since(cursor, 256)?;
+            if events.is_empty() {
+                return Ok(());
+            }
+            for event in &events {
+                let (Some(action_id), Some(run_id)) =
+                    (event.action_id.as_deref(), event.launch_id.as_deref())
+                else {
+                    continue;
+                };
+                let Some(command) = control_command_of(event.kind) else {
+                    continue;
+                };
+                if self.inner.control.get(action_id).is_some() {
+                    continue;
+                }
+                let rebuilt = ControlAction {
+                    action_id: action_id.to_string(),
+                    run_id: run_id.to_string(),
+                    command,
+                    requested_cursor: event.seq.saturating_sub(1),
+                    applicable_at_cursor: None,
+                    status: ControlStatus::Pending,
+                    receiver_ack: None,
+                    created_at_ms: event.at_ms,
+                };
+                if self.inner.control.put_pending(rebuilt).is_ok() {
+                    let _ = self.inner.control.set_committed(action_id, event.seq);
+                }
+            }
+            cursor = match events.last() {
+                Some(last) => last.seq,
+                None => return Ok(()),
+            };
+        }
+    }
+
+    /// Locate the committed lifecycle event carrying `action_id` in the journal,
+    /// as a tri-state: `Ok(Some(seq))` found at that sequence, `Ok(None)` proven
+    /// absent by a complete scan, `Err` when the journal could not be read to the
+    /// end. The caller must not read `Err` as absence: a partial read never
+    /// proves an action never committed, so it must never trigger an abort.
+    fn control_event_seq(&self, action_id: &str) -> io::Result<Option<u64>> {
+        let mut cursor = 0u64;
+        loop {
+            let events = self.events_since(cursor, 256)?;
+            if events.is_empty() {
+                return Ok(None);
+            }
+            for event in &events {
+                if event.action_id.as_deref() == Some(action_id) {
+                    return Ok(Some(event.seq));
+                }
+            }
+            cursor = match events.last() {
+                Some(last) => last.seq,
+                None => return Ok(None),
+            };
+        }
+    }
+
+    /// Apply a lifecycle control command to a launched run as a typed,
+    /// published intent, then reconcile. Order mirrors a launch: validate the
+    /// session, the run and the optimistic version; write the control
+    /// projection pending; append the lifecycle event carrying the action id
+    /// (the single durable commit); commit the engine; mark the projection
+    /// committed at that sequence. The daemon records, commits and publishes
+    /// the intent; the real holding of an attached run's next unit is the
+    /// coordinator's job (integration), not performed here. `launch_flow` is
+    /// unchanged: no admission precontrol is added to it.
+    pub async fn apply_lifecycle(
+        &self,
+        session_id: Uuid,
+        run_id: &str,
+        command: ControlCommand,
+        expected_version: u64,
+        reason: Option<String>,
+    ) -> Result<LifecycleActionView, LifecycleError> {
+        if !self.session_is_open(session_id) {
+            return Err(LifecycleError::UnknownSession);
+        }
+        if self.committed_flow(run_id).is_none() {
+            return Err(LifecycleError::UnknownRun);
+        }
+        // Resume on the run-scoped route is opposable to the same recovery
+        // verdict the view reports (D1 step 4 / D3), not a weaker predicate:
+        // refuse unless recovery is Complete for this version. This gate applies
+        // to EVERY run-scoped Resume, attached or not: an unattached run yields
+        // an Unverifiable recovery, so this route refuses it rather than resuming
+        // on an unverified state. Local resume keeps its own contract through the
+        // historical `POST /api/v1/commands` path (D6), which this gate does not
+        // touch.
+        if command == ControlCommand::Resume {
+            // D1 validates the version BEFORE the reconciliation precondition: a
+            // command carrying a stale version surfaces as `stale` with the
+            // current version (which makes the card refresh its context) in every
+            // case, never masked as `reconciliation_incomplete` by an incomplete
+            // recovery. The engine lock below stays the final authority.
+            let current_cursor = {
+                let engine = self.inner.engine.lock().expect("engine mutex poisoned");
+                engine.cursor()
+            };
+            if expected_version != current_cursor {
+                return Err(LifecycleError::Stale {
+                    expected: current_cursor,
+                });
+            }
+            // Only once the version is current: Resume is opposable to the same
+            // recovery verdict the view reports (D3), so refuse unless recovery
+            // is Complete for this run.
+            let recovery = self
+                .recovery_view(run_id)
+                .await
+                .map_err(|_| LifecycleError::ReconciliationIncomplete)?;
+            // The recovery read awaits the inventory; a concurrent command (for
+            // instance a Cancel) can commit and move the version during that
+            // await. Re-validate the version under the lock BEFORE any
+            // reconciliation refusal, so a version that went stale mid-read
+            // surfaces as `stale` with the current version (D1/D4), never masked
+            // as reconciliation_incomplete.
+            let current_after = {
+                let engine = self.inner.engine.lock().expect("engine mutex poisoned");
+                engine.cursor()
+            };
+            if expected_version != current_after {
+                return Err(LifecycleError::Stale {
+                    expected: current_after,
+                });
+            }
+            if recovery.result != RecoveryResult::Complete {
+                return Err(LifecycleError::ReconciliationIncomplete);
+            }
+        }
+        let core_command = match command {
+            ControlCommand::Pause => Command::Pause,
+            ControlCommand::Resume => Command::Resume,
+            ControlCommand::Cancel => Command::Stop,
+        };
+        let mut engine = self.inner.engine.lock().expect("engine mutex poisoned");
+        if engine.cursor() != expected_version {
+            return Err(LifecycleError::Stale {
+                expected: engine.cursor(),
+            });
+        }
+        // Validate the transition before any durable write, so an invalid
+        // command never leaves an orphan pending record.
+        let action_id = Uuid::new_v4().to_string();
+        let event = engine
+            .prepare_control(
+                core_command,
+                now_ms(),
+                Some(run_id.to_string()),
+                Some(action_id.clone()),
+                reason,
+            )
+            .map_err(LifecycleError::Rejected)?;
+        let seq = event.seq;
+        // Pending projection is written before the append, like a launch
+        // manifest; the append is the single durable commit.
+        self.inner
+            .control
+            .put_pending(ControlAction {
+                action_id: action_id.clone(),
+                run_id: run_id.to_string(),
+                command,
+                requested_cursor: expected_version,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: now_ms(),
+            })
+            .map_err(|_| LifecycleError::Persist)?;
+        self.inner
+            .store
+            .append(&event)
+            .map_err(LifecycleError::PersistIo)?;
+        engine
+            .commit(&event)
+            .expect("a prepared event always follows the cursor");
+        let state = engine.state();
+        let cursor = engine.cursor();
+        // Publish the committed action while the engine lock is still held, so
+        // two concurrent commands cannot interleave their commit and their
+        // projection update out of order. A set_committed failure here is
+        // harmless: the journal already committed the action and startup
+        // reconciliation rebuilds the projection from it.
+        let _ = self.inner.control.set_committed(&action_id, seq);
+        let _ = self.inner.events_tx.send(event);
+        drop(engine);
+        Ok(LifecycleActionView {
+            action_id,
+            status: ControlStatus::Accepted,
+            applicable_at_cursor: seq,
+            state,
+            cursor,
+        })
+    }
+
+    /// The current applicable control action for a run, as a consumer reads it.
+    /// Resolves the attachment and revalidates the UUID-to-canonical pairing
+    /// through [`AppState::reopen_attached`]; a run that is not attached or no
+    /// longer revalidates reports `no_applicable_action` (never another run's
+    /// action). A merely-prepared or superseded action is not applicable, so
+    /// the consumer only ever sees a live committed action.
+    pub fn current_control(&self, app_run_id: &str) -> ControlView {
+        let none = |canonical: Option<String>| ControlView {
+            run_id: app_run_id.to_string(),
+            canonical_run_id: canonical,
+            action: None,
+            no_applicable_action: true,
+            indeterminate: false,
+        };
+        // The journal could not be read to completion: publish no action from a
+        // partial prefix, and make the failure explicit so the consumer retries.
+        let indeterminate = |canonical: Option<String>| ControlView {
+            run_id: app_run_id.to_string(),
+            canonical_run_id: canonical,
+            action: None,
+            no_applicable_action: false,
+            indeterminate: true,
+        };
+        let Some(attachment) = self.inner.reviews.attachment(app_run_id) else {
+            return none(None);
+        };
+        // Revalidate the UUID-to-canonical binding before exposing anything.
+        if self.reopen_attached(&attachment).is_err() {
+            return none(None);
+        }
+        // The journal is the authority (D1, §3bis): reconcile the projection from
+        // it first (read path, never aborting an in-flight action), so a
+        // committed action whose projection side-write failed is rebuilt and
+        // supersedes the earlier one it replaced. A journal that cannot be read
+        // to the end yields no publication from its partial prefix.
+        if self.refresh_control_from_journal().is_err() {
+            return indeterminate(Some(attachment.canonical_run_id));
+        }
+        // The run's latest committed control action, read from the journal
+        // itself. A later committed action makes an earlier one inapplicable at
+        // the next append, so the latest in the journal is the only one a
+        // consumer may see. When there is none, there is no control to publish;
+        // when the journal read fails, the result is indeterminate, not absent.
+        let journal_latest = match self.latest_control_in_journal(app_run_id) {
+            Ok(latest) => latest,
+            Err(_) => return indeterminate(Some(attachment.canonical_run_id)),
+        };
+        let Some((journal_action_id, journal_command, journal_seq)) = journal_latest else {
+            return none(Some(attachment.canonical_run_id));
+        };
+        // Prefer the projection row when it already reflects that latest action
+        // (it carries the full status, including any acknowledgment). Otherwise
+        // publish the journal's latest action directly, marked as needing
+        // reconciliation, so a superseded earlier action is never published and
+        // an unpublishable committed control stays distinct from no control.
+        let action = match self.inner.control.get(&journal_action_id) {
+            Some(a)
+                if a.applicable_at_cursor == Some(journal_seq)
+                    && matches!(
+                        a.status,
+                        ControlStatus::Accepted
+                            | ControlStatus::Succeeded
+                            | ControlStatus::NeedsReconciliation
+                    ) =>
+            {
+                ControlActionView {
+                    action_id: a.action_id,
+                    command: a.command,
+                    applicable_at_cursor: a.applicable_at_cursor.unwrap_or(journal_seq),
+                    status: a.status,
+                }
+            }
+            _ => ControlActionView {
+                action_id: journal_action_id,
+                command: journal_command,
+                applicable_at_cursor: journal_seq,
+                status: ControlStatus::NeedsReconciliation,
+            },
+        };
+        ControlView {
+            run_id: app_run_id.to_string(),
+            canonical_run_id: Some(attachment.canonical_run_id.clone()),
+            action: Some(action),
+            no_applicable_action: false,
+            indeterminate: false,
+        }
+    }
+
+    /// The run's latest committed control action read from the journal itself
+    /// (the highest-sequence lifecycle event bound to this run), as action id,
+    /// command and committing cursor. The journal is the authority for which
+    /// action is current, independent of the projection's side writes.
+    fn latest_control_in_journal(
+        &self,
+        app_run_id: &str,
+    ) -> io::Result<Option<(String, ControlCommand, u64)>> {
+        let mut cursor = 0u64;
+        let mut latest: Option<(String, ControlCommand, u64)> = None;
+        loop {
+            let events = self.events_since(cursor, 256)?;
+            if events.is_empty() {
+                return Ok(latest);
+            }
+            for event in &events {
+                let (Some(action_id), Some(run_id)) =
+                    (event.action_id.as_deref(), event.launch_id.as_deref())
+                else {
+                    continue;
+                };
+                if run_id != app_run_id {
+                    continue;
+                }
+                if let Some(command) = control_command_of(event.kind) {
+                    latest = Some((action_id.to_string(), command, event.seq));
+                }
+            }
+            cursor = match events.last() {
+                Some(last) => last.seq,
+                None => return Ok(latest),
+            };
+        }
+    }
+
+    /// Observe the coordinator's acknowledgments for a run and confirm the
+    /// control actions they answer. Read-only on the canonical journal: an
+    /// acknowledgment confirms an action only when it is written under this
+    /// run's verified identity, cites the exact committed version that made the
+    /// action applicable, and carries a decision compatible with the command.
+    /// An unmatched, cross-run or incompatible acknowledgment confirms nothing.
+    pub(crate) fn reconcile_control_receipts(&self, app_run_id: &str) -> ControlRecovery {
+        let Some(attachment) = self.inner.reviews.attachment(app_run_id) else {
+            // Unattached: no coordinator control to reconcile against.
+            return ControlRecovery::Absent;
+        };
+        let Ok(run) = self.reopen_attached(&attachment) else {
+            // The attachment exists but the canonical run cannot be reopened or
+            // revalidated right now: the control status is unknowable, not
+            // absent. Returning Absent here would let recovery settle Complete
+            // if a later reopen in the same read happens to succeed, resuming
+            // over an unhonored control. Indeterminate forces recovery to refuse.
+            return ControlRecovery::Indeterminate;
+        };
+        // Decide on one authoritative version: hold the engine lock across the
+        // journal read AND the receipt confirmation, so a concurrent lifecycle
+        // command cannot commit a newer control action in between (D1/§3bis).
+        // The commit path appends under this same lock and only side-writes the
+        // projection after releasing it, so this critical section either sees a
+        // committed action already in the journal (and refresh pulls it into the
+        // projection, superseding the earlier one) or runs entirely before the
+        // next commit. A late receipt can therefore never confirm an action a
+        // committed Cancel has superseded, whatever the projection lag. No await
+        // occurs while the guard is held.
+        let _engine = self.inner.engine.lock().expect("engine mutex poisoned");
+        // Bring the projection in line with the journal before judging any
+        // receipt. If the journal cannot be read to the end, the control is
+        // indeterminate: confirm nothing and let recovery refuse to settle on it
+        // rather than read a partial prefix as honored.
+        if self.refresh_control_from_journal().is_err() {
+            return ControlRecovery::Indeterminate;
+        }
+        // Only the run's latest committed control action (the journal authority)
+        // may ever be confirmed; an earlier, superseded action never is, even if
+        // the projection has not yet caught up. A journal that cannot be read
+        // leaves the control indeterminate for this pass.
+        let latest = match self.latest_control_in_journal(app_run_id) {
+            Ok(latest) => latest.map(|(id, _, seq)| (id, seq)),
+            Err(_) => return ControlRecovery::Indeterminate,
+        };
+        let Some((latest_id, latest_seq)) = latest else {
+            return ControlRecovery::Absent;
+        };
+        let acks = run.control_acks();
+        // The author a receipt must carry is the coordinator pinned from the
+        // canonical reopen. When the launcher names no coordinator, no author
+        // can be verified and no receipt confirms.
+        let coordinator = run.coordinator().map(str::to_string);
+        // Whether the run's LATEST committed control action is honored decides
+        // the recovery status; a superseded earlier action never counts.
+        let mut honored = false;
+        for action in self.inner.control.actions_for_run(app_run_id) {
+            let is_latest =
+                action.action_id == latest_id && action.applicable_at_cursor == Some(latest_seq);
+            if action.status == ControlStatus::Succeeded {
+                // An already-confirmed action counts as honored only when it is
+                // still the journal's latest committed control.
+                honored |= is_latest;
+                continue;
+            }
+            if !action.status.is_applicable() {
+                continue;
+            }
+            let Some(applicable_at) = action.applicable_at_cursor else {
+                continue;
+            };
+            if !is_latest {
+                // Superseded by a later committed action: no receipt confirms it,
+                // whatever the projection says.
+                let _ = self
+                    .inner
+                    .control
+                    .mark_needs_reconciliation_if_accepted(&action.action_id, applicable_at);
+                continue;
+            }
+            // An acknowledgment confirms the action only when it matches the
+            // verified run identity, is authored by the pinned coordinator,
+            // cites the exact applicable version and carries a decision
+            // compatible with the command. Matching on all of these means a
+            // receipt with no author, a different author, a stale version or an
+            // incompatible decision never confirms the action.
+            let confirmed = acks.iter().find_map(|a| {
+                let decision = AckDecision::from_wire(&a.decision)?;
+                let author_ok = coordinator.is_some() && a.from == coordinator;
+                let matches = a.action_id == action.action_id
+                    && a.applicable_at_cursor == Some(applicable_at)
+                    && a.run_id.as_deref() == Some(attachment.canonical_run_id.as_str())
+                    && author_ok
+                    && decision.is_compatible_with(action.command);
+                matches.then_some(decision)
+            });
+            match confirmed {
+                Some(decision) => {
+                    let _ = self.inner.control.set_ack(
+                        &action.action_id,
+                        decision,
+                        ControlStatus::Succeeded,
+                    );
+                    honored = true;
+                }
+                None => {
+                    // An applicable action observed without a confirming receipt
+                    // is left pending reconciliation (§3bis), so recovery does
+                    // not read it as honored. The downgrade is conditional under
+                    // the store lock: a receipt that confirmed this action
+                    // concurrently is never overwritten by this stale snapshot.
+                    let _ = self
+                        .inner
+                        .control
+                        .mark_needs_reconciliation_if_accepted(&action.action_id, applicable_at);
+                }
+            }
+        }
+        if honored {
+            ControlRecovery::Honored
+        } else {
+            ControlRecovery::Pending
+        }
+    }
+
+    /// Reconcile a run's Git evidence for recovery (D3): the base pinned at
+    /// attach, and the manifest's repository, branch and base, read-only under
+    /// Git. `Unverifiable` when a required piece is missing or cannot be read (no
+    /// pinned base, the run's base gone, the repository unreadable, the base no
+    /// longer resolvable); `Divergent` when a piece moved (the re-read base no
+    /// longer matches the pin, the branch no longer exists, or the base is no
+    /// longer an ancestor of the branch); `Concordant` only when all three hold.
+    /// No write ever touches the repository.
+    fn reconcile_git_evidence(
+        &self,
+        pinned_base: Option<&str>,
+        run: Option<&CanonicalRun>,
+        source: &ResolvedSource,
+    ) -> GitEvidence {
+        use a2a_core::projects::{
+            branch_exists, current_branch, is_ancestor, is_git_repository, resolve_commit,
+            worktree_registered,
+        };
+        // The base pinned at attach versus the run's re-read base: a missing pin
+        // or re-read base is unverifiable; a changed base is divergent (this also
+        // catches a base that moved during the inventory await).
+        match (pinned_base, run.and_then(|r| r.state().git_base_sha())) {
+            (Some(pinned), Some(current)) if pinned == current => {}
+            (Some(_), Some(_)) => return GitEvidence::Divergent,
+            _ => return GitEvidence::Unverifiable,
+        }
+        let base = match pinned_base {
+            Some(base) => base,
+            None => return GitEvidence::Unverifiable,
+        };
+        let repo = Path::new(&source.repository);
+        let timeout = GIT_RECONCILE_TIMEOUT;
+        // The worktree: the manifest's repository must still be a Git work tree.
+        if !is_git_repository(repo, timeout) {
+            return GitEvidence::Unverifiable;
+        }
+        // The base must still resolve in the repository.
+        match resolve_commit(repo, base, timeout) {
+            Ok(Some(_)) => {}
+            Ok(None) => return GitEvidence::Divergent,
+            Err(_) => return GitEvidence::Unverifiable,
+        }
+        // The branch: the manifest's base branch must still exist.
+        if !branch_exists(repo, &source.base_branch, timeout) {
+            return GitEvidence::Divergent;
+        }
+        // The base must still descend into the branch (not diverged away).
+        match is_ancestor(repo, base, &source.base_branch, timeout) {
+            Ok(true) => {}
+            Ok(false) => return GitEvidence::Divergent,
+            Err(_) => return GitEvidence::Unverifiable,
+        }
+        // The run's OWN working references, recorded in its canonical state, are
+        // required evidence at an applicable phase and must be concordant (D3/T3):
+        // both the branch and the worktree must be recorded, the worktree must be
+        // a Git work tree registered in the expected repository (not merely some
+        // Git repository), and that worktree's active branch must be the recorded
+        // one (so a detached HEAD or a different checkout does not settle). A
+        // missing required reference is Unverifiable; a reference that does not
+        // reconcile is Divergent.
+        if let Some(run) = run {
+            let (Some(worktree), Some(branch)) =
+                (run.state().git_worktree(), run.state().git_branch())
+            else {
+                return GitEvidence::Unverifiable;
+            };
+            let worktree_path = Path::new(worktree);
+            if !is_git_repository(worktree_path, timeout) {
+                return GitEvidence::Divergent;
+            }
+            match worktree_registered(repo, worktree_path, timeout) {
+                Ok(true) => {}
+                Ok(false) => return GitEvidence::Divergent,
+                Err(_) => return GitEvidence::Unverifiable,
+            }
+            match current_branch(worktree_path, timeout) {
+                Some(active) if active == branch => {}
+                _ => return GitEvidence::Divergent,
+            }
+            // The pinned base must be contained in the run's OWN working branch,
+            // not only in the source base branch: a working branch whose history
+            // does not descend from the base is divergent (D3/T3).
+            match is_ancestor(repo, base, branch, timeout) {
+                Ok(true) => {}
+                Ok(false) => return GitEvidence::Divergent,
+                Err(_) => return GitEvidence::Unverifiable,
+            }
+        }
+        GitEvidence::Concordant
+    }
+
+    /// A read-only recovery view of a run: the business state restored from the
+    /// journal, the current control action if any, the run-scoped session
+    /// inventory with the freshness of this read's own inventory call, and a
+    /// settled verdict with the condition a resume awaits. This observability
+    /// read may consult the live inventory; the pause/resume/cancel commands
+    /// never do (D2).
+    #[allow(clippy::too_many_lines)]
+    pub async fn recovery_view(&self, app_run_id: &str) -> Result<RecoveryView, ReviewError> {
+        let record = self
+            .committed_flow(app_run_id)
+            .ok_or(ReviewError::UnknownRun)?;
+        let (state, cursor) = {
+            let engine = self.inner.engine.lock().expect("engine mutex poisoned");
+            (engine.state(), engine.cursor())
+        };
+        let attachment = self.inner.reviews.attachment(app_run_id);
+        let canonical = attachment.as_ref().map(|a| a.canonical_run_id.clone());
+
+        // Re-observe any durable receipt from the canonical journal before
+        // reading the control projection, so a coordinator acknowledgment
+        // written while the daemon was down is honored at recovery without a
+        // prior GET /control (D1/D3). The reconciliation is read-only on the
+        // journal and no-ops when there is no attachment or no applicable action.
+        // Its authoritative status (decided under the engine lock) is what the
+        // verdict rests on: a partial journal read is Indeterminate, not honored.
+        let control_recovery = self.reconcile_control_receipts(app_run_id);
+
+        let current = self.inner.control.current_for_run(app_run_id);
+        let pending_action = current.as_ref().map(|a| ControlActionView {
+            action_id: a.action_id.clone(),
+            command: a.command,
+            applicable_at_cursor: a.applicable_at_cursor.unwrap_or(0),
+            status: a.status,
+        });
+
+        let (sessions, inventory) = self
+            .refresh_host_inventory(&record.manifest.host_id)
+            .await
+            .unwrap_or_else(|_| (Vec::new(), InventoryOutcome::NoTransport));
+        // Re-open the canonical proof AFTER the inventory await, so the evidence
+        // the verdict rests on is the proof as it stands at the decision, not a
+        // copy read before a potentially slow inventory (D3): a canonical run
+        // whose base changed during the await is caught here, because the pinned
+        // attachment base no longer matches the re-read base. The reopen also
+        // revalidates the UUID-to-canonical identity without a live call.
+        let run = attachment
+            .as_ref()
+            .and_then(|a| self.reopen_attached(a).ok());
+        let attached = attachment.is_some() && run.is_some();
+        let pending_event_id = run
+            .as_ref()
+            .and_then(|r| r.state().pending_event_id().map(str::to_string));
+        // Correlate the pending demand to the journal (D3). A recorded demand is
+        // read as settled only when it is a genuine, still-open request of this
+        // run whose type and roles match the phase; a missing id, a historical
+        // verdict, a wrong-role or wrong-phase envelope is Uncorrelated. Whether a
+        // legitimate absence (None) settles recovery is a per-phase decision.
+        let pending_kind = run
+            .as_ref()
+            .map(CanonicalRun::pending_demand)
+            .unwrap_or(PendingDemandKind::None);
+        let pending_demand = match pending_kind {
+            PendingDemandKind::None => PendingDemand::None,
+            PendingDemandKind::Correlated => PendingDemand::Correlated,
+            PendingDemandKind::Uncorrelated => PendingDemand::Uncorrelated,
+        };
+        // A pending request is required evidence only at phases that await a
+        // verdict; elsewhere its legitimate absence is the evidence.
+        let awaits_request = run
+            .as_ref()
+            .is_some_and(CanonicalRun::awaits_pending_request);
+        // Git evidence (D3): reconcile base, branch and worktree. The base pinned
+        // at attach must still match the run's re-read base (a missing pin or a
+        // vanished base is Unverifiable; a moved base is Divergent), and the
+        // manifest's repository, branch and base must still reconcile under Git.
+        let git_evidence = self.reconcile_git_evidence(
+            attachment.as_ref().and_then(|a| a.base_sha.as_deref()),
+            run.as_ref(),
+            &record.manifest.source,
+        );
+        // Scope the inventory to this run when it is attached: only sessions the
+        // canonical run owns. An unattached local run keeps the host's sessions.
+        let sessions = match &canonical {
+            Some(canonical_id) => sessions
+                .into_iter()
+                .filter(|s| s.run_id.as_deref() == Some(canonical_id.as_str()))
+                .collect(),
+            None => sessions,
+        };
+
+        // The cancellation history is restored from the journal: the motive and
+        // the phase the run held just before it stopped, so the card can show
+        // them after a restart.
+        let cancellation = if state == FlowState::Stopped {
+            self.cancellation_from_journal()
+        } else {
+            None
+        };
+
+        // The recovery verdict is the single result the Resume gate consumes
+        // (D3). For an attached run it is Complete only when the identity
+        // revalidates, this call observed a live inventory, the per-phase
+        // pending-demand evidence holds (a correlated request where one is
+        // awaited, a legitimate absence elsewhere), the control action the run
+        // published has been honored by the coordinator (or there is none), and
+        // the required Git evidence is present and concordant. A cached or absent
+        // inventory does not settle recovery: the call does not know the live
+        // sessions. Missing required Git evidence is Unverifiable, not Complete.
+        // A locally-driven run has no coordinator to reconcile with, so its
+        // lifecycle is governed by the local engine, not this verdict.
+        let phase_demand_ok = if awaits_request {
+            pending_kind == PendingDemandKind::Correlated
+        } else {
+            pending_kind != PendingDemandKind::Uncorrelated
+        };
+        let (result, resume_condition) = if attachment.is_none() {
+            (
+                RecoveryResult::Unverifiable,
+                Some(
+                    "the run is not attached to a coordinator; only local lifecycle applies".into(),
+                ),
+            )
+        } else if !attached {
+            (
+                RecoveryResult::Unverifiable,
+                Some(
+                    "the attached run identity no longer matches; re-attach before resuming".into(),
+                ),
+            )
+        } else if inventory != InventoryOutcome::Observed {
+            let condition = if inventory == InventoryOutcome::ServedFromCache {
+                "the host is unreachable; the session inventory is stale, retry when it reconnects"
+            } else {
+                "no live session inventory is available to verify this run; retry when its host reconnects"
+            };
+            (RecoveryResult::Incomplete, Some(condition.into()))
+        } else if !phase_demand_ok {
+            let condition = if awaits_request {
+                "this phase awaits a verdict but no correlated pending request is recorded; reconcile before resuming"
+            } else {
+                "a recorded pending request is not correlated in the run journal; reconcile before resuming"
+            };
+            (RecoveryResult::Incomplete, Some(condition.into()))
+        } else if control_recovery == ControlRecovery::Indeterminate {
+            (
+                RecoveryResult::Incomplete,
+                Some(
+                    "the control journal could not be read to the end; the latest control action cannot be verified, retry once the journal is readable"
+                        .into(),
+                ),
+            )
+        } else if control_recovery == ControlRecovery::Pending {
+            (
+                RecoveryResult::Incomplete,
+                Some(
+                    "a published control action awaits the coordinator's acknowledgment; resume once it is honored"
+                        .into(),
+                ),
+            )
+        } else if git_evidence == GitEvidence::Unverifiable {
+            (
+                RecoveryResult::Unverifiable,
+                Some(
+                    "the run's base commit cannot be verified against the attachment; re-attach before resuming"
+                        .into(),
+                ),
+            )
+        } else if git_evidence == GitEvidence::Divergent {
+            (
+                RecoveryResult::Incomplete,
+                Some(
+                    "the run's base commit diverged from the attachment; verify the worktree before resuming"
+                        .into(),
+                ),
+            )
+        } else {
+            (RecoveryResult::Complete, None)
+        };
+
+        Ok(RecoveryView {
+            run_id: app_run_id.to_string(),
+            state,
+            cursor,
+            attached,
+            canonical_run_id: canonical,
+            pending_event_id,
+            pending_demand,
+            pending_action,
+            cancellation,
+            inventory,
+            sessions,
+            journal_repaired_bytes: self.inner.journal_repaired_bytes.load(Ordering::Relaxed),
+            result,
+            resume_condition,
+        })
+    }
+
+    /// The cancellation motive and the phase just before the stop, read from the
+    /// journal in bounded pages. The last `Stopped` event decides, so a replayed
+    /// journal restores the same history after a restart.
+    fn cancellation_from_journal(&self) -> Option<CancellationView> {
+        let mut cursor = 0u64;
+        let mut prev_state = FlowState::Idle;
+        let mut found: Option<(Option<String>, FlowState)> = None;
+        loop {
+            let events = self.events_since(cursor, 256).ok()?;
+            if events.is_empty() {
+                break;
+            }
+            for event in &events {
+                if event.kind == EventKind::Stopped {
+                    found = Some((event.reason.clone(), prev_state));
+                }
+                prev_state = event.state;
+            }
+            cursor = events.last().map(|e| e.seq)?;
+        }
+        found.map(|(reason, previous_state)| CancellationView {
+            reason,
+            previous_state,
+        })
     }
 
     /// Whether the single flow is free for a launch of the given key: idle, or
@@ -2357,11 +3288,24 @@ fn unavailable_artifact(app_run_id: &str, artifact_ref: &str, reason: &str) -> A
     }
 }
 
+/// The control command a lifecycle event kind corresponds to, for rebuilding a
+/// control action from the journal. `Started` is a launch, not a control
+/// command, so it maps to `None`.
+fn control_command_of(kind: EventKind) -> Option<ControlCommand> {
+    match kind {
+        EventKind::Paused => Some(ControlCommand::Pause),
+        EventKind::Resumed => Some(ControlCommand::Resume),
+        EventKind::Stopped => Some(ControlCommand::Cancel),
+        EventKind::Started => None,
+    }
+}
+
 /// Open the journal under the configured data directory, replay it and build
 /// the shared state. A journal that cannot be restored to a consistent history
 /// fails startup rather than resuming on corrupt data.
 pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let opened = FileEventLog::open(&config.data_dir)?;
+    let repaired_bytes = opened.repaired_bytes;
     let engine = Engine::replay(&opened.events)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let agents = AgentsStore::open(&config.data_dir)?;
@@ -2379,6 +3323,7 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
     let flows = FlowStore::open(&config.data_dir)?;
     let reviews = ReviewStore::open(&config.data_dir)?;
     let preferences = PreferencesStore::open(&config.data_dir)?;
+    let control = ControlStore::open(&config.data_dir)?;
     let app = AppState::build_full(
         engine,
         Arc::new(opened.log),
@@ -2393,8 +3338,11 @@ pub fn startup(config: &DaemonConfig) -> io::Result<AppState> {
         flows,
         reviews,
         preferences,
+        control,
     );
+    app.record_journal_repaired(repaired_bytes);
     app.reconcile_launches();
+    app.reconcile_control_actions();
     Ok(app)
 }
 
@@ -2878,6 +3826,63 @@ pub mod test_support {
         repo: &Path,
         make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
     ) -> SeededLaunch {
+        build_over_seeded(dir, repo, make_store, Arc::new(OfflineHerdr))
+    }
+
+    /// As `build_over`, but with a reachable in-memory Herdr, so a recovery read
+    /// yields a live (`Observed`) inventory rather than a cached one.
+    pub fn build_over_reachable(dir: &Path, repo: &Path) -> SeededLaunch {
+        build_over_seeded(
+            dir,
+            repo,
+            |log| Arc::new(log),
+            Arc::new(crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new())),
+        )
+    }
+
+    /// As `build_over_reachable`, but with the event store the factory returns,
+    /// so a test can combine a live (`Observed`) inventory with a journal read
+    /// that faults partway, to exercise an indeterminate control at recovery.
+    pub fn build_over_reachable_with_store(
+        dir: &Path,
+        repo: &Path,
+        make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
+    ) -> SeededLaunch {
+        build_over_seeded(
+            dir,
+            repo,
+            make_store,
+            Arc::new(crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new())),
+        )
+    }
+
+    /// As `build_over`, but with a caller-supplied Herdr, so a test can observe
+    /// or delay the inventory call the recovery read makes.
+    pub fn build_over_with_herdr(
+        dir: &Path,
+        repo: &Path,
+        herdr: Arc<dyn HerdrControl>,
+    ) -> SeededLaunch {
+        build_over_seeded(dir, repo, |log| Arc::new(log), herdr)
+    }
+
+    /// A fresh seeded daemon whose host Herdr is the supplied one.
+    pub fn seeded_with_herdr(herdr: Arc<dyn HerdrControl>) -> SeededLaunch {
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        build_over_with_herdr(&dir, &repo, herdr)
+    }
+
+    fn build_over_seeded(
+        dir: &Path,
+        repo: &Path,
+        make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
+        herdr: Arc<dyn HerdrControl>,
+    ) -> SeededLaunch {
         let opened = FileEventLog::open(dir).unwrap();
         let engine = Engine::replay(&opened.events).unwrap();
         std::fs::create_dir_all(dir.join("projects")).unwrap();
@@ -2988,6 +3993,9 @@ pub mod test_support {
 
         let flows = FlowStore::open(&dir.join("flows")).unwrap();
         let reviews = ReviewStore::open(dir).unwrap();
+        // The control projection lives alongside the review store at the data
+        // root, matching the daemon bootstrap's `ControlStore::open(data_dir)`.
+        let control = ControlStore::open(dir).unwrap();
         let app = AppState::build_full(
             engine,
             make_store(opened.log),
@@ -2998,10 +4006,11 @@ pub mod test_support {
             TicketsStore::in_memory(),
             hosts,
             SessionsStore::in_memory(),
-            Arc::new(OfflineHerdr),
+            herdr,
             flows,
             reviews,
             PreferencesStore::in_memory(),
+            control,
         );
         app.reconcile_launches();
 
@@ -3032,11 +4041,23 @@ pub mod test_support {
         std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
         build_over(&dir, &repo)
     }
+
+    /// As `seeded`, but the host's Herdr is reachable, so a recovery read sees a
+    /// live inventory.
+    pub fn seeded_reachable() -> SeededLaunch {
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        build_over_reachable(&dir, &repo)
+    }
 }
 
 #[cfg(test)]
 mod review_tests {
-    use super::test_support::seeded;
+    use super::test_support::{seeded, seeded_reachable};
     use super::*;
     use crate::client;
     use std::collections::BTreeMap;
@@ -3103,6 +4124,9 @@ mod review_tests {
         /// different value models a receipt relative to another document, which
         /// does not describe this publication.
         receipt_document: Option<String>,
+        /// A pending request id to write into the canonical state, for recovery
+        /// correlation tests. `None` is the default (nothing pending).
+        pending_event_id: Option<String>,
     }
 
     impl Fixture {
@@ -3130,6 +4154,7 @@ mod review_tests {
                 receipt_parent: DOC.into(),
                 receipt_identity: true,
                 receipt_document: None,
+                pending_event_id: None,
             }
         }
 
@@ -3210,7 +4235,7 @@ mod review_tests {
                     "snapshot": "requirements.md",
                     "document_id": self.requirements_doc,
                 },
-                "git": { "base_sha": self.commit_rev, "submitted_sha": self.commit_rev },
+                "git": { "base_sha": self.commit_rev, "submitted_sha": self.commit_rev, "branch": "main", "worktree": repo.to_string_lossy() },
                 "plan": {
                     "revision": 5,
                     "sha256": plan_sha,
@@ -3221,6 +4246,7 @@ mod review_tests {
                     "approved_commit": if self.include_code_approved { Some(self.commit_rev.clone()) } else { None },
                 },
                 "processed_event_ids": processed,
+                "pending_event_id": self.pending_event_id,
                 "outline_writeback": outline_writeback,
             });
             std::fs::write(
@@ -3391,10 +4417,189 @@ mod review_tests {
         (s.app, run_id, body, base, s.repo.clone())
     }
 
+    /// As `launched`, but on a host whose Herdr is reachable, so a recovery read
+    /// yields a live (`Observed`) inventory.
+    async fn launched_reachable() -> (AppState, String, String, PathBuf, PathBuf) {
+        let s = seeded_reachable();
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let outcome = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap();
+        let run_id = outcome.run.expect("launched").run_id;
+        let base = s.dir.parent().unwrap().to_path_buf();
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        (s.app, run_id, body, base, s.repo.clone())
+    }
+
     fn canon_dir(base: &Path) -> PathBuf {
         let dir = base.join(format!("canon-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Append a coordinator `held` acknowledgment to a canonical run's journal,
+    /// authored by the pinned coordinator, so a pause confirms on reconcile.
+    fn append_control_ack(dir: &Path, canonical: &str, action_id: &str, applicable_at: u64) {
+        use std::io::Write;
+        let line = serde_json::json!({
+            "type": "control_ack",
+            "run_id": canonical,
+            "action_id": action_id,
+            "applicable_at_cursor": applicable_at,
+            "decision": "held",
+            "from": IMPL,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    /// Append a review request to a canonical run's journal, with chosen roles,
+    /// to model the pending demand a phase may or may not legitimately await.
+    fn append_review_request(
+        dir: &Path,
+        canonical: &str,
+        event_id: &str,
+        kind: &str,
+        from: &str,
+        to: &str,
+    ) {
+        use std::io::Write;
+        let line = serde_json::json!({
+            "event_id": event_id,
+            "type": kind,
+            "run_id": canonical,
+            "from": from,
+            "to": to,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    /// Append a review request that carries no run id, to model a demand from the
+    /// right roles that names no run (which must not correlate).
+    fn append_review_request_without_run(
+        dir: &Path,
+        event_id: &str,
+        kind: &str,
+        from: &str,
+        to: &str,
+    ) {
+        use std::io::Write;
+        let line = serde_json::json!({
+            "event_id": event_id,
+            "type": kind,
+            "from": from,
+            "to": to,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    /// Rewrite a canonical run's recorded working branch, to model a branch that
+    /// no longer matches the repository.
+    fn rewrite_canonical_branch(dir: &Path, branch: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"]["branch"] = serde_json::Value::String(branch.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Rewrite a canonical run's recorded worktree, to model a worktree that
+    /// points at an absent or non-Git directory.
+    fn rewrite_canonical_worktree(dir: &Path, worktree: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"]["worktree"] = serde_json::Value::String(worktree.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Remove a canonical run's recorded working references, to model a run with
+    /// no branch or worktree recorded.
+    fn clear_canonical_worktree_branch(dir: &Path) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        if let Some(git) = state.get_mut("git").and_then(|g| g.as_object_mut()) {
+            git.remove("branch");
+            git.remove("worktree");
+        }
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Rewrite a canonical run's recorded base commit, to model a base that
+    /// diverged from the one pinned at attach time.
+    fn rewrite_canonical_base(dir: &Path, new_base: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"]["base_sha"] = serde_json::Value::String(new_base.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Remove a canonical run's recorded base commit, to model required Git
+    /// evidence that disappeared after the attachment pinned it.
+    fn clear_canonical_base(dir: &Path) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["git"] = serde_json::json!({});
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Overwrite a canonical run's recorded status, to drive the per-phase
+    /// recovery evidence rule.
+    fn rewrite_canonical_status(dir: &Path, status: &str) {
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap())
+                .unwrap();
+        state["status"] = serde_json::Value::String(status.to_string());
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
     }
 
     #[tokio::test]
@@ -4728,6 +5933,1663 @@ mod review_tests {
         let read = app.read_artifact(&run_id, "state.json").unwrap();
         assert_eq!(read.kind, "unavailable");
         assert!(read.reason.is_some());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn session_of(app: &AppState) -> Uuid {
+        Uuid::parse_str(&app.open_session().session_id).unwrap()
+    }
+
+    // A lifecycle command commits one journaled event that carries the action
+    // id and refuses the out-of-band cases (CA-01/CA-03, a2a-app side): the
+    // command is published as a durable intent, versioned, session-scoped.
+    #[tokio::test]
+    async fn lifecycle_commands_commit_and_refuse_out_of_band() {
+        let (app, run_id, _body, base, _repo) = launched().await;
+        let session = session_of(&app);
+        // A launch leaves the single flow Running at cursor 1.
+        assert_eq!(app.state_view().state, FlowState::Running);
+        let v1 = app.state_view().cursor;
+
+        // Pause commits one event carrying the action id at cursor N+1.
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+        assert_eq!(paused.state, FlowState::Paused);
+        assert_eq!(paused.status, ControlStatus::Accepted);
+        assert_eq!(paused.applicable_at_cursor, v1 + 1);
+        let committing = app.events_since(v1, 1).unwrap().into_iter().next().unwrap();
+        assert_eq!(committing.seq, paused.applicable_at_cursor);
+        assert_eq!(
+            committing.action_id.as_deref(),
+            Some(paused.action_id.as_str())
+        );
+
+        // A stale optimistic version is refused.
+        match app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, v1, None)
+            .await
+        {
+            Err(LifecycleError::Stale { expected }) => assert_eq!(expected, v1 + 1),
+            other => panic!("expected stale, got {other:?}"),
+        }
+        // An unknown run and an unknown session are refused before any commit.
+        assert!(matches!(
+            app.apply_lifecycle(session, "no-such-run", ControlCommand::Pause, v1 + 1, None)
+                .await,
+            Err(LifecycleError::UnknownRun)
+        ));
+        assert!(matches!(
+            app.apply_lifecycle(Uuid::new_v4(), &run_id, ControlCommand::Pause, v1 + 1, None)
+                .await,
+            Err(LifecycleError::UnknownSession)
+        ));
+
+        // The run-scoped Resume route requires a verified recovery (D1/D3). An
+        // unattached, app-launched run yields an Unverifiable recovery, so this
+        // route refuses it rather than resuming on an unverified state; local
+        // resume uses POST /commands (D6). The run stays Paused.
+        assert!(matches!(
+            app.apply_lifecycle(session, &run_id, ControlCommand::Resume, v1 + 1, None)
+                .await,
+            Err(LifecycleError::ReconciliationIncomplete)
+        ));
+
+        // Cancel carries its reason and is terminal; a later command is refused.
+        let cancelled = app
+            .apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Cancel,
+                v1 + 1,
+                Some("operator stopped".into()),
+            )
+            .await
+            .expect("cancel accepted");
+        assert_eq!(cancelled.state, FlowState::Stopped);
+        let stop_event = app
+            .events_since(v1 + 1, 1)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(stop_event.reason.as_deref(), Some("operator stopped"));
+        assert!(matches!(
+            app.apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Pause,
+                cancelled.cursor,
+                None
+            )
+            .await,
+            Err(LifecycleError::Rejected(CommandError::Terminal))
+        ));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // After a restart the journal is the authority: the committed pause replays
+    // (CA-02) and its projection survives, while a prepared record whose append
+    // never happened is reconciled to Aborted, never double-applied.
+    #[tokio::test]
+    async fn control_actions_reconcile_from_the_journal_after_restart() {
+        let s = seeded();
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let session = session_of(&s.app);
+        let cursor = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        // Simulate a crash after writing the projection pending but before the
+        // append: a prepared record with no committing event.
+        s.app
+            .inner
+            .control
+            .put_pending(ControlAction {
+                action_id: "orphan-prepared".into(),
+                run_id: run_id.clone(),
+                command: ControlCommand::Cancel,
+                requested_cursor: cursor,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: 0,
+            })
+            .unwrap();
+        let dir = s.dir.clone();
+        let repo = s.repo.clone();
+        drop(s);
+
+        // Reopen over the same durable journal and reconcile at startup.
+        let s2 = super::test_support::build_over(&dir, &repo);
+        s2.app.reconcile_control_actions();
+        assert_eq!(s2.app.state_view().state, FlowState::Paused);
+        assert_eq!(
+            s2.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Accepted
+        );
+        assert_eq!(
+            s2.app.inner.control.get("orphan-prepared").unwrap().status,
+            ControlStatus::Aborted
+        );
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
+    // The journal is the authority even when the side projection is lost: a
+    // committed control action whose control.json row is missing at startup is
+    // rebuilt from the journal commit (its action id and target run), restored
+    // Accepted at the committed cursor, and never double-applied (C015-03, D1).
+    #[tokio::test]
+    async fn a_committed_action_with_no_projection_is_rebuilt_from_the_journal() {
+        let s = seeded();
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let session = session_of(&s.app);
+        let cursor = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        let dir = s.dir.clone();
+        let repo = s.repo.clone();
+        drop(s);
+
+        // Drop the projection entirely, keeping the durable journal, to model an
+        // append that outlived its side write.
+        std::fs::remove_file(dir.join("control.json")).unwrap();
+
+        let s2 = super::test_support::build_over(&dir, &repo);
+        s2.app.reconcile_control_actions();
+        assert_eq!(s2.app.state_view().state, FlowState::Paused);
+        let rebuilt = s2
+            .app
+            .inner
+            .control
+            .get(&paused.action_id)
+            .expect("the committed action is rebuilt from the journal");
+        assert_eq!(rebuilt.status, ControlStatus::Accepted);
+        assert_eq!(rebuilt.command, ControlCommand::Pause);
+        assert_eq!(rebuilt.run_id, run_id);
+        assert_eq!(
+            rebuilt.applicable_at_cursor,
+            Some(paused.applicable_at_cursor)
+        );
+        // A second reconcile makes no further change: rebuild is idempotent.
+        s2.app.reconcile_control_actions();
+        assert_eq!(
+            s2.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Accepted
+        );
+        std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+    }
+
+    // Resume on an attached run consumes the same recovery verdict the view
+    // reports (C015-01, D3): it is refused while the published pause still
+    // awaits the coordinator's acknowledgment, and allowed once the coordinator
+    // has honored it under the verified identity.
+    #[tokio::test]
+    async fn resume_on_an_attached_run_consumes_the_recovery_verdict() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+
+        // The pause is published but not yet acknowledged: recovery is Incomplete
+        // and Resume is refused.
+        assert_eq!(
+            app.recovery_view(&run_id).await.unwrap().result,
+            RecoveryResult::Incomplete
+        );
+        assert!(matches!(
+            app.apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Resume,
+                paused.applicable_at_cursor,
+                None
+            )
+            .await,
+            Err(LifecycleError::ReconciliationIncomplete)
+        ));
+
+        // The coordinator honors the pause under its pinned identity.
+        use std::io::Write;
+        let line = serde_json::json!({
+            "type": "control_ack",
+            "run_id": canonical,
+            "action_id": paused.action_id,
+            "applicable_at_cursor": paused.applicable_at_cursor,
+            "decision": "held",
+            "from": IMPL,
+        });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+        app.reconcile_control_receipts(&run_id);
+        assert_eq!(
+            app.recovery_view(&run_id).await.unwrap().result,
+            RecoveryResult::Complete
+        );
+
+        // Now Resume is accepted and the run returns to Running.
+        let resumed = app
+            .apply_lifecycle(
+                session,
+                &run_id,
+                ControlCommand::Resume,
+                paused.applicable_at_cursor,
+                None,
+            )
+            .await
+            .expect("resume accepted after reconciliation");
+        assert_eq!(resumed.state, FlowState::Running);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The recovery verdict refuses to settle on a cached inventory, a pending
+    // demand absent from the journal, or a canonical base that diverged after
+    // attachment (C015-01, D3), even once the control action is acknowledged.
+    #[tokio::test]
+    async fn recovery_refuses_to_settle_on_missing_or_divergent_evidence() {
+        // 1) A cached inventory (unreachable host) never settles recovery, even
+        //    with an empty session cache: the call does not know the live set.
+        {
+            let (app, run_id, body, base, repo) = launched().await; // offline Herdr
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let canonical = app
+                .inner
+                .reviews
+                .attachment(&run_id)
+                .unwrap()
+                .canonical_run_id;
+            let session = session_of(&app);
+            let cursor = app.state_view().cursor;
+            let paused = app
+                .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+                .await
+                .expect("pause accepted");
+            append_control_ack(
+                &dir,
+                &canonical,
+                &paused.action_id,
+                paused.applicable_at_cursor,
+            );
+            app.reconcile_control_receipts(&run_id);
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.inventory, InventoryOutcome::ServedFromCache);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) A recorded pending_event_id with no matching journal envelope does
+        //    not correlate, so recovery stays Incomplete on a live inventory.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-not-in-journal".into());
+            fixture.write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) A canonical base that diverges after attachment is not concordant,
+        //    so recovery stays Incomplete even with a live inventory.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_base(&dir, "0000000000000000000000000000000000000000");
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            assert!(view
+                .resume_condition
+                .as_deref()
+                .is_some_and(|c| c.contains("diverged")));
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // The recovery verdict applies per-phase evidence and refuses a bogus
+    // demand or a vanished Git base (C015-01, D3), on a live inventory.
+    #[tokio::test]
+    async fn recovery_refuses_a_bogus_demand_or_vanished_base() {
+        // 1) A phase that awaits a verdict (REVIEWING) with no pending demand is
+        //    not settled: the absence is not legitimate there.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_status(&dir, "REVIEWING");
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::None);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) A pending id that points at a historical verdict (CODE_APPROVED),
+        //    not a request, does not correlate: Uncorrelated, Incomplete.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-code".into()); // the journaled CODE_APPROVED
+            fixture.write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) The Git base pinned at attach then disappears: required evidence is
+        //    missing, so recovery is Unverifiable (not Complete).
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            clear_canonical_base(&dir);
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Unverifiable);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // The verdict rejects a demand whose roles do not match the phase, an open
+    // demand at a phase that awaits none, and a branch or worktree that no longer
+    // reconciles under Git (C015-01, D3).
+    #[tokio::test]
+    async fn recovery_rejects_role_phase_and_git_mismatches() {
+        // 1) REVIEWING with a review request whose roles are reversed (auditor to
+        //    implementer): not the demand this phase awaits, so Uncorrelated.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-rev".into());
+            fixture.write(&dir, &repo);
+            rewrite_canonical_status(&dir, "REVIEWING");
+            append_review_request(
+                &dir,
+                RUN_ID,
+                "evt-rev",
+                "CODE_REVIEW_REQUEST",
+                "aud-agent",
+                IMPL,
+            );
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) A phase that awaits no verdict (IMPLEMENTING) but records an open,
+        //    well-formed request: the legitimate evidence is absence, so a
+        //    recorded demand there is not settled.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-open".into());
+            fixture.write(&dir, &repo);
+            rewrite_canonical_status(&dir, "IMPLEMENTING");
+            append_review_request(
+                &dir,
+                RUN_ID,
+                "evt-open",
+                "CODE_REVIEW_REQUEST",
+                IMPL,
+                "aud-agent",
+            );
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) The manifest's base branch no longer exists in the repository: the
+        //    Git context is divergent.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            std::process::Command::new("git")
+                .args([
+                    "-C",
+                    &repo.to_string_lossy(),
+                    "branch",
+                    "-m",
+                    "main",
+                    "gone",
+                ])
+                .output()
+                .unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 4) The worktree (the manifest's repository) is no longer a Git work
+        //    tree: the context cannot be verified at all.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            std::fs::remove_dir_all(repo.join(".git")).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Unverifiable);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // A Resume whose version is stale is refused as `stale` with the current
+    // version, not as reconciliation_incomplete, so the card refreshes its
+    // context before the next action (C015-04, D1/D4). The protection against a
+    // verdict computed for another version is kept.
+    #[tokio::test]
+    async fn resume_with_a_stale_version_is_refused_as_stale() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        app.reconcile_control_receipts(&run_id);
+        // Recovery is Complete, but the command carries the pre-pause version: a
+        // stale version, surfaced as Stale (not ReconciliationIncomplete).
+        let err = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, cursor, None)
+            .await
+            .expect_err("stale resume refused");
+        assert!(matches!(err, LifecycleError::Stale { .. }));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The verdict also reconciles the run's OWN branch and worktree, and refuses
+    // a demand that names no run (C015-01 i6). The Git-divergence cases use the
+    // canonical run's recorded working references, not only the source repo.
+    #[tokio::test]
+    async fn recovery_checks_run_worktree_branch_and_demand_identity() {
+        // 1) The run's recorded branch no longer exists in the repository.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_branch(&dir, "feature/vanished");
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) The run's recorded worktree points at an absent directory.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_worktree(&dir, &base.join("absent-worktree").to_string_lossy());
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) A demand from the right roles that names no run must not correlate.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            let mut fixture = Fixture::complete(&repo, &body);
+            fixture.pending_event_id = Some("evt-norun".into());
+            fixture.write(&dir, &repo);
+            rewrite_canonical_status(&dir, "REVIEWING");
+            append_review_request_without_run(
+                &dir,
+                "evt-norun",
+                "CODE_REVIEW_REQUEST",
+                IMPL,
+                "aud-agent",
+            );
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.pending_demand, PendingDemand::Uncorrelated);
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // After a restart, recovery re-observes a durable coordinator receipt from
+    // the canonical journal on its own, without a prior GET /control, so the
+    // action reads Succeeded and Resume is accepted (C015-01 i6, D1/D3).
+    #[tokio::test]
+    async fn recovery_reobserves_a_durable_receipt_after_restart() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        // The coordinator writes a valid held receipt to the canonical journal.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        drop(app);
+
+        // Restart the daemon over the same durable state, reachable inventory,
+        // and read recovery WITHOUT any prior GET /control.
+        let s2 = super::test_support::build_over_reachable(&base.join("state"), &repo);
+        let view = s2.app.recovery_view(&run_id).await.unwrap();
+        assert_eq!(view.result, RecoveryResult::Complete);
+        assert_eq!(
+            s2.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded
+        );
+        // Resume is accepted at the restored version (no ReconciliationIncomplete).
+        let session2 = session_of(&s2.app);
+        let cursor2 = s2.app.state_view().cursor;
+        s2.app
+            .apply_lifecycle(session2, &run_id, ControlCommand::Resume, cursor2, None)
+            .await
+            .expect("resume after restart");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A stale version is refused as `stale` even when the recovery verdict is
+    // itself Incomplete, so the client always refreshes its context rather than
+    // reading reconciliation_incomplete (C015-04 i6).
+    #[tokio::test]
+    async fn a_stale_resume_is_stale_even_when_recovery_is_incomplete() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        // Pause with no coordinator receipt: recovery stays Incomplete (the
+        // published action still awaits acknowledgment).
+        app.apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        // Resume with the pre-pause (stale) version → Stale, not
+        // ReconciliationIncomplete, despite the incomplete recovery.
+        let err = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, cursor, None)
+            .await
+            .expect_err("stale resume refused");
+        assert!(matches!(err, LifecycleError::Stale { .. }));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The run's recorded references must be present and demonstrably the run's
+    // own: a run in a work phase with no references is Unverifiable, a worktree
+    // in a different repository or on a detached head is Divergent (C015-01 i7).
+    #[tokio::test]
+    async fn recovery_requires_concordant_run_references() {
+        // 1) A work-phase run with no branch/worktree recorded is not settled.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            rewrite_canonical_status(&dir, "IMPLEMENTING");
+            clear_canonical_worktree_branch(&dir);
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Unverifiable);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 2) The recorded worktree is a Git repository, but not one registered in
+        //    the run's own repository.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            let other = base.join("other-repo");
+            super::test_support::init_repo(&other);
+            rewrite_canonical_worktree(&dir, &other.to_string_lossy());
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+
+        // 3) The worktree is the run's own, but its head is detached: it is not
+        //    on the recorded branch.
+        {
+            let (app, run_id, body, base, repo) = launched_reachable().await;
+            let dir = canon_dir(&base);
+            Fixture::complete(&repo, &body).write(&dir, &repo);
+            app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+            std::process::Command::new("git")
+                .args(["-C", &repo.to_string_lossy(), "checkout", "--detach"])
+                .output()
+                .unwrap();
+            let view = app.recovery_view(&run_id).await.unwrap();
+            assert_eq!(view.result, RecoveryResult::Incomplete);
+            std::fs::remove_dir_all(&base).ok();
+        }
+    }
+
+    // A Resume whose version is current when the gate opens but goes stale during
+    // the recovery read's inventory await (a concurrent Cancel commits) is
+    // refused as `stale` with the current version, not masked as
+    // reconciliation_incomplete (C015-04 i7). A barrier Herdr holds the inventory
+    // open until the concurrent Cancel has committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_going_stale_during_recovery_is_stale() {
+        use std::sync::mpsc;
+        use std::sync::Mutex as StdMutex;
+
+        struct BarrierHerdr {
+            inner: crate::herdr::MemoryHerdr,
+            started: mpsc::SyncSender<()>,
+            proceed: StdMutex<mpsc::Receiver<()>>,
+        }
+        impl crate::herdr::HerdrControl for BarrierHerdr {
+            fn hello(&self) -> Result<crate::herdr::HerdrInfo, crate::herdr::HerdrError> {
+                self.inner.hello()
+            }
+            fn list(
+                &self,
+            ) -> Result<Vec<a2a_core::sessions::TerminalObservation>, crate::herdr::HerdrError>
+            {
+                let _ = self.started.send(());
+                let _ = self.proceed.lock().unwrap().recv();
+                self.inner.list()
+            }
+            fn get(
+                &self,
+                addr: &str,
+            ) -> Result<a2a_core::sessions::TerminalObservation, crate::herdr::HerdrError>
+            {
+                self.inner.get(addr)
+            }
+            fn read(&self, addr: &str) -> Result<String, crate::herdr::HerdrError> {
+                self.inner.read(addr)
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let herdr = Arc::new(BarrierHerdr {
+            inner: crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new()),
+            started: started_tx,
+            proceed: StdMutex::new(proceed_rx),
+        });
+        let s = super::test_support::seeded_with_herdr(herdr);
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let base = s.dir.parent().unwrap().to_path_buf();
+        let dir = canon_dir(&base);
+        Fixture::complete(&s.repo, &body).write(&dir, &s.repo);
+        s.app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&s.app);
+        let cursor0 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor0, None)
+            .await
+            .expect("pause accepted");
+        let current = paused.applicable_at_cursor;
+
+        // Resume at the current version; its recovery read blocks in the barrier.
+        let app_resume = s.app.clone();
+        let run_resume = run_id.clone();
+        let resume = tokio::spawn(async move {
+            app_resume
+                .apply_lifecycle(session, &run_resume, ControlCommand::Resume, current, None)
+                .await
+        });
+        // Once the inventory call has begun, commit a Cancel so the version moves
+        // while Resume is parked in the await, then let the inventory return.
+        started_rx.recv().unwrap();
+        s.app
+            .apply_lifecycle(session, &run_id, ControlCommand::Cancel, current, None)
+            .await
+            .expect("cancel accepted");
+        proceed_tx.send(()).unwrap();
+
+        let err = resume.await.unwrap().expect_err("stale resume refused");
+        assert!(matches!(err, LifecycleError::Stale { .. }));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The pinned base must be contained in the run's OWN working branch, not
+    // only in the source base branch: a working branch with an independent
+    // history does not settle recovery (C015-01 i8).
+    #[tokio::test]
+    async fn recovery_requires_the_base_in_the_working_branch() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        // A working branch whose history does not descend from the pinned base.
+        let repo_arg = repo.to_string_lossy().into_owned();
+        std::process::Command::new("git")
+            .args(["-C", &repo_arg, "checkout", "--orphan", "feature/indep"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["-C", &repo_arg, "commit", "--allow-empty", "-m", "indep"])
+            .output()
+            .unwrap();
+        rewrite_canonical_branch(&dir, "feature/indep");
+        let view = app.recovery_view(&run_id).await.unwrap();
+        assert_eq!(view.result, RecoveryResult::Incomplete);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The run-scoped Resume route refuses a run whose recovery is Unverifiable,
+    // even for an app-launched run after a restart (no attachment): the route
+    // consumes a Complete recovery for this version, never resumes on an
+    // unverified state (C015-01 i8, D1 step 4 / D3). Local resume uses /commands.
+    #[tokio::test]
+    async fn run_scoped_resume_refuses_an_unverifiable_recovery() {
+        let (app, run_id, _body, base, repo) = launched_reachable().await;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        app.apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+        drop(app);
+
+        // Restart over the same durable state: the run replays Paused, but it has
+        // no attachment, so its recovery is Unverifiable.
+        let s2 = super::test_support::build_over_reachable(&base.join("state"), &repo);
+        let view = s2.app.recovery_view(&run_id).await.unwrap();
+        assert_eq!(view.state, FlowState::Paused);
+        assert_eq!(view.result, RecoveryResult::Unverifiable);
+        // The run-scoped Resume route refuses it at the restored version.
+        let session2 = session_of(&s2.app);
+        let cursor2 = s2.app.state_view().cursor;
+        let err = s2
+            .app
+            .apply_lifecycle(session2, &run_id, ControlCommand::Resume, cursor2, None)
+            .await
+            .expect_err("resume refused on unverifiable recovery");
+        assert!(matches!(err, LifecycleError::ReconciliationIncomplete));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // When a later control action is committed to the journal but its projection
+    // side-write did not land, the read point publishes the journal's latest
+    // action, never the superseded earlier one, and a late receipt for that
+    // superseded action confirms nothing (C015-03 i9, D1/§3bis).
+    #[tokio::test]
+    async fn current_control_publishes_the_journal_latest_not_a_superseded_action() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+        assert_eq!(paused.applicable_at_cursor, v1 + 1);
+
+        // Commit a Cancel to the journal only, bypassing the control projection:
+        // this models a projection side-write that failed after a durable append.
+        let cancel_id = "cancel-lost-projection".to_string();
+        {
+            let mut engine = app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+        }
+
+        // The read point publishes the journal's latest action (Cancel at v1+2),
+        // never the superseded Pause at v1+1.
+        let view = app.current_control(&run_id);
+        assert_eq!(view.canonical_run_id.as_deref(), Some(canonical.as_str()));
+        let action = view.action.expect("an action is published");
+        assert_eq!(action.command, ControlCommand::Cancel);
+        assert_eq!(action.action_id, cancel_id);
+        assert_eq!(action.applicable_at_cursor, v1 + 2);
+
+        // A late receipt for the superseded Pause confirms nothing.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        app.reconcile_control_receipts(&run_id);
+        assert_ne!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// An event store whose journal can be cut short on demand, so a test can
+    /// model a read that succeeds up to a cursor and then fails on the next
+    /// page. Appends always succeed; only reads past the armed cut fault.
+    struct PartialReadLog {
+        inner: FileEventLog,
+        cut_after: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl EventStore for PartialReadLog {
+        fn append(&self, event: &Event) -> io::Result<()> {
+            self.inner.append(event)
+        }
+
+        fn load(&self) -> io::Result<Vec<Event>> {
+            self.inner.load()
+        }
+
+        fn load_from(&self, after_seq: u64, limit: usize) -> io::Result<Vec<Event>> {
+            let cut = self.cut_after.load(Ordering::Relaxed);
+            // A request for events past the cut is the next page the reader
+            // cannot get: a read fault, never a clean end of journal.
+            if after_seq >= cut {
+                return Err(io::Error::other("partial read fault (test)"));
+            }
+            let mut events = self.inner.load_from(after_seq, limit)?;
+            // Hand back only what is within the cut; the reader's next page then
+            // asks past the cut and faults.
+            events.retain(|e| e.seq <= cut);
+            Ok(events)
+        }
+    }
+
+    // A journal that cannot be read to the end must not publish a stale prefix
+    // action and must not abort a prepared action it simply could not reach: an
+    // incomplete read is reported as indeterminate, durable statuses are kept
+    // (C015-03 i10, D1/§3bis).
+    #[tokio::test]
+    async fn an_incomplete_journal_read_is_indeterminate_and_aborts_nothing() {
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let cut_for_store = cut.clone();
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::test_support::init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        let s = super::test_support::build_over_with_store(&dir, &repo, move |log| {
+            std::sync::Arc::new(PartialReadLog {
+                inner: log,
+                cut_after: cut_for_store,
+            })
+        });
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let canon_base = s.dir.parent().unwrap().to_path_buf();
+        let cdir = canon_dir(&canon_base);
+        Fixture::complete(&repo, &body).write(&cdir, &repo);
+        s.app.attach_run(&run_id, &cdir.to_string_lossy()).unwrap();
+        let session = session_of(&s.app);
+        let v1 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+        let pause_seq = paused.applicable_at_cursor;
+
+        // A Cancel is prepared (projection Pending) and its event is committed to
+        // the journal at the next cursor, but its projection side-write does not
+        // land: exactly the lost-projection window.
+        let cancel_id = "cancel-unreachable".to_string();
+        s.app
+            .inner
+            .control
+            .put_pending(ControlAction {
+                action_id: cancel_id.clone(),
+                run_id: run_id.clone(),
+                command: ControlCommand::Cancel,
+                requested_cursor: pause_seq,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+        {
+            let mut engine = s.app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            s.app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+        }
+
+        // Arm the cut so the journal reads only up to the Pause; the Cancel at
+        // the next cursor is beyond reach.
+        cut.store(pause_seq, Ordering::Relaxed);
+
+        let view = s.app.current_control(&run_id);
+        // No action is published from the readable prefix, and the failure is
+        // explicit, not reported as "no control".
+        assert!(view.indeterminate, "an incomplete read is indeterminate");
+        assert!(view.action.is_none(), "no prefix action is published");
+        assert!(!view.no_applicable_action);
+        // The committed Cancel the read could not reach is never aborted.
+        assert_eq!(
+            s.app.inner.control.get(&cancel_id).unwrap().status,
+            ControlStatus::Pending,
+        );
+        // The earlier Pause keeps its durable, applicable status.
+        assert_eq!(
+            s.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Accepted,
+        );
+
+        // Once the journal is readable again, the read resolves to the journal's
+        // latest committed action, the Cancel, with no lingering abort.
+        cut.store(u64::MAX, Ordering::Relaxed);
+        let view = s.app.current_control(&run_id);
+        assert!(!view.indeterminate);
+        let action = view.action.expect("an action is published once readable");
+        assert_eq!(action.action_id, cancel_id);
+        assert_eq!(action.command, ControlCommand::Cancel);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A read-path reconcile never aborts a prepared action whose append is still
+    // in flight; once that append commits, the action still becomes applicable
+    // (C015-03 i10: absence is proven only at startup, not on a read).
+    #[tokio::test]
+    async fn a_read_never_aborts_a_prepared_action_then_it_still_commits() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // A Cancel is prepared but its append has not happened yet: the window
+        // between put_pending and the journal append.
+        let cancel_id = "cancel-in-flight".to_string();
+        app.inner
+            .control
+            .put_pending(ControlAction {
+                action_id: cancel_id.clone(),
+                run_id: run_id.clone(),
+                command: ControlCommand::Cancel,
+                requested_cursor: paused.applicable_at_cursor,
+                applicable_at_cursor: None,
+                status: ControlStatus::Pending,
+                receiver_ack: None,
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+
+        // A concurrent /control read reconciles from the journal. It must leave
+        // the in-flight action Pending, not abort it, and publish the Pause that
+        // is still current.
+        let view = app.current_control(&run_id);
+        assert_eq!(
+            view.action.expect("pause is current").action_id,
+            paused.action_id,
+        );
+        assert_eq!(
+            app.inner.control.get(&cancel_id).unwrap().status,
+            ControlStatus::Pending,
+        );
+
+        // The append then lands and the projection commits: the action is
+        // applicable and supersedes the Pause.
+        {
+            let mut engine = app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+            let seq = engine.cursor();
+            app.inner.control.set_committed(&cancel_id, seq).unwrap();
+        }
+        let current = app.inner.control.current_for_run(&run_id).unwrap();
+        assert_eq!(current.action_id, cancel_id);
+        assert_eq!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Superseded,
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A late receipt for a Pause that a later committed Cancel replaced must not
+    // confirm the Pause, even when the control projection still lags behind the
+    // journal at the moment the receipt is observed (C015-03 i10). This exercises
+    // the real /control order: receipts are reconciled, then the action is read.
+    #[tokio::test]
+    async fn a_late_receipt_never_confirms_a_pause_a_committed_cancel_replaced() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // A Cancel is committed to the journal only, so the projection still has
+        // the Pause as its current applicable action (a lagging projection).
+        let cancel_id = "cancel-ahead-of-projection".to_string();
+        {
+            let mut engine = app.inner.engine.lock().unwrap();
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+        }
+        // The projection still shows the Pause as current before reconciliation.
+        assert_eq!(
+            app.inner
+                .control
+                .current_for_run(&run_id)
+                .unwrap()
+                .action_id,
+            paused.action_id,
+        );
+
+        // A late, otherwise-valid held receipt for the superseded Pause arrives.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        // The real /control order: reconcile receipts, then read the action.
+        app.reconcile_control_receipts(&run_id);
+        let view = app.current_control(&run_id);
+
+        // The Pause is not confirmed: the journal's latest committed action is
+        // the Cancel, which supersedes it before any receipt is judged.
+        assert_ne!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+        );
+        assert_eq!(
+            app.inner
+                .control
+                .get(&paused.action_id)
+                .unwrap()
+                .receiver_ack,
+            None
+        );
+        let action = view.action.expect("an action is published");
+        assert_eq!(action.action_id, cancel_id);
+        assert_eq!(action.command, ControlCommand::Cancel);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A recovery read must never settle Complete when the control journal cannot
+    // be read to its end. An indeterminate control is Incomplete and the Resume
+    // gate refuses it, even with nominal inventory, demand and Git evidence and a
+    // projection that still shows the last control honored (C015-03 i11,
+    // finding 1: propagate the scan failure to the recovery verdict).
+    #[tokio::test]
+    async fn recovery_does_not_settle_on_an_indeterminate_control_journal() {
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let cut_for_store = cut.clone();
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::test_support::init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        let s = super::test_support::build_over_reachable_with_store(&dir, &repo, move |log| {
+            std::sync::Arc::new(PartialReadLog {
+                inner: log,
+                cut_after: cut_for_store,
+            })
+        });
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let canon_base = s.dir.parent().unwrap().to_path_buf();
+        let cdir = canon_dir(&canon_base);
+        Fixture::complete(&repo, &body).write(&cdir, &repo);
+        s.app.attach_run(&run_id, &cdir.to_string_lossy()).unwrap();
+        let canonical = s
+            .app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&s.app);
+        let v1 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // With a fully readable journal and a valid held receipt, recovery
+        // settles Complete and the pause is confirmed.
+        append_control_ack(
+            &cdir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        let complete = s.app.recovery_view(&run_id).await.expect("recovery view");
+        assert_eq!(
+            complete.result,
+            RecoveryResult::Complete,
+            "nominal evidence settles Complete: {:?}",
+            complete.resume_condition,
+        );
+        assert_eq!(
+            s.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+        );
+
+        // Now the journal can be read only up to the pause: the latest committed
+        // control can no longer be verified. Even though the projection still
+        // holds the pause as Succeeded, recovery must not settle Complete.
+        cut.store(paused.applicable_at_cursor, Ordering::Relaxed);
+        let view = s.app.recovery_view(&run_id).await.expect("recovery view");
+        assert_eq!(
+            view.result,
+            RecoveryResult::Incomplete,
+            "an unreadable control journal is not Complete",
+        );
+        assert!(
+            view.resume_condition
+                .as_deref()
+                .unwrap_or_default()
+                .contains("journal"),
+            "the resume condition names the unreadable journal: {:?}",
+            view.resume_condition,
+        );
+
+        // The run-scoped Resume gate refuses on that same verdict.
+        let v = s.app.state_view().cursor;
+        let refused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, v, None)
+            .await;
+        assert!(
+            matches!(refused, Err(LifecycleError::ReconciliationIncomplete)),
+            "resume refused while the control journal is indeterminate: {refused:?}",
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The confirmation of a receipt and a concurrent lifecycle commit are decided
+    // against one authoritative version. Reconcile holds the engine lock across
+    // the journal read AND the confirmation, so a Cancel committing concurrently
+    // supersedes the pause before any receipt can confirm it, whatever the
+    // projection lag (C015-03 i11, finding 2). The commit here happens under the
+    // held engine lock while the reconcile waits on it, so the ordering is
+    // deterministic: the commit is visible to the reconcile's journal read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_concurrent_cancel_is_serialized_against_receipt_confirmation() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // A valid held receipt for the pause is already observable.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+
+        // Hold the engine lock, start a reconcile (which must block on that lock),
+        // then commit a Cancel under the held lock before releasing it. The
+        // commit therefore happens-before the reconcile reads the journal.
+        let cancel_id = "cancel-during-reconcile".to_string();
+        let outcome = std::thread::scope(|scope| {
+            let mut engine = app.inner.engine.lock().expect("engine mutex poisoned");
+            let handle = scope.spawn(|| app.reconcile_control_receipts(&run_id));
+            // Let the reconcile reach the lock it must wait on. Even if it has
+            // not yet, the commit still happens-before its journal read, which is
+            // taken only after acquiring this same lock.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+            drop(engine);
+            handle.join().expect("reconcile thread")
+        });
+
+        // The pause is never confirmed: the reconcile saw the Cancel as the
+        // journal's latest committed control and refused the superseded pause.
+        assert_ne!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+            "a superseded pause must not be confirmed by a late receipt",
+        );
+        assert_eq!(
+            app.inner
+                .control
+                .get(&paused.action_id)
+                .unwrap()
+                .receiver_ack,
+            None,
+        );
+        // The run's latest committed control (the Cancel) carries no receipt, so
+        // the authoritative control-recovery status is Pending, never Honored.
+        assert_eq!(outcome, ControlRecovery::Pending);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A canonical reopen that fails while reconciling the control, then succeeds
+    // later in the same recovery read, must not let recovery settle Complete over
+    // an unhonored control (C015-03 i11 re-open: a failed reopen is Indeterminate,
+    // never Absent). The inventory call restores the canonical journal mid-read,
+    // so reconcile's reopen (before the inventory) fails while recovery_view's
+    // reopen (after it) succeeds: the exact first-fails-then-succeeds window.
+    #[tokio::test]
+    async fn a_reopen_failing_mid_recovery_does_not_settle_complete() {
+        use std::sync::Mutex as StdMutex;
+
+        struct RestoreDuringInventoryHerdr {
+            inner: crate::herdr::MemoryHerdr,
+            restore: std::sync::Arc<StdMutex<Option<(PathBuf, PathBuf)>>>,
+        }
+        impl crate::herdr::HerdrControl for RestoreDuringInventoryHerdr {
+            fn hello(&self) -> Result<crate::herdr::HerdrInfo, crate::herdr::HerdrError> {
+                self.inner.hello()
+            }
+            fn list(
+                &self,
+            ) -> Result<Vec<a2a_core::sessions::TerminalObservation>, crate::herdr::HerdrError>
+            {
+                // Restore the canonical journal exactly once, during the
+                // inventory await, so the reopen after it can succeed.
+                if let Some((from, to)) = self.restore.lock().unwrap().take() {
+                    std::fs::rename(from, to).ok();
+                }
+                self.inner.list()
+            }
+            fn get(
+                &self,
+                addr: &str,
+            ) -> Result<a2a_core::sessions::TerminalObservation, crate::herdr::HerdrError>
+            {
+                self.inner.get(addr)
+            }
+            fn read(&self, addr: &str) -> Result<String, crate::herdr::HerdrError> {
+                self.inner.read(addr)
+            }
+        }
+
+        let restore = std::sync::Arc::new(StdMutex::new(None));
+        let herdr = Arc::new(RestoreDuringInventoryHerdr {
+            inner: crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new()),
+            restore: restore.clone(),
+        });
+        let s = super::test_support::seeded_with_herdr(herdr);
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let canon_base = s.dir.parent().unwrap().to_path_buf();
+        let cdir = canon_dir(&canon_base);
+        Fixture::complete(&s.repo, &body).write(&cdir, &s.repo);
+        s.app.attach_run(&run_id, &cdir.to_string_lossy()).unwrap();
+        let session = session_of(&s.app);
+        let v1 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+        // No held receipt: the pause is unhonored, so an honest recovery cannot
+        // settle Complete.
+
+        // Hide the canonical state.json (which CanonicalRun::load reads first)
+        // so the reopen inside reconcile (before the inventory) fails; arm the
+        // inventory to restore it so the reopen after the inventory succeeds.
+        let canonical_state = cdir.join("state.json");
+        let hidden = cdir.join("state.json.hidden");
+        std::fs::rename(&canonical_state, &hidden).unwrap();
+        *restore.lock().unwrap() = Some((hidden.clone(), canonical_state.clone()));
+
+        let view = s.app.recovery_view(&run_id).await.expect("recovery view");
+        assert_ne!(
+            view.result,
+            RecoveryResult::Complete,
+            "a reopen that failed during reconcile must not settle Complete: {:?}",
+            view.resume_condition,
+        );
+        assert_eq!(view.result, RecoveryResult::Incomplete);
+        assert_ne!(
+            s.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+            "the unhonored pause stays unconfirmed",
+        );
+        s.cleanup();
+    }
+
+    // A coordinator's acknowledgment confirms the action only under the
+    // verified run identity, the exact applicable version and a compatible
+    // decision; an incompatible decision confirms nothing.
+    #[tokio::test]
+    async fn a_receipt_confirms_only_a_compatible_acknowledgment() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+
+        let append_ack = |run: &str, action: &str, at: u64, decision: &str, from: &str| {
+            use std::io::Write;
+            let line = serde_json::json!({
+                "type": "control_ack",
+                "run_id": run,
+                "action_id": action,
+                "applicable_at_cursor": at,
+                "decision": decision,
+                "from": from,
+            });
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("events.jsonl"))
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        };
+
+        // An incompatible decision (resumed, for a pause) confirms nothing, and
+        // an applicable action observed without a confirming receipt is left
+        // NeedsReconciliation (§3bis), not read as honored.
+        append_ack(
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+            "resumed",
+            IMPL,
+        );
+        app.reconcile_control_receipts(&run_id);
+        assert_eq!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::NeedsReconciliation
+        );
+
+        // A compatible decision from the wrong author confirms nothing either.
+        append_ack(
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+            "held",
+            "someone-else",
+        );
+        app.reconcile_control_receipts(&run_id);
+        assert_eq!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::NeedsReconciliation
+        );
+
+        // The compatible decision from the pinned coordinator confirms it.
+        append_ack(
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+            "held",
+            IMPL,
+        );
+        app.reconcile_control_receipts(&run_id);
+        let confirmed = app.inner.control.get(&paused.action_id).unwrap();
+        assert_eq!(confirmed.status, ControlStatus::Succeeded);
+        assert_eq!(confirmed.receiver_ack, Some(AckDecision::Held));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The recovery read reports the restored state, the current control action
+    // and the run's inventory freshness, and reports an unknown run rather than
+    // guessing.
+    #[tokio::test]
+    async fn recovery_view_reports_state_pending_action_and_freshness() {
+        let (app, run_id, body, base, repo) = launched().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let session = session_of(&app);
+        let cursor = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, cursor, None)
+            .await
+            .expect("pause accepted");
+
+        let view = app.recovery_view(&run_id).await.expect("recovery view");
+        assert_eq!(view.state, FlowState::Paused);
+        assert_eq!(view.cursor, paused.applicable_at_cursor);
+        assert!(view.attached);
+        assert_eq!(
+            view.canonical_run_id.as_deref(),
+            Some(RUN_ID),
+            "the attached canonical identity is reported"
+        );
+        assert_eq!(
+            view.pending_action.expect("a current action").action_id,
+            paused.action_id
+        );
+        assert!(matches!(
+            app.recovery_view("no-such-run").await,
+            Err(ReviewError::UnknownRun)
+        ));
         std::fs::remove_dir_all(&base).ok();
     }
 }

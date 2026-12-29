@@ -24,12 +24,13 @@ use reqwest::Client;
 use crate::agents_store::ProfileInput;
 use crate::dto::{
     ApiError, ArtifactReadView, AttachRequest, AttachedSpec, AttachedSpecView, CommandRequest,
-    ConcludeOutcome, ConcludeRequest, DiagnosticsReport, EngineProfileDto, EventsPage,
-    FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome, MultiAuditView,
-    NewVersionRequest, OverviewView, PreflightView, ResolvedSpec, ReviewCycleView,
-    RunArtifactsView, RunEventsView, SessionHandshake, SessionLogView, SkillDetail, SkillSummary,
-    SpecResolveRequest, StateView, TestProfileRequest, ValidationOutcome, WorkflowBodyRequest,
-    WorkflowDetail, WorkflowSummary, WorkflowVersionMeta, WorkspaceExport, WorktreeRemoveRequest,
+    ConcludeOutcome, ConcludeRequest, ControlView, DiagnosticsReport, EngineProfileDto, EventsPage,
+    FlowLaunchRequest, FlowRunView, HostView, ImportWorkflowRequest, LaunchOutcome,
+    LifecycleActionView, LifecycleRequest, MultiAuditView, NewVersionRequest, OverviewView,
+    PreflightView, RecoveryView, ResolvedSpec, ReviewCycleView, RunArtifactsView, RunEventsView,
+    SessionHandshake, SessionLogView, SkillDetail, SkillSummary, SpecResolveRequest, StateView,
+    TestProfileRequest, ValidationOutcome, WorkflowBodyRequest, WorkflowDetail, WorkflowSummary,
+    WorkflowVersionMeta, WorkspaceExport, WorktreeRemoveRequest,
 };
 use crate::skills_store::{RolesInput, SkillInput};
 use crate::tickets_store::{TicketInput, TicketPatch};
@@ -817,6 +818,54 @@ pub async fn attach_run(
     let resp = client
         .post(format!("{base}/api/v1/flows/{run_id}/attach"))
         .json(request)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Apply a lifecycle control command (pause/resume/cancel) to a run under the
+/// optimistic version. A refusal (stale version, invalid transition, resume
+/// before reconciliation) comes back as a typed `ClientError::Api`.
+pub async fn flow_lifecycle(
+    client: &Client,
+    base: &str,
+    session_id: &str,
+    run_id: &str,
+    command: &str,
+    request: &LifecycleRequest,
+) -> Result<LifecycleActionView, ClientError> {
+    let resp = client
+        .post(format!("{base}/api/v1/flows/{run_id}/{command}"))
+        .header("x-a2a-session", session_id)
+        .json(request)
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Read the current control contract for a run: the applicable action a
+/// coordinator must honor, or `no_applicable_action`.
+pub async fn flow_control(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<ControlView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/control"))
+        .send()
+        .await?;
+    decode_json(resp).await
+}
+
+/// Read the recovery view for a run: restored state, current action, run-scoped
+/// sessions with inventory freshness and the settled verdict.
+pub async fn flow_recovery(
+    client: &Client,
+    base: &str,
+    run_id: &str,
+) -> Result<RecoveryView, ClientError> {
+    let resp = client
+        .get(format!("{base}/api/v1/flows/{run_id}/recovery"))
         .send()
         .await?;
     decode_json(resp).await

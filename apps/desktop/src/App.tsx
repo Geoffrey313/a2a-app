@@ -33,6 +33,7 @@ import { OverviewScreen } from './overview/OverviewScreen';
 import { SingleReviewScreen, RunContextBody } from './singlereview/SingleReviewScreen';
 import { useSingleReview } from './singlereview/useSingleReview';
 import { useFlowReviews } from './reviews/useFlowReviews';
+import { useRunLifecycle } from './singlereview/useRunLifecycle';
 import { useProjects } from './projects/useProjects';
 import { ipcGateway } from './projects/gateway';
 import type { LaunchIntent } from './projects/types';
@@ -90,6 +91,10 @@ export default function App() {
   // details screen share one derived state (DD9). Empty id keeps it idle.
   const review = useSingleReview(selectedRun ?? '');
   const reviews = useFlowReviews(selectedRun ?? '');
+  // The run's lifecycle and recovery, owned here alongside the review cycle so
+  // the Run details screen drives pause/resume/cancel over one state. Empty id
+  // keeps it idle.
+  const lifecycle = useRunLifecycle(selectedRun ?? '');
 
   // The Projects screen, wired to the daemon through the Tauri IPC gateway.
   // "Validate and launch" relays a prepared New Flow entry, shown beside the
@@ -193,6 +198,7 @@ export default function App() {
               runId={selectedRun}
               review={review}
               reviews={reviews}
+              lifecycle={lifecycle}
               onClose={() => setView('activeflows')}
             />
           ) : (

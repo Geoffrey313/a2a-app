@@ -13,6 +13,10 @@ use a2a_core::templates::{PipelineStage, WorkflowManifest};
 use a2a_core::workflow::{Command, Event, FlowState};
 use serde::{Deserialize, Serialize};
 
+use a2a_core::sessions::Session as SessionView;
+
+use crate::control_store::{ControlCommand, ControlStatus};
+
 /// Version of the daemon API contract, returned at the handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -32,6 +36,151 @@ pub struct StateView {
     pub cursor: u64,
     /// Stable identity of the flow a ticket can be attached to and listed by.
     pub flow_id: String,
+}
+
+/// Body of a lifecycle control route (pause/resume/cancel). `expected_version`
+/// is the optimistic-lock cursor the UI last saw; `reason` is an optional
+/// cancellation motive (ignored by pause/resume).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifecycleRequest {
+    pub expected_version: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The accepted-then-reconciled result of a lifecycle control action.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifecycleActionView {
+    pub action_id: String,
+    pub status: ControlStatus,
+    /// The committed sequence that makes the action applicable (cursor N+1).
+    pub applicable_at_cursor: u64,
+    pub state: FlowState,
+    pub cursor: u64,
+}
+
+/// The current applicable control action for a run, as a consumer reads it.
+/// `action` is absent (`no_applicable_action`) when the run is not attached,
+/// its identity no longer revalidates, or no committed action is live.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlView {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ControlActionView>,
+    /// True when there is no applicable action to honor.
+    pub no_applicable_action: bool,
+    /// True when the journal could not be read to completion, so the current
+    /// action cannot be decided. Distinct from `no_applicable_action`: the
+    /// consumer must retry rather than read this as "no control". No action is
+    /// ever published from a partial read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub indeterminate: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// The applicable action a consumer must honor, with the committed version that
+/// makes it applicable and confirmable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlActionView {
+    pub action_id: String,
+    pub command: ControlCommand,
+    pub applicable_at_cursor: u64,
+    pub status: ControlStatus,
+}
+
+/// How fresh the session inventory behind a recovery read is. Derived from the
+/// outcome of that read's own inventory call, never from re-reading shared host
+/// health a concurrent inventory may have advanced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryOutcome {
+    /// The host answered a live inventory in this call.
+    Observed,
+    /// The host was unreachable; the last known sessions were served from cache.
+    ServedFromCache,
+    /// The host speaks no inventory transport the daemon can read.
+    NoTransport,
+}
+
+/// How the run's pending demand correlates to its journal, a phase evidence the
+/// recovery verdict integrates. `None` is a legitimate "nothing pending";
+/// `Correlated` ties a recorded pending request to a journal envelope of this
+/// run; `Uncorrelated` is a recorded pending id with no matching envelope, which
+/// recovery must not read as settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingDemand {
+    None,
+    Correlated,
+    Uncorrelated,
+}
+
+/// Whether a run's recovery is settled enough to resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryResult {
+    /// State, identity and a live inventory agree; a resume may proceed.
+    Complete,
+    /// Recoverable but not yet settled (for example a stale inventory); the
+    /// resume condition says what is awaited.
+    Incomplete,
+    /// Recovery cannot be verified (no transport, or the attached identity no
+    /// longer matches); the result is reported, never guessed.
+    Unverifiable,
+}
+
+/// The cancellation history restored from the journal: the motive the operator
+/// gave and the phase the run was in just before it stopped. Lets the card show
+/// why a run was cancelled and what state it left, after a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancellationView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub previous_state: FlowState,
+}
+
+/// A read-only recovery view of a run: the restored business state, the current
+/// control action if any, the run-scoped session inventory with its freshness,
+/// and the settled verdict with the condition a resume awaits.
+///
+/// The view keeps the daemon's own intent separate from the coordinator's
+/// confirmation: `state` and `pending_action` are what the daemon committed and
+/// published, while `pending_action.status` moving to `succeeded` is the
+/// coordinator's observed acknowledgment. The UI must not read `state` alone as
+/// proof the coordinator honored the command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryView {
+    pub run_id: String,
+    pub state: FlowState,
+    pub cursor: u64,
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_run_id: Option<String>,
+    /// The event id of the request the canonical run is waiting on, when it is
+    /// waiting on one; absent is a legitimate "nothing pending" signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_event_id: Option<String>,
+    /// How the pending demand correlates to the run journal (a recovery proof).
+    pub pending_demand: PendingDemand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_action: Option<ControlActionView>,
+    /// Present once the run is cancelled: the motive and the prior phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation: Option<CancellationView>,
+    pub inventory: InventoryOutcome,
+    pub sessions: Vec<SessionView>,
+    /// Bytes the local journal repaired at the last open (D3): nonzero means a
+    /// restart truncated a partial tail, surfaced with the restored state.
+    #[serde(default)]
+    pub journal_repaired_bytes: u64,
+    pub result: RecoveryResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_condition: Option<String>,
 }
 
 /// A command submission body.

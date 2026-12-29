@@ -8,6 +8,9 @@ import type { Project } from '../projects/types';
 import type {
   ActionItem,
   ArtifactReadView,
+  ControlActionView,
+  ControlCommand,
+  ControlView,
   DiagnosticsReport,
   EngineProfileDto,
   EngineType,
@@ -17,6 +20,8 @@ import type {
   FlowRunView,
   FlowState,
   HostDiagnostic,
+  LifecycleActionView,
+  RecoveryView,
   HostInput,
   HostView,
   ImportWorkflowRequest,
@@ -138,6 +143,79 @@ let fixtureFlows: FlowRunView[] = [];
 let attachedPreviewRuns: Set<string> = new Set();
 // The single authorized writeback target in the preview.
 const PREVIEW_WRITEBACK_TARGET = 'doc-preview';
+// The canonical run id an attached preview run pairs with, so the control read
+// reports an identity a coordinator would check.
+const PREVIEW_CANONICAL_RUN = 'canon-preview';
+// Per-run lifecycle state for the preview, so pause/resume/cancel and the
+// recovery read reflect the commands a review drives, with an optimistic
+// version the next command must match.
+interface PreviewLifecycle {
+  state: FlowState;
+  cursor: number;
+  action?: ControlActionView;
+  cancelledFrom?: FlowState;
+  cancelReason?: string | null;
+}
+let previewLifecycle: Map<string, PreviewLifecycle> = new Map();
+// Control actions the preview coordinator has honored (a correlated receipt).
+// Recovery is Complete, and Resume is authorized, only once the run's current
+// action is honored, exactly as the daemon requires a coordinator ack before it
+// reads a published action as settled. Attachment alone never settles it.
+let previewHonoredActions: Set<string> = new Set();
+
+// The preview lifecycle state for a run, defaulting to a freshly launched run
+// (running at version 1), matching a launch's single committed Started.
+function previewRunLifecycle(runId: string): PreviewLifecycle {
+  return previewLifecycle.get(runId) ?? { state: 'running', cursor: 1 };
+}
+
+// Simulate the coordinator honoring the run's current action with a correlated
+// receipt, so its status becomes `succeeded` and recovery can settle. A
+// developer (or the e2e recipe) calls this to stand in for the coordinator; it
+// is never automatic, so the preview never equates attachment with a receipt.
+function honorPreviewAction(runId: string): void {
+  const current = previewRunLifecycle(runId);
+  if (current.action) previewHonoredActions.add(current.action.action_id);
+}
+
+if (typeof window !== 'undefined') {
+  (window as unknown as { __a2aPreviewHonor?: (runId: string) => void }).__a2aPreviewHonor =
+    honorPreviewAction;
+}
+
+// The run's current action as a consumer reads it, with its status reflecting
+// whether the coordinator has honored it. Absent when there is no action.
+function previewCurrentAction(runId: string): ControlActionView | undefined {
+  const action = previewRunLifecycle(runId).action;
+  if (!action) return undefined;
+  const honored = previewHonoredActions.has(action.action_id);
+  return { ...action, status: honored ? 'succeeded' : action.status };
+}
+
+// The preview recovery verdict, derived from the same acknowledgment state as
+// the control read: Unverifiable when unattached, Incomplete while a published
+// action still awaits the coordinator's receipt, Complete only once there is no
+// pending action or it has been honored.
+function previewRecoveryResult(runId: string): {
+  result: RecoveryView['result'];
+  resume_condition?: string;
+} {
+  if (!attachedPreviewRuns.has(runId)) {
+    return {
+      result: 'unverifiable',
+      resume_condition: 'the run is not attached to a coordinator; attach it before resuming',
+    };
+  }
+  const action = previewCurrentAction(runId);
+  if (action && action.status !== 'succeeded') {
+    return {
+      result: 'incomplete',
+      resume_condition:
+        'a published control action awaits the coordinator’s acknowledgment; resume once it is honored',
+    };
+  }
+  return { result: 'complete' };
+}
 
 /** Reset the in-memory fixtures. Used by tests of the preview path. */
 export function resetDevFixtures(): void {
@@ -170,6 +248,8 @@ export function resetDevFixtures(): void {
   fixtureFlowProjects = freshFlowProjectFixtures();
   fixtureFlows = [];
   attachedPreviewRuns = new Set();
+  previewLifecycle = new Map();
+  previewHonoredActions = new Set();
 }
 
 // The derived single-review cycle a run reads as in the preview. Before an
@@ -1548,6 +1628,113 @@ export function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       }
       attachedPreviewRuns.add(runId);
       return Promise.resolve(previewReviewCycle(runId) as unknown as T);
+    }
+    case 'flow_lifecycle': {
+      const runId = args?.runId as string;
+      const command = args?.command as ControlCommand;
+      const expected = args?.expectedVersion as number;
+      const current = previewRunLifecycle(runId);
+      if (expected !== current.cursor) {
+        return Promise.reject({
+          kind: 'api',
+          code: 'stale',
+          message: `The run has advanced; its current version is ${current.cursor}.`,
+        });
+      }
+      if (current.state === 'stopped') {
+        return Promise.reject({ kind: 'api', code: 'terminal', message: 'The flow is stopped.' });
+      }
+      // The run-scoped Resume route consumes a Complete recovery (D1/D3). It is
+      // Complete only once the run is attached and its published action has been
+      // honored by the coordinator; attachment alone (before the receipt) leaves
+      // it Incomplete, so the route refuses, matching the daemon. Pause and
+      // Cancel do not reconcile.
+      if (command === 'resume' && previewRecoveryResult(runId).result !== 'complete') {
+        return Promise.reject({
+          kind: 'api',
+          code: 'reconciliation_incomplete',
+          message: 'Recovery is not complete for this run; reconcile before resuming.',
+        });
+      }
+      const next: FlowState =
+        command === 'pause' ? 'paused' : command === 'resume' ? 'running' : 'stopped';
+      const allowed =
+        (command === 'pause' && current.state === 'running') ||
+        (command === 'resume' && current.state === 'paused') ||
+        command === 'cancel';
+      if (!allowed) {
+        return Promise.reject({
+          kind: 'api',
+          code: 'invalid_transition',
+          message: 'The command is not allowed in the current state.',
+        });
+      }
+      const cursor = current.cursor + 1;
+      const action: ControlActionView = {
+        action_id: `preview-action-${cursor}`,
+        command,
+        applicable_at_cursor: cursor,
+        status: 'accepted',
+      };
+      previewLifecycle.set(runId, {
+        state: next,
+        cursor,
+        action,
+        cancelledFrom: command === 'cancel' ? current.state : current.cancelledFrom,
+        cancelReason:
+          command === 'cancel' ? ((args?.reason as string | null) ?? null) : current.cancelReason,
+      });
+      const view: LifecycleActionView = {
+        action_id: action.action_id,
+        status: 'accepted',
+        applicable_at_cursor: cursor,
+        state: next,
+        cursor,
+      };
+      return Promise.resolve(view as unknown as T);
+    }
+    case 'flow_control': {
+      const runId = args?.runId as string;
+      const attached = attachedPreviewRuns.has(runId);
+      const action = previewCurrentAction(runId);
+      const view: ControlView =
+        attached && action
+          ? {
+              run_id: runId,
+              canonical_run_id: PREVIEW_CANONICAL_RUN,
+              action,
+              no_applicable_action: false,
+            }
+          : { run_id: runId, no_applicable_action: true };
+      return Promise.resolve(view as unknown as T);
+    }
+    case 'flow_recovery': {
+      const runId = args?.runId as string;
+      const current = previewRunLifecycle(runId);
+      const attached = attachedPreviewRuns.has(runId);
+      const { result, resume_condition } = previewRecoveryResult(runId);
+      const view: RecoveryView = {
+        run_id: runId,
+        state: current.state,
+        cursor: current.cursor,
+        attached,
+        canonical_run_id: attached ? PREVIEW_CANONICAL_RUN : undefined,
+        pending_demand: 'none',
+        journal_repaired_bytes: 0,
+        pending_action: previewCurrentAction(runId),
+        cancellation:
+          current.state === 'stopped'
+            ? {
+                reason: current.cancelReason ?? null,
+                previous_state: current.cancelledFrom ?? 'running',
+              }
+            : undefined,
+        inventory: 'observed',
+        sessions: [],
+        result,
+        resume_condition,
+      };
+      return Promise.resolve(view as unknown as T);
     }
     case 'conclude_flow': {
       const runId = args?.runId as string;

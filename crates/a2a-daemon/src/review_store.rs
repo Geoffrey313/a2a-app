@@ -26,6 +26,12 @@ pub struct Attachment {
     pub run_directory: String,
     pub canonical_run_id: String,
     pub outline_document_id: String,
+    /// The canonical run's base commit at attach time, pinned so a later recovery
+    /// read can tell a run whose base diverged after attachment from one that is
+    /// still on the base it bound to (A2A-US-015 D3). Absent on attachments
+    /// written before this field existed; such a run cannot detect divergence.
+    #[serde(default)]
+    pub base_sha: Option<String>,
     pub attached_at_ms: u64,
 }
 
@@ -259,6 +265,7 @@ mod tests {
             run_directory: "/runs/x".to_string(),
             canonical_run_id: "run-x".to_string(),
             outline_document_id: "doc-1".to_string(),
+            base_sha: None,
             attached_at_ms: 1,
         }
     }

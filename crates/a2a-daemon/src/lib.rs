@@ -6,6 +6,7 @@ pub mod api;
 pub mod canonical_run;
 pub mod client;
 pub mod config;
+pub mod control_store;
 pub mod dto;
 pub mod flow_store;
 pub mod herdr;
