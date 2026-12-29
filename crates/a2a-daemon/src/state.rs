@@ -106,6 +106,23 @@ enum GitEvidence {
     Unverifiable,
 }
 
+/// The authoritative control-recovery status of a run, decided under the engine
+/// lock so a concurrent lifecycle commit cannot change the run's latest
+/// committed control between the journal read and the receipt confirmation
+/// (D1/§3bis). The recovery verdict rests on this, not on the projection alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlRecovery {
+    /// The control journal could not be read to the end: nothing may be
+    /// confirmed, and recovery cannot settle on an unverifiable control.
+    Indeterminate,
+    /// The run has no committed control action.
+    Absent,
+    /// The latest committed control action is not yet honored by a receipt.
+    Pending,
+    /// The latest committed control action is honored by a compatible receipt.
+    Honored,
+}
+
 /// Why a run-scoped lifecycle control action (pause/resume/cancel) was refused.
 /// The API layer maps each to a status.
 #[derive(Debug)]
@@ -1779,49 +1796,69 @@ impl AppState {
     /// run's verified identity, cites the exact committed version that made the
     /// action applicable, and carries a decision compatible with the command.
     /// An unmatched, cross-run or incompatible acknowledgment confirms nothing.
-    pub fn reconcile_control_receipts(&self, app_run_id: &str) {
+    pub(crate) fn reconcile_control_receipts(&self, app_run_id: &str) -> ControlRecovery {
         let Some(attachment) = self.inner.reviews.attachment(app_run_id) else {
-            return;
+            // Unattached: no coordinator control to reconcile against.
+            return ControlRecovery::Absent;
         };
         let Ok(run) = self.reopen_attached(&attachment) else {
-            return;
+            return ControlRecovery::Absent;
         };
+        // Decide on one authoritative version: hold the engine lock across the
+        // journal read AND the receipt confirmation, so a concurrent lifecycle
+        // command cannot commit a newer control action in between (D1/§3bis).
+        // The commit path appends under this same lock and only side-writes the
+        // projection after releasing it, so this critical section either sees a
+        // committed action already in the journal (and refresh pulls it into the
+        // projection, superseding the earlier one) or runs entirely before the
+        // next commit. A late receipt can therefore never confirm an action a
+        // committed Cancel has superseded, whatever the projection lag. No await
+        // occurs while the guard is held.
+        let _engine = self.inner.engine.lock().expect("engine mutex poisoned");
         // Bring the projection in line with the journal before judging any
-        // receipt (D1/§3bis), so a control action committed to the journal, whose
-        // projection side-write may have lagged, has already superseded the
-        // earlier one it replaced. A receipt is then judged against the journal's
-        // truth, not a stale projection. If the journal cannot be read to the end,
-        // confirm nothing this pass rather than confirm against a partial view.
+        // receipt. If the journal cannot be read to the end, the control is
+        // indeterminate: confirm nothing and let recovery refuse to settle on it
+        // rather than read a partial prefix as honored.
         if self.refresh_control_from_journal().is_err() {
-            return;
+            return ControlRecovery::Indeterminate;
         }
         // Only the run's latest committed control action (the journal authority)
         // may ever be confirmed; an earlier, superseded action never is, even if
         // the projection has not yet caught up. A journal that cannot be read
-        // leaves confirmation for a later pass.
+        // leaves the control indeterminate for this pass.
         let latest = match self.latest_control_in_journal(app_run_id) {
             Ok(latest) => latest.map(|(id, _, seq)| (id, seq)),
-            Err(_) => return,
+            Err(_) => return ControlRecovery::Indeterminate,
+        };
+        let Some((latest_id, latest_seq)) = latest else {
+            return ControlRecovery::Absent;
         };
         let acks = run.control_acks();
         // The author a receipt must carry is the coordinator pinned from the
         // canonical reopen. When the launcher names no coordinator, no author
         // can be verified and no receipt confirms.
         let coordinator = run.coordinator().map(str::to_string);
+        // Whether the run's LATEST committed control action is honored decides
+        // the recovery status; a superseded earlier action never counts.
+        let mut honored = false;
         for action in self.inner.control.actions_for_run(app_run_id) {
-            if action.status == ControlStatus::Succeeded || !action.status.is_applicable() {
+            let is_latest =
+                action.action_id == latest_id && action.applicable_at_cursor == Some(latest_seq);
+            if action.status == ControlStatus::Succeeded {
+                // An already-confirmed action counts as honored only when it is
+                // still the journal's latest committed control.
+                honored |= is_latest;
+                continue;
+            }
+            if !action.status.is_applicable() {
                 continue;
             }
             let Some(applicable_at) = action.applicable_at_cursor else {
                 continue;
             };
-            // The journal must still show this exact action, at this exact
-            // committed version, as the run's latest control. Otherwise it is
-            // superseded and no receipt confirms it, whatever the projection says.
-            let is_latest = latest
-                .as_ref()
-                .is_some_and(|(id, seq)| id == &action.action_id && *seq == applicable_at);
             if !is_latest {
+                // Superseded by a later committed action: no receipt confirms it,
+                // whatever the projection says.
                 let _ = self
                     .inner
                     .control
@@ -1851,6 +1888,7 @@ impl AppState {
                         decision,
                         ControlStatus::Succeeded,
                     );
+                    honored = true;
                 }
                 None => {
                     // An applicable action observed without a confirming receipt
@@ -1864,6 +1902,11 @@ impl AppState {
                         .mark_needs_reconciliation_if_accepted(&action.action_id, applicable_at);
                 }
             }
+        }
+        if honored {
+            ControlRecovery::Honored
+        } else {
+            ControlRecovery::Pending
         }
     }
 
@@ -1981,7 +2024,9 @@ impl AppState {
         // written while the daemon was down is honored at recovery without a
         // prior GET /control (D1/D3). The reconciliation is read-only on the
         // journal and no-ops when there is no attachment or no applicable action.
-        self.reconcile_control_receipts(app_run_id);
+        // Its authoritative status (decided under the engine lock) is what the
+        // verdict rests on: a partial journal read is Indeterminate, not honored.
+        let control_recovery = self.reconcile_control_receipts(app_run_id);
 
         let current = self.inner.control.current_for_run(app_run_id);
         let pending_action = current.as_ref().map(|a| ControlActionView {
@@ -2099,10 +2144,15 @@ impl AppState {
                 "a recorded pending request is not correlated in the run journal; reconcile before resuming"
             };
             (RecoveryResult::Incomplete, Some(condition.into()))
-        } else if current
-            .as_ref()
-            .is_some_and(|a| a.status != ControlStatus::Succeeded)
-        {
+        } else if control_recovery == ControlRecovery::Indeterminate {
+            (
+                RecoveryResult::Incomplete,
+                Some(
+                    "the control journal could not be read to the end; the latest control action cannot be verified, retry once the journal is readable"
+                        .into(),
+                ),
+            )
+        } else if control_recovery == ControlRecovery::Pending {
             (
                 RecoveryResult::Incomplete,
                 Some(
@@ -3288,6 +3338,22 @@ pub mod test_support {
             dir,
             repo,
             |log| Arc::new(log),
+            Arc::new(crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new())),
+        )
+    }
+
+    /// As `build_over_reachable`, but with the event store the factory returns,
+    /// so a test can combine a live (`Observed`) inventory with a journal read
+    /// that faults partway, to exercise an indeterminate control at recovery.
+    pub fn build_over_reachable_with_store(
+        dir: &Path,
+        repo: &Path,
+        make_store: impl FnOnce(FileEventLog) -> Arc<dyn EventStore>,
+    ) -> SeededLaunch {
+        build_over_seeded(
+            dir,
+            repo,
+            make_store,
             Arc::new(crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new())),
         )
     }
@@ -5915,6 +5981,198 @@ mod review_tests {
         let action = view.action.expect("an action is published");
         assert_eq!(action.action_id, cancel_id);
         assert_eq!(action.command, ControlCommand::Cancel);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A recovery read must never settle Complete when the control journal cannot
+    // be read to its end. An indeterminate control is Incomplete and the Resume
+    // gate refuses it, even with nominal inventory, demand and Git evidence and a
+    // projection that still shows the last control honored (C015-03 i11,
+    // finding 1: propagate the scan failure to the recovery verdict).
+    #[tokio::test]
+    async fn recovery_does_not_settle_on_an_indeterminate_control_journal() {
+        let cut = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let cut_for_store = cut.clone();
+        let base = std::env::temp_dir().join(format!("a2a-flow-svc-{}", Uuid::new_v4()));
+        let dir = base.join("state");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::test_support::init_repo(&repo);
+        std::fs::write(repo.join("US.md"), "# Spec\n\nInitial.\n").unwrap();
+        let s = super::test_support::build_over_reachable_with_store(&dir, &repo, move |log| {
+            std::sync::Arc::new(PartialReadLog {
+                inner: log,
+                cut_after: cut_for_store,
+            })
+        });
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let canon_base = s.dir.parent().unwrap().to_path_buf();
+        let cdir = canon_dir(&canon_base);
+        Fixture::complete(&repo, &body).write(&cdir, &repo);
+        s.app.attach_run(&run_id, &cdir.to_string_lossy()).unwrap();
+        let canonical = s
+            .app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&s.app);
+        let v1 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // With a fully readable journal and a valid held receipt, recovery
+        // settles Complete and the pause is confirmed.
+        append_control_ack(
+            &cdir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+        let complete = s.app.recovery_view(&run_id).await.expect("recovery view");
+        assert_eq!(
+            complete.result,
+            RecoveryResult::Complete,
+            "nominal evidence settles Complete: {:?}",
+            complete.resume_condition,
+        );
+        assert_eq!(
+            s.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+        );
+
+        // Now the journal can be read only up to the pause: the latest committed
+        // control can no longer be verified. Even though the projection still
+        // holds the pause as Succeeded, recovery must not settle Complete.
+        cut.store(paused.applicable_at_cursor, Ordering::Relaxed);
+        let view = s.app.recovery_view(&run_id).await.expect("recovery view");
+        assert_eq!(
+            view.result,
+            RecoveryResult::Incomplete,
+            "an unreadable control journal is not Complete",
+        );
+        assert!(
+            view.resume_condition
+                .as_deref()
+                .unwrap_or_default()
+                .contains("journal"),
+            "the resume condition names the unreadable journal: {:?}",
+            view.resume_condition,
+        );
+
+        // The run-scoped Resume gate refuses on that same verdict.
+        let v = s.app.state_view().cursor;
+        let refused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Resume, v, None)
+            .await;
+        assert!(
+            matches!(refused, Err(LifecycleError::ReconciliationIncomplete)),
+            "resume refused while the control journal is indeterminate: {refused:?}",
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // The confirmation of a receipt and a concurrent lifecycle commit are decided
+    // against one authoritative version. Reconcile holds the engine lock across
+    // the journal read AND the confirmation, so a Cancel committing concurrently
+    // supersedes the pause before any receipt can confirm it, whatever the
+    // projection lag (C015-03 i11, finding 2). The commit here happens under the
+    // held engine lock while the reconcile waits on it, so the ordering is
+    // deterministic: the commit is visible to the reconcile's journal read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_concurrent_cancel_is_serialized_against_receipt_confirmation() {
+        let (app, run_id, body, base, repo) = launched_reachable().await;
+        let dir = canon_dir(&base);
+        Fixture::complete(&repo, &body).write(&dir, &repo);
+        app.attach_run(&run_id, &dir.to_string_lossy()).unwrap();
+        let canonical = app
+            .inner
+            .reviews
+            .attachment(&run_id)
+            .unwrap()
+            .canonical_run_id;
+        let session = session_of(&app);
+        let v1 = app.state_view().cursor;
+        let paused = app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+
+        // A valid held receipt for the pause is already observable.
+        append_control_ack(
+            &dir,
+            &canonical,
+            &paused.action_id,
+            paused.applicable_at_cursor,
+        );
+
+        // Hold the engine lock, start a reconcile (which must block on that lock),
+        // then commit a Cancel under the held lock before releasing it. The
+        // commit therefore happens-before the reconcile reads the journal.
+        let cancel_id = "cancel-during-reconcile".to_string();
+        let outcome = std::thread::scope(|scope| {
+            let mut engine = app.inner.engine.lock().expect("engine mutex poisoned");
+            let handle = scope.spawn(|| app.reconcile_control_receipts(&run_id));
+            // Let the reconcile reach the lock it must wait on. Even if it has
+            // not yet, the commit still happens-before its journal read, which is
+            // taken only after acquiring this same lock.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let event = engine
+                .prepare_control(
+                    Command::Stop,
+                    now_ms(),
+                    Some(run_id.clone()),
+                    Some(cancel_id.clone()),
+                    None,
+                )
+                .expect("cancel prepares from paused");
+            app.inner.store.append(&event).unwrap();
+            engine.commit(&event).unwrap();
+            drop(engine);
+            handle.join().expect("reconcile thread")
+        });
+
+        // The pause is never confirmed: the reconcile saw the Cancel as the
+        // journal's latest committed control and refused the superseded pause.
+        assert_ne!(
+            app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+            "a superseded pause must not be confirmed by a late receipt",
+        );
+        assert_eq!(
+            app.inner
+                .control
+                .get(&paused.action_id)
+                .unwrap()
+                .receiver_ack,
+            None,
+        );
+        // The run's latest committed control (the Cancel) carries no receipt, so
+        // the authoritative control-recovery status is Pending, never Honored.
+        assert_eq!(outcome, ControlRecovery::Pending);
         std::fs::remove_dir_all(&base).ok();
     }
 
