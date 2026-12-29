@@ -1802,7 +1802,12 @@ impl AppState {
             return ControlRecovery::Absent;
         };
         let Ok(run) = self.reopen_attached(&attachment) else {
-            return ControlRecovery::Absent;
+            // The attachment exists but the canonical run cannot be reopened or
+            // revalidated right now: the control status is unknowable, not
+            // absent. Returning Absent here would let recovery settle Complete
+            // if a later reopen in the same read happens to succeed, resuming
+            // over an unhonored control. Indeterminate forces recovery to refuse.
+            return ControlRecovery::Indeterminate;
         };
         // Decide on one authoritative version: hold the engine lock across the
         // journal read AND the receipt confirmation, so a concurrent lifecycle
@@ -6174,6 +6179,110 @@ mod review_tests {
         // the authoritative control-recovery status is Pending, never Honored.
         assert_eq!(outcome, ControlRecovery::Pending);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    // A canonical reopen that fails while reconciling the control, then succeeds
+    // later in the same recovery read, must not let recovery settle Complete over
+    // an unhonored control (C015-03 i11 re-open: a failed reopen is Indeterminate,
+    // never Absent). The inventory call restores the canonical journal mid-read,
+    // so reconcile's reopen (before the inventory) fails while recovery_view's
+    // reopen (after it) succeeds: the exact first-fails-then-succeeds window.
+    #[tokio::test]
+    async fn a_reopen_failing_mid_recovery_does_not_settle_complete() {
+        use std::sync::Mutex as StdMutex;
+
+        struct RestoreDuringInventoryHerdr {
+            inner: crate::herdr::MemoryHerdr,
+            restore: std::sync::Arc<StdMutex<Option<(PathBuf, PathBuf)>>>,
+        }
+        impl crate::herdr::HerdrControl for RestoreDuringInventoryHerdr {
+            fn hello(&self) -> Result<crate::herdr::HerdrInfo, crate::herdr::HerdrError> {
+                self.inner.hello()
+            }
+            fn list(
+                &self,
+            ) -> Result<Vec<a2a_core::sessions::TerminalObservation>, crate::herdr::HerdrError>
+            {
+                // Restore the canonical journal exactly once, during the
+                // inventory await, so the reopen after it can succeed.
+                if let Some((from, to)) = self.restore.lock().unwrap().take() {
+                    std::fs::rename(from, to).ok();
+                }
+                self.inner.list()
+            }
+            fn get(
+                &self,
+                addr: &str,
+            ) -> Result<a2a_core::sessions::TerminalObservation, crate::herdr::HerdrError>
+            {
+                self.inner.get(addr)
+            }
+            fn read(&self, addr: &str) -> Result<String, crate::herdr::HerdrError> {
+                self.inner.read(addr)
+            }
+        }
+
+        let restore = std::sync::Arc::new(StdMutex::new(None));
+        let herdr = Arc::new(RestoreDuringInventoryHerdr {
+            inner: crate::herdr::MemoryHerdr::reachable("0.1.23", Vec::new()),
+            restore: restore.clone(),
+        });
+        let s = super::test_support::seeded_with_herdr(herdr);
+        let dry = s
+            .app
+            .preflight_flow(s.request(BTreeMap::new(), None))
+            .await
+            .unwrap();
+        let run_id = s
+            .app
+            .launch_flow(s.request(BTreeMap::new(), Some(dry.resolved_source.clone())))
+            .await
+            .unwrap()
+            .run
+            .expect("launched")
+            .run_id;
+        let body = s
+            .app
+            .resolve_document(s.spec_path.clone())
+            .await
+            .unwrap()
+            .body;
+        let canon_base = s.dir.parent().unwrap().to_path_buf();
+        let cdir = canon_dir(&canon_base);
+        Fixture::complete(&s.repo, &body).write(&cdir, &s.repo);
+        s.app.attach_run(&run_id, &cdir.to_string_lossy()).unwrap();
+        let session = session_of(&s.app);
+        let v1 = s.app.state_view().cursor;
+        let paused = s
+            .app
+            .apply_lifecycle(session, &run_id, ControlCommand::Pause, v1, None)
+            .await
+            .expect("pause accepted");
+        // No held receipt: the pause is unhonored, so an honest recovery cannot
+        // settle Complete.
+
+        // Hide the canonical state.json (which CanonicalRun::load reads first)
+        // so the reopen inside reconcile (before the inventory) fails; arm the
+        // inventory to restore it so the reopen after the inventory succeeds.
+        let canonical_state = cdir.join("state.json");
+        let hidden = cdir.join("state.json.hidden");
+        std::fs::rename(&canonical_state, &hidden).unwrap();
+        *restore.lock().unwrap() = Some((hidden.clone(), canonical_state.clone()));
+
+        let view = s.app.recovery_view(&run_id).await.expect("recovery view");
+        assert_ne!(
+            view.result,
+            RecoveryResult::Complete,
+            "a reopen that failed during reconcile must not settle Complete: {:?}",
+            view.resume_condition,
+        );
+        assert_eq!(view.result, RecoveryResult::Incomplete);
+        assert_ne!(
+            s.app.inner.control.get(&paused.action_id).unwrap().status,
+            ControlStatus::Succeeded,
+            "the unhonored pause stays unconfirmed",
+        );
+        s.cleanup();
     }
 
     // A coordinator's acknowledgment confirms the action only under the
